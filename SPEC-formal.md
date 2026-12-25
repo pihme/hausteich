@@ -131,7 +131,7 @@ REST over HTTPS (TLS), JSON bodies, paths under `/v1`.
 
 **REQ-30** Hausteich serves searches while Rinnsale write. A search sees only committed state: either the previous version of an item or the new one, never a half-updated item.
 
-**REQ-31** More than one Rinnsal may write at the same time. Hausteich uses SQLite in WAL mode, supports multiple writer connections, and retries when SQLite reports the database is busy. A search does not fail because a write is in progress.
+**REQ-31** More than one Rinnsal may deliver items at the same time. Hausteich uses SQLite in WAL mode, so searches run concurrently with a write transaction. SQLite serializes write transactions; multiple writer connections may attempt writes, and Hausteich retries when SQLite reports the database is busy. A search does not fail because a write is in progress.
 
 ## 4. The Rinnsale
 

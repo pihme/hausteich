@@ -107,7 +107,7 @@ Hausteich never opens a connection, not to a source and not to a Rinnsal. A Rinn
 ### 3.6 Writes and searches at the same time
 
 - Hausteich serves searches while Rinnsale write. A search sees only committed state: either the previous version of an item or the new one, never a half-updated item.
-- More than one Rinnsal may write at the same time. Hausteich uses SQLite in WAL mode, supports multiple writer connections, and retries when SQLite reports the database is busy. A search does not fail because a write is in progress.
+- More than one Rinnsal may deliver items at the same time. Hausteich uses SQLite in WAL mode, so searches run concurrently with a write transaction. SQLite serializes write transactions; multiple writer connections may attempt writes, and Hausteich retries when SQLite reports the database is busy. A search does not fail because a write is in progress.
 
 ## 4. The Rinnsale
 
