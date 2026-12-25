@@ -1,0 +1,56 @@
+# Hausteich
+
+A private store for one household's own data, filled by helpers and queried by applications.
+
+## Language
+
+**Hausteich**:
+The pond: the passive store that receives items, indexes their text and answers queries.
+
+**Source**:
+One place where data lives, registered in Hausteich under a name: one mailbox, one folder tree or one archive.
+
+**Item**:
+One thing from a source: a message, a file or a document, identified by its **Source** and **External id**.
+
+**External id**:
+The id a **Rinnsal** makes up for an **Item**. Hausteich stores it and never interprets it.
+
+**Locator**:
+A URL or path a **Rinnsal** stores with an **Item** to find the **Original** again. Hausteich stores it and never follows it.
+
+**Original**:
+The **Item** as it is at the source. Hausteich holds only the text it was handed.
+
+**Chunk**:
+A passage of an **Item**, the unit that is embedded, indexed and returned as a hit.
+
+**Rinnsal**:
+A long-running helper process that draws from one or more **Sources** and fills Hausteich.
+
+**Registration**:
+A **Rinnsal**'s request to be approved by the owner before it can write to Hausteich.
+
+**Registration secret**:
+The secret a **Rinnsal** uses to poll its pending **Registration**.
+
+**Source token**:
+The credential a **Rinnsal** uses to write to one **Source**.
+
+**Privacy level**:
+A label on an **Item**, with the first values `default` and `sensitive`. Nothing acts on it yet.
+
+**Title context**:
+The **Item**'s title carried as the outermost heading-path entry of every **Chunk**.
+
+**Custom fields**:
+Fields specific to a **Rinnsal** kind, stored in an **Item**'s `fields` object. Hausteich stores and returns them without interpreting them.
+
+**Docling conversion process**:
+A separate process that turns a PDF or office file into a Docling document for a **Rinnsal**.
+
+**OCR process**:
+A separate process that reads text from a picture for a **Rinnsal** or the **Docling conversion process**.
+
+**Admin UI**:
+The owner-facing web interface for approving or revoking **Rinnsale** and viewing the dashboard.

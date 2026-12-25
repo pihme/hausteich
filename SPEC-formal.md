@@ -33,7 +33,8 @@ paperless-ngx   ──> Rinnsal for paperless ─┘
 | Original | The item as it is at the source: the message, the file, the archived document. Hausteich holds only the text it was handed. |
 | Chunk | A passage of an item, the unit that is embedded, indexed and returned as a hit. |
 | Rinnsal | A long-running helper process that draws from one or more sources and fills the pond. |
-| Privacy level | A label on an item. Stored and returned; nothing acts on it yet. |
+| Privacy level | A label on an item, either `default` or `sensitive`; the default is `default`. Stored and returned; nothing acts on it yet. |
+| Title context | The item's title carried as the outermost heading-path entry of every chunk. |
 | Custom fields | Fields specific to a Rinnsal kind, sent in the item's `fields` object. Hausteich stores and returns them; it does not interpret them. |
 
 ## 3. Intake: Rinnsal to Hausteich
@@ -52,9 +53,9 @@ REST over HTTPS (TLS), JSON bodies, paths under `/v1`.
 
 **REQ-8** On approval, Hausteich creates the sources and returns them, each with its own token, in the registration answer. A Rinnsal sends a source's token as `Authorization: Bearer …` and can write only to that source. The Rinnsal stores its tokens locally.
 
-**REQ-9** If the owner denies the registration, the Rinnsal stops trying and exits. If the owner revokes a Rinnsal, all sources and items it registered are deleted and its tokens stop working; the Rinnsal may register again.
+**REQ-9** If the owner denies the registration, the Rinnsal stops trying and exits. If the owner revokes a Rinnsal, all sources and items it registered are deleted and its tokens stop working; the Rinnsal may register again. The owner may also revoke a single source of a multi-source Rinnsal; that deletes only that source's items, chunks and token, while the Rinnsal keeps its other sources.
 
-**REQ-10** All HTTP traffic, including registration, intake, query, original fetches and the admin UI, uses TLS.
+**REQ-10** All HTTP traffic, including registration, intake, query, original fetches and the admin UI, uses TLS. Hausteich generates a self-signed certificate on first start. The admin browser accepts it once with a warning. Each Rinnsal is configured with the server URL and the certificate's SHA-256 fingerprint and pins it; no CA is installed on devices.
 
 ### 3.2 Deliver an item
 
@@ -98,7 +99,7 @@ REST over HTTPS (TLS), JSON bodies, paths under `/v1`.
 
 **REQ-18** The call returns when the item is searchable. There is no queue in the first cut.
 
-**REQ-19** `privacy` is an opaque label on the item. Hausteich stores it and returns it with the item and in search hits. It does not interpret it.
+**REQ-19** `privacy` is a label on the item, set by the Rinnsal. Its values are `default` and `sensitive`; the default is `default`. Hausteich stores it and returns it with the item and in search hits. It does not interpret it.
 
 **REQ-20** Knowledge about the source stays in the Rinnsal: it decodes MIME, reads a file, asks the archive, and decides what the text is. Hausteich cuts and indexes what it gets, and never sees a PDF or an office file.
 
@@ -144,13 +145,13 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 
 **REQ-34** Item id: stable across folder moves. Version: changes when the message's flags or folder change.
 
-**REQ-35** Text: the body, as plain text or HTML. Title: the subject. Author: from the headers, date: from the headers, container: the folder, locator: the message id, tags: the flags. Custom fields: `recipients` from the headers, `thread` from the reference headers, `attachments` with name, type and size.
+**REQ-35** Text: the HTML part as `text/html` when present, otherwise the plain-text part as `text/plain`; quoted replies and signatures are kept unchanged. Title: the subject. Author: from the headers, date: from the headers, container: the folder, locator: the message id, tags: the flags. Custom fields: `recipients` from the headers, `thread` from the reference headers, `attachments` with name, type and size.
 
 **REQ-36** Every attachment is listed in `fields.attachments`. Once the Docling conversion process and OCR process are in place (4.4, 4.5), supported attachments are also delivered as items of their own by default; each carries `role: "attachment"` and names the message as `parent` (3.2).
 
 **REQ-37** A PDF or office file attachment is delivered when Docling conversion succeeds (4.4); a text file is delivered as it is.
 
-**REQ-38** A picture, attached or embedded, is delivered only when OCR recognises at least 15 words of text (4.5).
+**REQ-38** A picture, attached or embedded, is delivered only when OCR recognises at least 15 words of text (4.5). The 15-word rule is the only relevance rule in the first cut; a more sophisticated classifier is future work.
 
 **REQ-39** Any other attachment stays in `fields.attachments` only. It may become supported later.
 
@@ -180,7 +181,7 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 
 ### 4.4 Docling conversion process (later cut, outline)
 
-**REQ-50** Docling conversion is a separate process, not part of a Rinnsal or Hausteich: it runs on the home server, takes a document and returns a Docling document. Candidate: docling-serve (STACK.md).
+**REQ-50** Docling conversion is a separate process, not part of a Rinnsal or Hausteich: it runs on the home server, takes a document and returns a Docling document. It is pinned to docling-serve v1.43.0. The search core accepts any `DoclingDocument`, records its schema version, and warns on an unknown version.
 
 **REQ-51** A Rinnsal sends a PDF or office file there and delivers the result with the format `application/vnd.docling.document+json`. Text files are delivered as they are. Pictures go to the OCR process (4.5).
 
@@ -192,7 +193,7 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 
 **REQ-54** No picture data goes into the pond. A Docling document can carry its pictures as embedded data. A Rinnsal removes them before it delivers the document. The Docling conversion process may also drop pictures it finds in a PDF. The pond holds text only.
 
-**REQ-55** OCR is a separate process, not part of a Rinnsal or Hausteich. A Rinnsal sends pictures to it and receives the recognised text. The Docling conversion process uses it for scanned pages and pictures inside documents.
+**REQ-55** OCR is a separate process, not part of a Rinnsal or Hausteich. A Rinnsal sends pictures to it and receives the recognised text. The Docling conversion process uses it for scanned pages and pictures inside documents. The first implementation uses docling-serve's OCR, configured for English, German, Spanish and Portuguese.
 
 **REQ-56** Text in a picture inside a document is read by OCR and is part of that document's text. The original of the document, with its pictures, is fetched through the Rinnsal as for any item (3.5).
 
@@ -204,9 +205,9 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 
 **REQ-59** Hausteich cuts an item into chunks by its format. Chunking belongs to Hausteich; it uses RAGite's built-in cutters where they suffice. A small change to a built-in cutter is made in RAGite; a large change or a new cutter is made in Hausteich. RAGite's built-in chunk length, overlap and heading rules are not binding for Hausteich.
 
-**REQ-60** The title is context for every chunk of the item: a passage of a mail is found together with its subject.
+**REQ-60** The title is context for every chunk of the item: it is the outermost heading-path entry of every chunk, embedded and full-text indexed together with the chunk, but not part of the returned chunk text. An item without a title adds no entry. For a Docling document, the item title sits above the document's own heading path.
 
-**REQ-61** Embeddings are computed locally on the CPU. For the first cut the embedding model supports English, German, Spanish and Portuguese.
+**REQ-61** Embeddings are computed locally on the CPU. The first-cut embedding model is potion-multilingual-128M and supports English, German, Spanish and Portuguese. Its maximum cosine distance is stored per model in the build, initially 1.0 until calibrated privately.
 
 **REQ-62** Source, author, date and container are usable as filters. Custom fields are stored and returned with the item.
 
@@ -220,7 +221,7 @@ How an AI uses the pond:
 
 1. It asks Hausteich, and gets hits that are already filtered and ranked.
 2. It picks what it needs from the hits.
-3. For a picked item it fetches the stored text (6.2), or the original through Hausteich and the Rinnsal (6.3). If the Rinnsal is offline, it gets the stored text only.
+3. For a picked item it fetches the stored text (6.2), or the original through Hausteich and the Rinnsal (6.3). If the original is unavailable, Hausteich answers with a retryable status and the application may retry later; stored text is fetched separately (6.2).
 
 ### 6.1 Search
 
@@ -234,13 +235,13 @@ How an AI uses the pond:
 }
 ```
 
-**REQ-64** `POST /v1/search` takes a query, filters and a limit. The filters are `sources`, `kinds`, `author`, `after`, `before` and `container`.
+**REQ-64** `POST /v1/search` takes a query, filters and a limit. The filters are `sources`, `kinds`, `author`, `after`, `before` and `container`. All six narrow candidates before ranking. `sources`, `kinds`, `author` and `container` use equality or `IN`; `after` is inclusive and `before` exclusive, both ISO-8601 UTC dates.
 
-**REQ-65** The answer is a list of hits, best first. Each hit has the chunk text, a score, and the item it belongs to with all its metadata fields, common and custom: source, id, version, format, title, author, date, container, tags, privacy, role, parent, locator and custom fields.
+**REQ-65** The answer is a list of hits, best first. A search returns one hit per item, with up to three best passages ordered by score; the item score is its best chunk score. Thread grouping is not done in the first cut. Each hit has the chunk text, a score, and the item it belongs to with all its metadata fields, common and custom: source, id, version, format, title, author, date, container, tags, privacy, role, parent, locator and custom fields.
 
 **REQ-66** A search needs no language model.
 
-**REQ-67** An application has its own token, for reading only.
+**REQ-67** In the first cut an application needs no token for reading: search, get item and get original are open on the home network. Writes require source tokens.
 
 ### 6.2 Fetch an item
 
@@ -250,9 +251,9 @@ How an AI uses the pond:
 
 `GET /v1/sources/{source}/items/{id}/original`
 
-**REQ-69** If the source's Rinnsal is online, Hausteich passes the request on (3.5), waits a limited time, and returns the original with its media type.
+**REQ-69** If the source's Rinnsal is online, Hausteich passes the request on (3.5), waits 10 seconds, and returns the original with its media type. Hausteich passes through originals up to 50 MB and returns a clear error above that.
 
-**REQ-70** If the Rinnsal is offline, does not answer in time, or reports the original gone, the answer says so and carries no content. The application then uses the stored text (6.2).
+**REQ-70** If the Rinnsal is offline or does not answer within 10 seconds, Hausteich answers `503 Service Unavailable` with `Retry-After: 30` and no content. If the Rinnsal reports the original gone, Hausteich answers `410 Gone` with no content. The caller may retry later; it does not fall back to stored text automatically.
 
 **REQ-71** Hausteich does not keep originals. Every fetch goes to the Rinnsal again.
 
@@ -264,11 +265,11 @@ How an AI uses the pond:
 
 **REQ-74** `get_item` calls 6.2 and returns the stored text.
 
-**REQ-75** `get_original` calls 6.3. When the original is not available it returns the stored text and says that it is not the original.
+**REQ-75** `get_original` calls 6.3. When the original is available it returns structured data containing the original bytes base64-encoded plus `media_type`, `title`, `extension`, `size`, `source` and `id`. When Hausteich answers `503`, it returns a structured error with `status: 503` and `retry_after_seconds`; when `410`, it returns `status: 410`. It never falls back to stored text.
 
 ## 7. Admin UI and dashboard
 
-**REQ-76** Hausteich serves an owner-facing web UI on the local network. In the first cut it has no login. It is not a search UI: applications still query through the interface in section 6.
+**REQ-76** Hausteich serves an owner-facing web UI on the local network. In the first cut it has no login; an owner login is deferred until after the first cut. It is not a search UI: applications still query through the interface in section 6.
 
 **REQ-77** The UI shows pending Rinnsal registrations and lets the owner approve or deny them and edit the proposed source names and kinds.
 
@@ -281,7 +282,7 @@ How an AI uses the pond:
 - search traffic: number of searches and their latency, without storing query text;
 - failed authentication attempts.
 
-**REQ-79** The owner can revoke a Rinnsal. Revoking deletes all sources it registered, all their items and chunks, and invalidates their tokens. The Rinnsal may register again.
+**REQ-79** The owner can revoke a Rinnsal. Revoking deletes all sources it registered, all their items and chunks, and invalidates their tokens. The Rinnsal may register again. The owner can also revoke one source of a multi-source Rinnsal; that deletes only that source's items, chunks and token.
 
 ## 8. Rules
 
@@ -297,7 +298,7 @@ How an AI uses the pond:
 
 **REQ-85** The search and index core can be replaced without changing the HTTP interfaces (section 5).
 
-**REQ-86** All HTTP traffic uses TLS.
+**REQ-86** All HTTP traffic uses TLS. In the first cut, read endpoints are open on the home network; only writes require source tokens.
 
 **REQ-87** A Rinnsal is a long-running process. It registers, waits for approval, and exits if denied.
 
@@ -317,7 +318,7 @@ For the first cut:
 
 **REQ-93** Text in English, German, Spanish and Portuguese is searchable.
 
-**REQ-94** With the Rinnsal running, the original of a hit can be fetched; with the Rinnsal stopped, the same request says so and the stored text is still there.
+**REQ-94** With the Rinnsal running, the original of a hit can be fetched; with the Rinnsal stopped, the request returns `503` with `Retry-After` and the stored text remains available through 6.2.
 
 **REQ-95** Searches keep working while one or more Rinnsale write, and never show a half-updated item.
 

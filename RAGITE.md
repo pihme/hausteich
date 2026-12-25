@@ -41,9 +41,8 @@ When Hausteich supplies chunks, RAGite stores and returns the boundaries, offset
 Done when: a test supplies chunks longer than 512 Unicode scalars and with a different overlap, and they are stored, returned and searched unchanged.
 
 **RAGITE-7: Item context travels with each chunk**
-A chunk can carry item-level context, at least the item's title (mail subject, file name, document title), that RAGite embeds and full-text indexes together with the chunk. The stored and returned chunk text stays the chunk's own text.
+The item's title (mail subject, file name, document title) is carried as the outermost heading-path entry of every chunk. RAGite embeds and full-text indexes it together with the chunk. The stored and returned chunk text stays the chunk's own text. An item without a title adds no entry; for a Docling document, the item title sits above the document's own heading path.
 Done when: a search for a word that appears only in the title finds a body chunk, while the returned chunk text and offsets are unchanged.
-Open: the exact representation (for example as an outer heading path) is still open in Hausteich.
 
 **RAGITE-8: Heading paths and metadata survive**
 RAGite stores and returns each chunk's heading path and metadata, including for Markdown, HTML and Docling documents.
@@ -52,12 +51,12 @@ Done when: tests cover heading paths and metadata for each built-in format.
 ### Model and languages
 
 **RAGITE-9: Multilingual model for the first cut**
-RAGite can be built with a multilingual embedding model that handles English, German, Spanish and Portuguese. Embeddings are computed locally on the CPU. The model is chosen at build time, its technical id is stored with the table, and it is not downloaded at run time.
-Done when: a build with the chosen model embeds and searches text in all four languages, and the table reports the model's technical id.
+The first-cut embedding model is `potion-multilingual-128M` (MIT, 101 languages), covering English, German, Spanish and Portuguese. Embeddings are computed locally on the CPU. The model is chosen at build time, its technical id is stored with the table, and it is not downloaded at run time.
+Done when: a build with `potion-multilingual-128M` embeds and searches text in all four languages, and the table reports the model's technical id.
 
 **RAGITE-10: Cutoff follows the model**
-The maximum cosine distance used by vector search belongs to the model in use. A build or table using a different model must not silently apply the cutoff measured for `potion-retrieval-32M`.
-Done when: the cutoff for the chosen multilingual model is recorded and a test shows it is applied; changing the model does not require editing the search logic.
+The maximum cosine distance used by vector search belongs to the model in use. A build or table using a different model must not silently apply the cutoff measured for `potion-retrieval-32M`. For `potion-multilingual-128M` the cutoff is stored per model in the build, initially `1.0` until calibrated privately.
+Done when: the cutoff for `potion-multilingual-128M` is recorded and a test shows it is applied; changing the model does not require editing the search logic.
 
 **RAGITE-11: Full-text search for the target languages**
 Full-text indexing and search work for English, German, Spanish and Portuguese, including case and diacritics, without requiring stemming.
@@ -70,12 +69,12 @@ Search combines vector and full-text ranking without an LLM or other external se
 Done when: tests show hybrid results, scores, ordering and limits with no network or model service.
 
 **RAGITE-13: Caller-defined fields in results and filters**
-A search can be restricted using fields Hausteich stores in its own tables. The fields named in Hausteich's query interface (sources, kinds, author, container, after, before) must be supported.
-Done when: tests cover each field. The matching rules and whether each field narrows before or after ranking are open in Hausteich and must be settled before this requirement is closed.
+A search can be restricted using fields Hausteich stores in its own tables. All six filters (`sources`, `kinds`, `author`, `container`, `after`, `before`) narrow candidates before ranking. `sources`, `kinds`, `author` and `container` use equality or `IN`; `after` is inclusive and `before` exclusive, both ISO-8601 UTC dates.
+Done when: tests cover each field and show that candidates are narrowed before ranking.
 
 **RAGITE-14: Chunk-level hits that Hausteich can group**
-A search returns chunk-level hits with document id, chunk id, offsets and score, so Hausteich can group several chunks of one item into one hit with its best passages.
-Done when: a test returns several chunks of one document and the caller can group them. Whether RAGite itself also returns grouped results is open.
+A search returns chunk-level hits with document id, chunk id, offsets and score, so Hausteich can group several chunks of one item into one hit with up to three best passages ordered by score. The item score is its best chunk score. RAGite itself need not return grouped results.
+Done when: a test returns several chunks of one document and the caller can group them into one hit per item.
 
 ### Updates, transactions and concurrency
 
@@ -94,9 +93,8 @@ RAGite accepts `text/plain`, `text/markdown`, `text/html` and Docling JSON from 
 Done when: tests insert each format, including a Docling document without picture data, and no binary content is stored.
 
 **RAGITE-18: Docling documents from docling-serve**
-Docling documents produced by the pinned docling-serve release produce the expected chunks, heading paths, pages and element references. The supported Docling schema versions are stated and tested, and the behavior for an unsupported version is decided.
-Done when: fixtures from the pinned release (a text PDF, a scanned PDF, a DOCX with headings and a table) pass tests.
-Open: the docling-serve release, schema version and unsupported-version behavior are deferred in Hausteich.
+Docling documents produced by `docling-serve` v1.43.0 produce the expected chunks, heading paths, pages and element references. RAGite accepts any `DoclingDocument`, records its schema version, and warns on an unknown version.
+Done when: fixtures from v1.43.0 (a text PDF, a scanned PDF, a DOCX with headings and a table) pass tests.
 
 **RAGITE-19: Later Rinnsale need no core change**
 Items from the later Rinnsale (folders, paperless-ngx) use the supported formats and caller-owned fields, so adding them does not require a change to RAGite's core.
