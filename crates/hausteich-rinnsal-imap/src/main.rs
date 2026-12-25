@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use hausteich_rinnsal_imap::cli;
-use hausteich_rinnsal_imap::rinnsal::{RegistrationDecision, Rinnsal};
+use hausteich_rinnsal_imap::rinnsal::{RegistrationDecision, Rinnsal, SyncReport};
 
 #[tokio::main]
 async fn main() {
@@ -35,25 +35,53 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "Registration approved for {} mailbox(es).",
                 state.sources.len()
             );
-            loop {
+            if once {
                 let report = rinnsal.sync_once(&state).await?;
-                for mailbox in &report.mailboxes {
-                    println!(
-                        "Synced {} message(s) for mailbox {:?} to source {} ({} delivered, {} deleted, {} unchanged).",
-                        mailbox.messages,
-                        mailbox.mailbox,
-                        mailbox.source_id,
-                        mailbox.delivered,
-                        mailbox.deleted,
-                        mailbox.unchanged
-                    );
+                print_sync_report(&report);
+                return Ok(());
+            }
+
+            let mut fetch_task = tokio::spawn({
+                let rinnsal = rinnsal.clone();
+                let state = state.clone();
+                async move { rinnsal.serve_fetches(&state).await }
+            });
+            let mut next_sync = tokio::time::Instant::now();
+            loop {
+                tokio::select! {
+                    fetch_result = &mut fetch_task => {
+                        return match fetch_result {
+                            Ok(Ok(())) => Err(Box::new(std::io::Error::other(
+                                "fetch service stopped unexpectedly",
+                            ))),
+                            Ok(Err(err)) => Err(Box::new(err)),
+                            Err(err) => Err(Box::new(std::io::Error::other(format!(
+                                "fetch service task failed: {err}"
+                            )))),
+                        };
+                    }
+                    _ = tokio::time::sleep_until(next_sync) => {
+                        let report = rinnsal.sync_once(&state).await?;
+                        print_sync_report(&report);
+                        next_sync = tokio::time::Instant::now() + sync_interval;
+                    }
                 }
-                if once {
-                    return Ok(());
-                }
-                tokio::time::sleep(sync_interval).await;
             }
         }
+    }
+}
+
+fn print_sync_report(report: &SyncReport) {
+    for mailbox in &report.mailboxes {
+        println!(
+            "Synced {} message(s) for mailbox {:?} to source {} ({} delivered, {} deleted, {} unchanged).",
+            mailbox.messages,
+            mailbox.mailbox,
+            mailbox.source_id,
+            mailbox.delivered,
+            mailbox.deleted,
+            mailbox.unchanged
+        );
     }
 }
 
