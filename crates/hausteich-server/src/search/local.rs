@@ -240,10 +240,8 @@ impl SearchCore for LocalSearchCore {
     }
 
     fn delete(&self, conn: &Connection, doc_id: CoreDocId) -> Result<(), SearchError> {
-        conn.execute(
-            "DELETE FROM search_chunks WHERE doc_id = ?1",
-            params![doc_id.0],
-        )?;
+        // One statement, with `search_chunks.doc_id ON DELETE CASCADE`, so a
+        // failure cannot leave chunks gone while the document remains.
         conn.execute(
             "DELETE FROM search_documents WHERE doc_id = ?1",
             params![doc_id.0],
