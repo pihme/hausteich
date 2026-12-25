@@ -20,7 +20,7 @@ mod search;
 mod storage;
 mod tls;
 
-use search::LocalSearchCore;
+use search::RagiteSearchCore;
 use storage::Storage;
 
 /// Configuration for starting the Hausteich server.
@@ -98,7 +98,8 @@ pub enum ServerError {
 /// Starts the HTTPS server and returns a handle to its address, fingerprint and shutdown.
 pub async fn start_server(config: ServerConfig) -> Result<RunningServer, ServerError> {
     let identity = tls::TlsIdentity::load_or_generate(&config.data_dir)?;
-    let search: Arc<dyn search::SearchCore> = Arc::new(LocalSearchCore::new());
+    let search: Arc<dyn search::SearchCore> =
+        Arc::new(RagiteSearchCore::new().map_err(storage::StorageError::from)?);
     let storage = Arc::new(Storage::open(&config.data_dir, search)?);
     let fingerprint = identity.fingerprint.clone();
     let state = AppState {

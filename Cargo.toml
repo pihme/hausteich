@@ -16,6 +16,8 @@ getrandom = "0.3"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "service", "tokio"] }
+ragite = { git = "https://github.com/pihme/ragite", rev = "eb49842e94b70413cdccb981973172065fec1fb6" }
+ragite-models = { git = "https://github.com/pihme/ragite", rev = "eb49842e94b70413cdccb981973172065fec1fb6", default-features = false, features = ["potion-multilingual-128M"] }
 rcgen = "0.14"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
