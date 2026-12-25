@@ -9,36 +9,33 @@ Assumptions about how Hausteich is built. Each line says where it comes from: **
 | Hausteich is headless. It has no user interface. | decided |
 | It is passive. It never reaches out to a mailbox, an archive or a folder; a Rinnsal brings the data. It does not call a Rinnsal either: a Rinnsal that can hand out originals stays connected and waits to be asked. | decided for sources, assumed for Rinnsale |
 | It talks REST over HTTP, for intake and for queries (SPEC.md). | decided |
+| The search and index core sits behind an internal boundary and can be replaced without changing the intake, query or MCP interfaces. | decided |
 | An MCP server is a thin adapter in front of the query interface, a separate small process in this repository. Hausteich itself stays REST only. | assumed |
 | It runs on the owner's home server and is reached inside the home network only. | decided |
 
-## Search core: RAGite
+## Search core: RAGite (first implementation, replaceable)
 
 | Assumption | Status |
 | --- | --- |
-| [RAGite](https://github.com/pihme/ragite) is the basis: SQLite as the store, embeddings on the CPU, hybrid search (vector plus full text), a link from every hit back to its document and position. | decided |
+| The search and index core sits behind an internal boundary and can be replaced without changing the intake, query or MCP interfaces. | decided |
+| [RAGite](https://github.com/pihme/ragite) is the first implementation: SQLite as the store, embeddings on the CPU, hybrid search (vector plus full text), a link from every hit back to its document and position. | decided |
 | One SQLite file holds everything. No other database. | assumed |
 | Embeddings are computed locally, by the model built into the RAGite build. | decided |
-| Chunking moves into Hausteich. RAGite keeps embedding, indexing and search. | decided |
+| Chunking belongs to Hausteich. RAGite's built-in cutters are reused where they suffice; a small chunker change can be made in RAGite, a large change or a new cutter in Hausteich. RAGite's built-in chunk length, overlap and heading rules are not binding for Hausteich. | decided |
 
 ### What RAGite has to change for this
 
-RAGite 1.1.5 cuts documents itself, with four built-in cutters chosen by the document's format, and a caller cannot supply one. Two open RAGite issues already describe the changes Hausteich needs:
-
-- [ragite#117](https://github.com/pihme/ragite/issues/117): a `Chunker` trait in `ragite-core` and a second Rust layer (working name `ragite-custom`) for a Rust program that embeds SQLite and registers its own chunkers. This is the way chunking can move into Hausteich while a document keeps its chunk list, offsets and heading path. The issue leaves four decisions open, among them whether this waits for the 2.0 crate that works without SQLite.
-- [ragite#108](https://github.com/pihme/ragite/issues/108): embed and index each chunk together with its heading path. For mail this is what lets every passage of a message be found together with its subject.
-
-Both touch requirements that RAGite's spec marks as closed, so they need the owner's decision there.
+The derived requirements are in [RAGITE.md](RAGITE.md). Existing RAGite issues, including #117, #108, #154, #155, #156, #157 and #158, are informative; all RAGite requirements may be reopened when the derived spec is consolidated there.
 
 ### Consequences and risks
 
 | Point | Status |
 | --- | --- |
-| Hausteich's server is written in Rust. ragite#117 only works for a Rust host that compiles against RAGite. | decided |
-| The owner's mail is in several languages. RAGite's built-in model, potion-retrieval-32M, is English. RAGite takes another model at build time (its REQ-23), not at run time, so Hausteich uses its own build. Candidate: potion-multilingual-128M (101 languages, MIT), which RAGite's spec lists but never benchmarked. Tracked in [ragite#154](https://github.com/pihme/ragite/issues/154). | open, important |
-| Vector search in RAGite goes through sqlite-vec, which as far as known compares against every stored vector. With 10 GB of mail that may be one to three million chunks. Whether queries stay fast enough is not known. Tracked in [ragite#155](https://github.com/pihme/ragite/issues/155). | open, to be measured (SPEC.md) |
-| Hausteich is RAGite's reference user. What it needs is filed there and collected in [ragite#156](https://github.com/pihme/ragite/issues/156); numbers from real use go back onto those issues. | decided |
-| Until ragite#117 lands, Hausteich uses RAGite's built-in cutters through the formats it already sends, and moves chunking when the change is there. | assumed |
+| Hausteich's server is written in Rust. RAGite has to be usable as a Rust library inside that process. | decided |
+| The first cut needs a multilingual embedding model covering English, German, Spanish and Portuguese. RAGite's built-in potion-retrieval-32M is English, so Hausteich uses its own build with another model. Candidate: potion-multilingual-128M (101 languages, MIT); model selection is open. | decided for the first cut; model open |
+| Vector search in RAGite goes through sqlite-vec, which as far as known compares against every stored vector. With 10 GB of mail that may be one to three million chunks. There is no performance target and no measurement commitment in the spec; the owner tests on his machine. If RAGite is not good enough, it is replaced. | accepted risk |
+| Hausteich is RAGite's reference user. What it needs is collected in [RAGITE.md](RAGITE.md). | decided |
+| Until a Rust embedding layer with caller-supplied chunkers exists, Hausteich uses RAGite's built-in cutters through the formats it already sends, and moves chunking when that layer is there. | assumed |
 
 ## Language model
 
