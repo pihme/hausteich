@@ -24,7 +24,7 @@ mod storage;
 mod tls;
 
 use fetch::FetchBroker;
-use search::LocalSearchCore;
+use search::RagiteSearchCore;
 use storage::Storage;
 
 /// Default time an application waits for the Rinnsal to deliver an original.
@@ -133,7 +133,8 @@ pub async fn start_server_with_fetch_config(
     fetch_config: FetchConfig,
 ) -> Result<RunningServer, ServerError> {
     let identity = tls::TlsIdentity::load_or_generate(&config.data_dir)?;
-    let search: Arc<dyn search::SearchCore> = Arc::new(LocalSearchCore::new());
+    let search: Arc<dyn search::SearchCore> =
+        Arc::new(RagiteSearchCore::new().map_err(storage::StorageError::from)?);
     let storage = Arc::new(Storage::open(&config.data_dir, search)?);
     let fetches = Arc::new(FetchBroker::new(
         Arc::clone(&storage),
