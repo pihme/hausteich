@@ -1,0 +1,57 @@
+# Commit prefixes follow the release rules in AGENTS.md (.github/scripts/release.py):
+#   runtime deps, shipped Docker base images and Nix locks that are release inputs -> fix(deps): patch release
+#   dev deps -> chore(deps-dev), GitHub Actions -> ci(deps), unshipped images and other Nix locks -> chore(deps): no release
+# A Nix lock is a release input when CI builds a released artifact inside that Nix
+# environment and the artifact depends on it (e.g. the Go toolchain of a released
+# binary); it is then also a release path in .github/release.json.
+# Never reword a Dependabot title into feat! (see AGENTS.md).
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: saturday
+    open-pull-requests-limit: 5
+    labels: [dependencies, ready-for-maintainer]
+    commit-message:
+      prefix: fix
+      include: scope
+    groups:
+      cargo-minor-and-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: saturday
+    open-pull-requests-limit: 5
+    labels: [dependencies, ready-for-maintainer]
+    commit-message:
+      prefix: ci
+      include: scope
+    groups:
+      actions-minor-and-patch:
+        update-types: [minor, patch]
+
+  # Nix shells in one group per block: one bundled PR per run and block.
+  # Release-input locks (see above) and other locks go into separate blocks, so each
+  # gets the right prefix: release inputs fix, all other locks chore. Add every extra
+  # shell (nix/<name>/flake.lock) under `directories:` of the matching block; for locks
+  # that are not release inputs, copy this block with `prefix: chore` and its own group.
+  - package-ecosystem: nix
+    directories:
+      - /nix/reference-env
+    schedule:
+      interval: weekly
+      day: saturday
+    open-pull-requests-limit: 5
+    labels: [dependencies, ready-for-maintainer]
+    commit-message:
+      # fix when the locks in this block are release inputs (see above), otherwise chore.
+      prefix: chore
+      include: scope
+    groups:
+      nix:
+        patterns: ["*"]
+

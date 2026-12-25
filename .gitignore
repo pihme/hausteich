@@ -1,0 +1,18 @@
+# OS and editors
+.DS_Store
+.idea/
+.vscode/
+*.iml
+*.log
+# Secrets: never commit them
+.env
+.env.*
+!.env.example
+# release.py output
+release-out/
+# Nix dev shells
+/result
+.pip/
+
+# Rust
+/target/
