@@ -1,0 +1,7 @@
+//! Offline first-cut acceptance support for Hausteich.
+//!
+//! The acceptance suite assembles the real server, the IMAP Rinnsal, the MCP
+//! adapter and a synthetic IMAP server. This crate holds only test-grade
+//! support code; the acceptance scenarios live in `tests/`.
+
+pub mod mock_imap;

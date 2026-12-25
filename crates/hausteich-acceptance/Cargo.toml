@@ -1,0 +1,18 @@
+[package]
+name = "hausteich-acceptance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+hausteich-client = { path = "../hausteich-client" }
+hausteich-mcp = { path = "../hausteich-mcp" }
+hausteich-rinnsal-imap = { path = "../hausteich-rinnsal-imap" }
+hausteich-server = { path = "../hausteich-server" }
+serde_json.workspace = true
+tempfile = "3"
