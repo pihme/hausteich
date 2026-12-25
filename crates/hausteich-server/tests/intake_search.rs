@@ -1107,6 +1107,81 @@ async fn tc_14_tc_23_tc_90_delete_item_descendants_and_unknown_id() {
     assert_eq!(chunks, 0);
 }
 
+// TC-23: a failed delete rolls back both the item row and its search rows, so
+// the item stays fetchable and searchable; a later successful delete removes
+// both.
+#[tokio::test]
+async fn tc_23_failed_delete_keeps_item_and_chunks() {
+    let ts = TestServer::start().await;
+    let source = approve_source(&ts, "INBOX", "mail").await;
+    let body = json!({
+        "version": "v1",
+        "format": "text/plain",
+        "text": "atomicdeleteword stays searchable after a failed delete"
+    });
+    assert_eq!(put_item(&ts, &source, "msg-1", &body).await.status, 201);
+
+    let db_path = ts.data_dir.join("hausteich.sqlite3");
+    let conn = rusqlite::Connection::open(&db_path).expect("open database");
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .expect("busy timeout");
+    conn.execute_batch(
+        "CREATE TRIGGER abort_item_delete
+         BEFORE DELETE ON items
+         WHEN OLD.external_id = 'msg-1'
+         BEGIN
+             SELECT RAISE(ABORT, 'injected item delete failure');
+         END;",
+    )
+    .expect("inject failing trigger");
+
+    let failed = delete_item(&ts, &source, "msg-1").await;
+    assert_eq!(failed.status, 500, "body: {}", failed.text());
+
+    assert_eq!(get_item(&ts, &source, "msg-1").await.status, 200);
+    let search_result: Value = search(&ts, &json!({"query": "atomicdeleteword", "limit": 10}))
+        .await
+        .json()
+        .expect("search JSON");
+    assert_eq!(search_result["hits"].as_array().unwrap().len(), 1);
+    let (documents, chunks): (i64, i64) = conn
+        .query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM search_documents WHERE source = ?1),
+                (SELECT COUNT(*) FROM search_chunks c
+                 JOIN search_documents d ON d.doc_id = c.doc_id
+                 WHERE d.source = ?1)",
+            [&source.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("search row counts after failed delete");
+    assert_eq!(documents, 1);
+    assert!(chunks > 0);
+
+    conn.execute_batch("DROP TRIGGER abort_item_delete;")
+        .expect("remove failing trigger");
+    assert_eq!(delete_item(&ts, &source, "msg-1").await.status, 204);
+    assert_eq!(get_item(&ts, &source, "msg-1").await.status, 404);
+    let after_delete: Value = search(&ts, &json!({"query": "atomicdeleteword", "limit": 10}))
+        .await
+        .json()
+        .expect("search JSON");
+    assert_eq!(after_delete["hits"].as_array().unwrap().len(), 0);
+    let (documents, chunks): (i64, i64) = conn
+        .query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM search_documents WHERE source = ?1),
+                (SELECT COUNT(*) FROM search_chunks c
+                 JOIN search_documents d ON d.doc_id = c.doc_id
+                 WHERE d.source = ?1)",
+            [&source.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("search row counts after delete");
+    assert_eq!(documents, 0);
+    assert_eq!(chunks, 0);
+}
+
 // TC-24: the item list returns ids and versions in id order with an exclusive
 // after cursor and a limit, page by page, and reflects replacements.
 #[tokio::test]
