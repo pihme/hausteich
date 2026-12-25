@@ -38,7 +38,7 @@ pub fn parse_message(
         Some(id) => format!("msg-{}", sha256_hex(id.as_bytes())),
         None => format!("raw-{}", sha256_hex(raw)),
     };
-    let version = version(folder, flags, raw);
+    let version = version(folder, flags);
     let (format, text) = select_body(&message);
     let title = message
         .subject()
@@ -220,7 +220,7 @@ fn format_date_utc(date: &DateTime) -> String {
     DateTime::from_timestamp(date.to_timestamp()).to_rfc3339()
 }
 
-fn version(folder: &str, flags: &[String], raw: &[u8]) -> String {
+fn version(folder: &str, flags: &[String]) -> String {
     let mut sorted_flags: Vec<&str> = flags.iter().map(String::as_str).collect();
     sorted_flags.sort_unstable();
 
@@ -232,7 +232,6 @@ fn version(folder: &str, flags: &[String], raw: &[u8]) -> String {
         hasher.update(flag.as_bytes());
         hasher.update(b"\0");
     }
-    hasher.update(raw);
     format!("v1-{}", hex(&hasher.finalize()))
 }
 
