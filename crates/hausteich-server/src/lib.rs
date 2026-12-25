@@ -143,9 +143,12 @@ fn router(state: AppState) -> Router {
         .route("/v1/registrations", post(api::register))
         .route("/v1/registrations/{registration}", get(api::poll))
         .route("/v1/tls-fingerprint", get(api::tls_fingerprint))
+        .route("/v1/sources/{source}/items", get(api::list_items))
         .route(
             "/v1/sources/{source}/items/{id}",
-            put(api::put_item).get(api::get_item),
+            put(api::put_item)
+                .get(api::get_item)
+                .delete(api::delete_item),
         )
         .route("/v1/search", post(api::search))
         .with_state(state)

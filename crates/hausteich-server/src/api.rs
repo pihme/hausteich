@@ -1,7 +1,7 @@
 //! REST endpoint handlers for registrations and the certificate fingerprint.
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::search::{SearchError, SearchFilters, SearchRequest};
-use crate::storage::{ItemInput, PutItemOutcome, SearchHit, StorageError, StoredItem};
+use crate::storage::{
+    ItemInput, PutItemOutcome, SearchHit, StorageError, StoredItem, DEFAULT_ITEM_LIST_LIMIT,
+    MAX_ITEM_LIST_LIMIT,
+};
 use crate::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -157,6 +160,64 @@ pub(super) async fn get_item(
             Json(json!({"error": "item not found"})),
         )
             .into_response(),
+        Err(err) => storage_error_response(err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ListItemsQuery {
+    #[serde(default)]
+    pub after: Option<String>,
+    #[serde(default)]
+    pub limit: Option<String>,
+}
+
+pub(super) async fn list_items(
+    State(state): State<AppState>,
+    Path(source_id): Path<String>,
+    Query(query): Query<ListItemsQuery>,
+) -> Response {
+    let limit = match query.limit.as_deref() {
+        None => DEFAULT_ITEM_LIST_LIMIT,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(limit) if (1..=MAX_ITEM_LIST_LIMIT).contains(&limit) => limit,
+            _ => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({
+                        "error": format!("limit must be between 1 and {MAX_ITEM_LIST_LIMIT}")
+                    })),
+                )
+                    .into_response();
+            }
+        },
+    };
+    let after = query.after.as_deref().filter(|after| !after.is_empty());
+    match state.storage.list_items(&source_id, after, limit) {
+        Ok(items) => {
+            let items: Vec<Value> = items
+                .into_iter()
+                .map(|item| json!({"id": item.id, "version": item.version}))
+                .collect();
+            (StatusCode::OK, Json(json!({"items": items}))).into_response()
+        }
+        Err(err) => storage_error_response(err),
+    }
+}
+
+pub(super) async fn delete_item(
+    State(state): State<AppState>,
+    Path((source_id, item_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(token) = bearer_token(&headers) else {
+        return unauthorized_with("missing or invalid source token");
+    };
+    if let Err(err) = state.storage.authorize_source(&source_id, token) {
+        return storage_error_response(err);
+    }
+    match state.storage.delete_item(&source_id, &item_id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => storage_error_response(err),
     }
 }
@@ -381,6 +442,11 @@ pub(super) fn storage_error_response(err: StorageError) -> Response {
         StorageError::NotFound => (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "registration not found"})),
+        )
+            .into_response(),
+        StorageError::SourceNotFound => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "source not found"})),
         )
             .into_response(),
         StorageError::ItemNotFound => (

@@ -2,7 +2,7 @@
 
 Working title. A private store for one household's own data, the small counterpart of a data lake: the pond by the house. Part of [Doce Lar](https://github.com/pihme/doce-lar).
 
-Status: the tracer bullet is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, item intake with chunking/indexing, item reads, search and SQLite storage. The item list, deletion, originals, revocation, the IMAP Rinnsal and the MCP adapter follow in later issues.
+Status: the tracer bullet is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, item intake with chunking/indexing, versioned replacement, deletion with parent cascade, paged item listing, item reads, search and SQLite storage. Originals, revocation, the IMAP Rinnsal and the MCP adapter follow in later issues.
 
 ## What it is
 
@@ -56,8 +56,10 @@ Implemented HTTPS endpoints:
 
 - `POST /v1/registrations` — propose a Rinnsal name and one or more sources; returns a registration id and secret.
 - `GET /v1/registrations/{registration}` with `Authorization: Bearer <secret>` — answers `pending`, `approved` (with sources and source tokens) or `denied`.
-- `PUT /v1/sources/{source}/items/{id}` with `Authorization: Bearer <source token>` — deliver an item with common fields and custom `fields` (201 for a new id, 200 for the same version or a replacement). Attachments require a held `parent`.
+- `PUT /v1/sources/{source}/items/{id}` with `Authorization: Bearer <source token>` — deliver an item with common fields and custom `fields` (201 for a new id, 200 for the same version or a replacement). A new version replaces the stored text, all common and custom fields and chunks as a whole, keeping the same doc id. Attachments require a held `parent`.
 - `GET /v1/sources/{source}/items/{id}` — read the stored text and all fields of one item.
+- `DELETE /v1/sources/{source}/items/{id}` with `Authorization: Bearer <source token>` — remove the item, its chunks and the items that name it as `parent` (descendants); answers `204`, also for an unknown id.
+- `GET /v1/sources/{source}/items?after={id}&limit={n}` — paged item list in id order; answers `{"items": [{"id": "...", "version": "..."}]}`. `after` is exclusive by id; `limit` is 1 to 1000 and defaults to 100. Invalid limits answer `422`, an unknown source `404`.
 - `POST /v1/search` — search with `query`, `filters` (`sources`, `kinds`, `author`, `after`, `before`, `container`) and `limit`; answers `{"hits": [...]}` with one grouped hit per item, up to three best passages, item score equal to best chunk score and all item metadata fields.
 - `GET /v1/tls-fingerprint` — the certificate SHA-256 fingerprint (also shown in the admin UI).
 - `GET /` — admin UI: pending registrations, edit proposed source names and kinds, save, approve or deny.
