@@ -39,6 +39,8 @@ Later crates for the folder and paperless-ngx Rinnsale and the MCP adapter are a
 ```bash
 git clone https://github.com/pihme/hausteich.git
 cd hausteich
+nix develop ./nix/reference-env -c cargo fetch --locked
+nix develop ./nix/reference-env -c ./scripts/fetch-ragite-model.sh
 nix develop ./nix/reference-env -c cargo test --workspace
 ```
 
@@ -122,7 +124,9 @@ For `PUT /v1/sources/{source}/fetches/{fetch}`:
 
 The server also refuses original bodies above its configured limit with `413` and resolves the waiting original request with `413`. It never writes original bytes to SQLite. The library defaults are 10 seconds and 50 MB (`DEFAULT_FETCH_TIMEOUT`, `DEFAULT_MAX_ORIGINAL_BYTES`); tests can configure them with `FetchConfig` and `start_server_with_fetch_config`.
 
-The search and index core sits behind Hausteich's internal boundary in `crates/hausteich-server/src/search`. Until the RAGite crates land, a temporary local SQLite backend in that boundary provides chunking for the four accepted formats, title context, deterministic offline embeddings, full-text search with the six filters and the recorded `potion-multilingual-128M` model descriptor.
+The search and index core sits behind Hausteich's internal boundary in `crates/hausteich-server/src/search`. Its RAGite adapter (`search/ragite.rs`) uses the RAGite Rust library, pinned to RAGite commit `eb49842e94b70413cdccb981973172065fec1fb6`: RAGite's built-in cutters cut the four accepted formats, `ragite::Context::prepare` adds the item title as the outermost heading-path entry, and the built-in `potion-multilingual-128M` model from `ragite-models` computes embeddings locally on the CPU. The RAGite table stores the model descriptor (technical id, dimension 256 and cosine cutoff 1.0) in SQLite, and grouped hybrid search uses RAGite's candidate filter for the six Hausteich pre-filters. Hausteich owns SQLite and its transactions; RAGite never opens a database or commits.
+
+RAGite keeps its model files as Git LFS objects, so a fresh Cargo git checkout contains LFS pointer files until they are hydrated. Run `cargo fetch --locked` and then `./scripts/fetch-ragite-model.sh` (in the Nix reference environment) before building or testing. The script downloads or reuses the pinned Hugging Face revision in `${XDG_CACHE_HOME:-$HOME/.cache}/hausteich/potion-multilingual-128M`, verifies the model, tokenizer and config SHA-256 hashes, and copies the real files into every Cargo checkout of the pinned RAGite revision. Model weights are not committed to Hausteich. CI runs the same steps before formatting, linting and tests; after hydration the tests themselves do not use the network.
 
 ## Contributing
 
