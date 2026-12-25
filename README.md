@@ -2,7 +2,7 @@
 
 Working title. A private store for one household's own data, the small counterpart of a data lake: the pond by the house. Part of [Doce Lar](https://github.com/pihme/doce-lar).
 
-Status: the tracer bullet is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, item intake with chunking/indexing, versioned replacement, deletion with parent cascade, paged item listing, item reads, search, WAL-mode SQLite storage with concurrent searches and writer connections, and the original fetch path. The IMAP Rinnsal registers one or more mailboxes as sources, performs incremental sync of message bodies and metadata (attachments are listed in `fields.attachments` only), and while it runs holds a fetch long-poll open for each source so it can return the raw message read-only. It compares each mailbox with the pond's paged item list, delivers only new or changed messages, updates moved messages in place and removes messages that disappeared. Revocation, attachment conversion, the folder and paperless-ngx Rinnsale and the MCP adapter follow in later issues.
+Status: the tracer bullet is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, item intake with chunking/indexing, versioned replacement, deletion with parent cascade, paged item listing, item reads, search, WAL-mode SQLite storage with concurrent searches and writer connections, the original fetch path, and the stdio MCP adapter. The IMAP Rinnsal registers one or more mailboxes as sources, performs incremental sync of message bodies and metadata (attachments are listed in `fields.attachments` only), and while it runs holds a fetch long-poll open for each source so it can return the raw message read-only. It compares each mailbox with the pond's paged item list, delivers only new or changed messages, updates moved messages in place and removes messages that disappeared. Revocation, attachment conversion and the folder and paperless-ngx Rinnsale follow in later issues.
 
 ## What it is
 
@@ -29,10 +29,11 @@ The server and Rinnsale are Rust. The toolchain and build/test environment is th
 The workspace under `crates/` has:
 
 - `crates/hausteich-server` — the HTTPS server, admin UI and SQLite storage.
-- `crates/hausteich-client` — the pinned HTTPS client used by Rinnsale and tests (SHA-256 certificate pinning, registration polling, item delivery, paged item listing, deletion and original fetch long-poll/delivery/error protocol).
+- `crates/hausteich-client` — the pinned HTTPS client used by Rinnsale, the MCP adapter and tests (SHA-256 certificate pinning, registration polling, item delivery, paged item listing, deletion, item reads, search and original fetch long-poll/delivery/error protocol).
 - `crates/hausteich-rinnsal-imap` — the long-running IMAP Rinnsal binary. It proposes its mailboxes as sources, polls for approval, stores source tokens locally, reads configured IMAP folders read-only, delivers message bodies and metadata to Hausteich, and holds the per-source fetch long-poll while running to hand out raw messages as `message/rfc822`.
+- `crates/hausteich-mcp` — the separate stdio MCP adapter binary offering `search`, `get_item` and `get_original` over the query interface.
 
-Later crates for the folder and paperless-ngx Rinnsale and the MCP adapter are added under `crates/` as separate binaries/crates.
+Later crates for the folder and paperless-ngx Rinnsale are added under `crates/` as separate binaries/crates.
 
 ## Getting started
 
@@ -94,6 +95,34 @@ Every sync reads configured folders with `EXAMINE` and fetches messages with `BO
 - `fields.recipients`, `fields.thread` (from `References`/`In-Reply-To`) and `fields.attachments` (`name`, `media_type`, `size`). Attachments are listed in the manifest only in this cut.
 
 The process stays running, repeats the incremental sync on `sync_interval_secs` and concurrently holds `GET /v1/sources/{source}/fetches` open for every approved source. When a fetch task arrives it scans only its own configured mailbox and folders read-only (`EXAMINE` and `BODY.PEEK[]`), matches the item by recomputing its external id from the message rather than following the locator, and delivers the exact raw message as `message/rfc822`. Missing messages are reported gone; messages above the 50 MB limit are reported too large. If the connection drops it retries while the process runs; stopping the process closes the call and makes the source offline. Pass `--once` to run one sync pass and exit (no fetch service). CLI options can override the config: `--server-url`, `--fingerprint`, `--name`, `--state-file`, `--poll-interval-ms`, `--sync-interval-secs` and `--once`. Failed IMAP logins and rejected/revoked source tokens fail with clear errors without printing passwords or tokens.
+
+### Run the MCP adapter
+
+`hausteich-mcp` is a small separate process that speaks the Model Context Protocol over stdio (newline-delimited JSON-RPC 2.0: `initialize`/`notifications/initialized`, `ping`, `tools/list` and `tools/call`, with standard JSON-RPC protocol errors). It talks only to the configured Hausteich server over the same pinned TLS connection as the Rinnsale; it has no send tool and sends data nowhere else.
+
+Configure the pinned server URL and certificate SHA-256 fingerprint with a JSON file, environment variables or CLI flags (CLI overrides environment, environment overrides file):
+
+```json
+{
+  "server_url": "https://hausteich.local:8443",
+  "fingerprint": "00:11:22:..."
+}
+```
+
+```bash
+nix develop ./nix/reference-env -c cargo run -p hausteich-mcp -- \
+  --server-url https://hausteich.local:8443 --fingerprint 00:11:22:...
+```
+
+or pass the JSON file with `--config ./mcp.json`, or set `HAUSTEICH_MCP_CONFIG`, `HAUSTEICH_SERVER_URL` and `HAUSTEICH_FINGERPRINT`. MCP hosts usually launch it directly with `hausteich-mcp` as the command and those flags or environment variables. Protocol messages are the only stdout output; diagnostics go to stderr.
+
+`tools/list` offers exactly three read-only tools:
+
+- `search` takes the `POST /v1/search` body (`query`, optional `filters` and `limit`) and returns Hausteich's response unchanged as structured content (`{"hits": [...]}`) and JSON text.
+- `get_item` takes `source` and `id`, calls `GET /v1/sources/{source}/items/{id}`, and returns the stored `text` and all fields unchanged.
+- `get_original` takes `source` and `id` and calls `GET /v1/sources/{source}/items/{id}/original`. On `200` it returns structured content with the exact original bytes base64-encoded in `content_base64`, plus `media_type`, `title`, `extension`, `size`, `source` and `id` (title and identifiers come from the item metadata; extension is derived from the media type and title). On `503` it returns `isError: true` with structured `{"status": 503, "retry_after_seconds": <Retry-After>}`; on `410` it returns `isError: true` with structured `{"status": 410}`. It never falls back to stored text.
+
+Tool call results include both `structuredContent` (the JSON object) and a matching JSON `content` text block.
 
 Implemented HTTPS endpoints:
 
