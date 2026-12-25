@@ -65,6 +65,54 @@ async fn get_item(ts: &TestServer, source: &ApprovedSource, id: &str) -> ClientR
     ts.client.get(&path).await.expect("GET request completes")
 }
 
+async fn delete_item(ts: &TestServer, source: &ApprovedSource, id: &str) -> ClientResponse {
+    let path = format!("/v1/sources/{}/items/{id}", source.id);
+    ts.client
+        .send("DELETE", &path, Some(&source.token), None, None)
+        .await
+        .expect("DELETE request completes")
+}
+
+async fn list_items(ts: &TestServer, source_id: &str, query: &str) -> ClientResponse {
+    let suffix = if query.is_empty() {
+        String::new()
+    } else {
+        format!("?{query}")
+    };
+    ts.client
+        .get(&format!("/v1/sources/{source_id}/items{suffix}"))
+        .await
+        .expect("item list request completes")
+}
+
+fn list_ids_and_versions(response: &ClientResponse) -> Vec<(String, String)> {
+    assert_eq!(response.status, 200, "body: {}", response.text());
+    let body: Value = response.json().expect("item list JSON");
+    body["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .map(|item| {
+            assert!(item["id"].is_string(), "item id must be a string: {item}");
+            assert!(
+                item["version"].is_string(),
+                "item version must be a string: {item}"
+            );
+            (
+                item["id"].as_str().unwrap().to_string(),
+                item["version"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+    items
+        .iter()
+        .map(|(id, version)| (id.to_string(), version.to_string()))
+        .collect()
+}
+
 async fn search(ts: &TestServer, body: &Value) -> ClientResponse {
     ts.client
         .post_json("/v1/search", body)
@@ -740,6 +788,404 @@ async fn tc_12_tc_17_same_version_noop_and_new_version_replaces_item() {
 
     // A different external id is created, not updated.
     assert_eq!(put_item(&ts, &source, "msg-2", &v2).await.status, 201);
+}
+
+// TC-12, TC-14, TC-17, TC-90, TC-92: a new version replaces text, all common
+// and custom fields (including role, parent and locator), chunks and search
+// metadata with the same stable document id; failed replacements leave the old
+// item intact.
+#[tokio::test]
+async fn tc_12_tc_14_tc_17_tc_90_tc_92_replacement_replaces_all_fields_and_chunks() {
+    let ts = TestServer::start().await;
+    let source = approve_source(&ts, "INBOX", "mail").await;
+
+    for (id, text) in [
+        ("parent-old", "first parent"),
+        ("parent-new", "second parent"),
+    ] {
+        let body = json!({
+            "version": "p1",
+            "format": "text/plain",
+            "text": text
+        });
+        assert_eq!(put_item(&ts, &source, id, &body).await.status, 201);
+    }
+
+    let v1 = json!({
+        "version": "v1",
+        "format": "text/plain",
+        "text": "oldmoveword in the original folder",
+        "title": "Old subject",
+        "author": "Alice",
+        "date": "2026-01-01T00:00:00Z",
+        "container": "INBOX/Offers",
+        "tags": ["unseen"],
+        "privacy": "default",
+        "role": "attachment",
+        "parent": "parent-old",
+        "locator": "imap://INBOX/msg-1",
+        "fields": {"thread": "t-old", "nested": {"a": 1}}
+    });
+    assert_eq!(put_item(&ts, &source, "move-1", &v1).await.status, 201);
+
+    let db_path = ts.data_dir.join("hausteich.sqlite3");
+    let doc_id_before: i64 = {
+        let conn = rusqlite::Connection::open(&db_path).expect("open database");
+        conn.query_row(
+            "SELECT doc_id FROM items WHERE source_id = ?1 AND external_id = 'move-1'",
+            [&source.id],
+            |row| row.get(0),
+        )
+        .expect("doc id before")
+    };
+
+    let v2 = json!({
+        "version": "v2",
+        "format": "text/plain",
+        "text": "newmoveword in the archive folder",
+        "title": "New subject",
+        "author": "Bob",
+        "date": "2026-02-02T00:00:00Z",
+        "container": "Archive/2026",
+        "tags": ["seen", "archived"],
+        "privacy": "sensitive",
+        "role": "attachment",
+        "parent": "parent-new",
+        "locator": "imap://Archive/msg-9",
+        "fields": {"thread": "t-new", "nested": {"b": 2}, "extra": ["x"]}
+    });
+    let replaced = put_item(&ts, &source, "move-1", &v2).await;
+    assert_eq!(replaced.status, 200, "body: {}", replaced.text());
+
+    let item: Value = get_item(&ts, &source, "move-1")
+        .await
+        .json()
+        .expect("item JSON");
+    assert_eq!(item["id"], "move-1");
+    assert_eq!(item["source"], source.id);
+    for field in [
+        "version",
+        "format",
+        "text",
+        "title",
+        "author",
+        "date",
+        "container",
+        "tags",
+        "privacy",
+        "role",
+        "parent",
+        "locator",
+        "fields",
+    ] {
+        assert_eq!(item[field], v2[field], "field {field} after replacement");
+    }
+
+    let (doc_id_after, doc_count, old_chunk_count): (i64, i64, i64) = {
+        let conn = rusqlite::Connection::open(&db_path).expect("open database");
+        let doc_id = conn
+            .query_row(
+                "SELECT doc_id FROM items WHERE source_id = ?1 AND external_id = 'move-1'",
+                [&source.id],
+                |row| row.get(0),
+            )
+            .expect("doc id after");
+        let doc_count = conn
+            .query_row("SELECT COUNT(*) FROM search_documents", [], |row| {
+                row.get(0)
+            })
+            .expect("search document count");
+        let old_chunk_count = conn
+            .query_row(
+                "SELECT COUNT(*) FROM search_chunks WHERE doc_id = ?1 AND indexed_text LIKE '%oldmoveword%'",
+                [doc_id],
+                |row| row.get(0),
+            )
+            .expect("old chunk count");
+        (doc_id, doc_count, old_chunk_count)
+    };
+    assert_eq!(doc_id_after, doc_id_before, "document id stays stable");
+    assert_eq!(doc_count, 3, "no stale document left behind");
+    assert_eq!(old_chunk_count, 0, "old chunks are replaced as a whole");
+
+    let old_hits = search(&ts, &json!({"query": "oldmoveword", "limit": 10})).await;
+    let old_hits: Value = old_hits.json().expect("search JSON");
+    assert_eq!(old_hits["hits"].as_array().unwrap().len(), 0);
+
+    let new_hits = search(&ts, &json!({"query": "newmoveword", "limit": 10})).await;
+    let new_hits: Value = new_hits.json().expect("search JSON");
+    let hits = new_hits["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["id"], "move-1");
+    assert_eq!(hits[0]["version"], "v2");
+    assert_eq!(hits[0]["parent"], "parent-new");
+    assert_eq!(hits[0]["locator"], "imap://Archive/msg-9");
+    assert_eq!(hits[0]["tags"], json!(["seen", "archived"]));
+    assert_eq!(hits[0]["privacy"], "sensitive");
+    assert_eq!(hits[0]["fields"], v2["fields"]);
+
+    // A failed replacement leaves the previous version and its chunks intact.
+    let bad_docling = json!({
+        "version": "v3",
+        "format": "application/vnd.docling.document+json",
+        "text": "not a Docling document",
+        "title": "Broken update"
+    });
+    assert_eq!(
+        put_item(&ts, &source, "move-1", &bad_docling).await.status,
+        422
+    );
+    let missing_parent = json!({
+        "version": "v4",
+        "format": "text/plain",
+        "text": "should not replace the archived version",
+        "role": "attachment"
+    });
+    assert_eq!(
+        put_item(&ts, &source, "move-1", &missing_parent)
+            .await
+            .status,
+        422
+    );
+    let after_failures: Value = get_item(&ts, &source, "move-1")
+        .await
+        .json()
+        .expect("item JSON");
+    assert_eq!(after_failures["version"], "v2");
+    assert_eq!(after_failures["text"], v2["text"]);
+    let still_new = search(&ts, &json!({"query": "newmoveword", "limit": 10})).await;
+    let still_new: Value = still_new.json().expect("search JSON");
+    assert_eq!(still_new["hits"].as_array().unwrap().len(), 1);
+    let never_stored = search(&ts, &json!({"query": "should not replace", "limit": 10})).await;
+    let never_stored: Value = never_stored.json().expect("search JSON");
+    assert_eq!(never_stored["hits"].as_array().unwrap().len(), 0);
+}
+
+// TC-14, TC-23, TC-90: deleting an item removes it and its chunks, is
+// source-scoped and token-authenticated, answers 204 for an unknown id, and
+// removes items that name it as parent (descendants too).
+#[tokio::test]
+async fn tc_14_tc_23_tc_90_delete_item_descendants_and_unknown_id() {
+    let ts = TestServer::start().await;
+    let source = approve_source(&ts, "INBOX", "mail").await;
+    let other_source = approve_source(&ts, "Archive", "document").await;
+
+    let parent = json!({
+        "version": "v1",
+        "format": "text/plain",
+        "text": "parent uniqueparentword"
+    });
+    assert_eq!(put_item(&ts, &source, "msg-1", &parent).await.status, 201);
+    let child = json!({
+        "version": "v1",
+        "format": "text/plain",
+        "text": "child uniquechildword",
+        "role": "attachment",
+        "parent": "msg-1"
+    });
+    assert_eq!(put_item(&ts, &source, "att-1", &child).await.status, 201);
+    let grandchild = json!({
+        "version": "v1",
+        "format": "text/plain",
+        "text": "grandchild uniquegrandchildword",
+        "role": "attachment",
+        "parent": "att-1"
+    });
+    assert_eq!(
+        put_item(&ts, &source, "att-2", &grandchild).await.status,
+        201
+    );
+    let unrelated = json!({
+        "version": "v1",
+        "format": "text/plain",
+        "text": "unrelated uniqueunrelatedword"
+    });
+    assert_eq!(
+        put_item(&ts, &source, "msg-2", &unrelated).await.status,
+        201
+    );
+    let other_parent = json!({
+        "version": "v1",
+        "format": "text/plain",
+        "text": "other source uniqueotherword"
+    });
+    assert_eq!(
+        put_item(&ts, &other_source, "msg-1", &other_parent)
+            .await
+            .status,
+        201
+    );
+
+    // Deleting an unknown id is a 204 no-op.
+    assert_eq!(delete_item(&ts, &source, "missing-id").await.status, 204);
+
+    // DELETE requires the source's own token and writes nothing otherwise.
+    let path = format!("/v1/sources/{}/items/msg-1", source.id);
+    let missing = ts
+        .client
+        .send("DELETE", &path, None, None, None)
+        .await
+        .expect("request completes");
+    assert_eq!(missing.status, 401);
+    let wrong_source = ts
+        .client
+        .send("DELETE", &path, Some(&other_source.token), None, None)
+        .await
+        .expect("request completes");
+    assert_eq!(wrong_source.status, 403);
+    assert_eq!(get_item(&ts, &source, "msg-1").await.status, 200);
+
+    // Deleting the parent removes direct and further descendants.
+    let deleted = delete_item(&ts, &source, "msg-1").await;
+    assert_eq!(deleted.status, 204, "body: {}", deleted.text());
+    assert_eq!(get_item(&ts, &source, "msg-1").await.status, 404);
+    assert_eq!(get_item(&ts, &source, "att-1").await.status, 404);
+    assert_eq!(get_item(&ts, &source, "att-2").await.status, 404);
+    assert_eq!(get_item(&ts, &source, "msg-2").await.status, 200);
+    assert_eq!(get_item(&ts, &other_source, "msg-1").await.status, 200);
+
+    for query in [
+        "uniqueparentword",
+        "uniquechildword",
+        "uniquegrandchildword",
+    ] {
+        let response = search(&ts, &json!({"query": query, "limit": 10})).await;
+        let result: Value = response.json().expect("search JSON");
+        assert_eq!(
+            result["hits"].as_array().unwrap().len(),
+            0,
+            "deleted text {query} is no longer searchable"
+        );
+    }
+    let still_there = search(&ts, &json!({"query": "uniqueunrelatedword", "limit": 10})).await;
+    let still_there: Value = still_there.json().expect("search JSON");
+    assert_eq!(still_there["hits"].as_array().unwrap().len(), 1);
+    let other_source_hit = search(&ts, &json!({"query": "uniqueotherword", "limit": 10})).await;
+    let other_source_hit: Value = other_source_hit.json().expect("search JSON");
+    assert_eq!(other_source_hit["hits"].as_array().unwrap().len(), 1);
+
+    // Deleting an already deleted id is still 204.
+    assert_eq!(delete_item(&ts, &source, "msg-1").await.status, 204);
+
+    // Deleting a child leaves its parent alone.
+    let parent2 = json!({
+        "version": "v1",
+        "format": "text/plain",
+        "text": "second parent"
+    });
+    assert_eq!(put_item(&ts, &source, "msg-3", &parent2).await.status, 201);
+    let child2 = json!({
+        "version": "v1",
+        "format": "text/plain",
+        "text": "second child",
+        "role": "attachment",
+        "parent": "msg-3"
+    });
+    assert_eq!(put_item(&ts, &source, "att-3", &child2).await.status, 201);
+    assert_eq!(delete_item(&ts, &source, "att-3").await.status, 204);
+    assert_eq!(get_item(&ts, &source, "att-3").await.status, 404);
+    assert_eq!(get_item(&ts, &source, "msg-3").await.status, 200);
+
+    // Removing every item of the source leaves no stale search rows.
+    assert_eq!(delete_item(&ts, &source, "msg-2").await.status, 204);
+    assert_eq!(delete_item(&ts, &source, "msg-3").await.status, 204);
+    assert!(list_ids_and_versions(&list_items(&ts, &source.id, "").await).is_empty());
+    let db_path = ts.data_dir.join("hausteich.sqlite3");
+    let conn = rusqlite::Connection::open(&db_path).expect("open database");
+    let (documents, chunks): (i64, i64) = conn
+        .query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM search_documents WHERE source = ?1),
+                (SELECT COUNT(*) FROM search_chunks c
+                 JOIN search_documents d ON d.doc_id = c.doc_id
+                 WHERE d.source = ?1)",
+            [&source.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("search row counts");
+    assert_eq!(documents, 0);
+    assert_eq!(chunks, 0);
+}
+
+// TC-24: the item list returns ids and versions in id order with an exclusive
+// after cursor and a limit, page by page, and reflects replacements.
+#[tokio::test]
+async fn tc_24_item_list_orders_and_pages_by_id() {
+    let ts = TestServer::start().await;
+    let source = approve_source(&ts, "INBOX", "mail").await;
+    let other_source = approve_source(&ts, "Archive", "document").await;
+
+    for (id, version) in [("b", "vb1"), ("a", "va1"), ("d", "vd1"), ("c", "vc1")] {
+        let body = json!({
+            "version": version,
+            "format": "text/plain",
+            "text": format!("body of {id}")
+        });
+        assert_eq!(put_item(&ts, &source, id, &body).await.status, 201);
+    }
+    let other = json!({
+        "version": "vx",
+        "format": "text/plain",
+        "text": "other source body"
+    });
+    assert_eq!(put_item(&ts, &other_source, "x", &other).await.status, 201);
+    // A later version of an existing id shows the current version in the list.
+    let updated = json!({
+        "version": "vb2",
+        "format": "text/plain",
+        "text": "body of b updated"
+    });
+    assert_eq!(put_item(&ts, &source, "b", &updated).await.status, 200);
+
+    let all = list_items(&ts, &source.id, "").await;
+    assert_eq!(
+        list_ids_and_versions(&all),
+        pairs(&[("a", "va1"), ("b", "vb2"), ("c", "vc1"), ("d", "vd1")])
+    );
+
+    let page_one = list_items(&ts, &source.id, "limit=2").await;
+    assert_eq!(
+        list_ids_and_versions(&page_one),
+        pairs(&[("a", "va1"), ("b", "vb2")])
+    );
+    let page_two = list_items(&ts, &source.id, "after=b&limit=2").await;
+    assert_eq!(
+        list_ids_and_versions(&page_two),
+        pairs(&[("c", "vc1"), ("d", "vd1")])
+    );
+    let page_three = list_items(&ts, &source.id, "after=d&limit=2").await;
+    assert!(list_ids_and_versions(&page_three).is_empty());
+
+    // after is exclusive by id, even when the id is not in the list.
+    let after_a = list_items(&ts, &source.id, "after=a&limit=10").await;
+    assert_eq!(
+        list_ids_and_versions(&after_a),
+        pairs(&[("b", "vb2"), ("c", "vc1"), ("d", "vd1")])
+    );
+    let after_gap = list_items(&ts, &source.id, "after=bb&limit=10").await;
+    assert_eq!(
+        list_ids_and_versions(&after_gap),
+        pairs(&[("c", "vc1"), ("d", "vd1")])
+    );
+
+    // Unauthenticated read is allowed; another source's items are not listed.
+    let other_list = list_items(&ts, &other_source.id, "").await;
+    assert_eq!(list_ids_and_versions(&other_list), pairs(&[("x", "vx")]));
+
+    // Limits are validated and bounded; unknown sources answer 404.
+    for bad_query in ["limit=0", "limit=abc", "limit=-1", "limit=1001"] {
+        let response = list_items(&ts, &source.id, bad_query).await;
+        assert_eq!(
+            response.status,
+            422,
+            "query {bad_query} must be refused: {}",
+            response.text()
+        );
+    }
+    let max = list_items(&ts, &source.id, "limit=1000").await;
+    assert_eq!(max.status, 200);
+    let unknown = list_items(&ts, "src_missing", "").await;
+    assert_eq!(unknown.status, 404);
 }
 
 // TC-13, TC-14, TC-16, TC-19: required fields, accepted formats, attachment

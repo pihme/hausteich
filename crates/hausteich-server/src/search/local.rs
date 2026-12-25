@@ -1184,6 +1184,95 @@ mod tests {
         "[]".to_string()
     }
 
+    // TC-12, TC-17, TC-63, TC-92: replacing a document through the core
+    // boundary keeps its doc id, replaces all chunks atomically, and rollback
+    // leaves the previous chunks searchable.
+    #[test]
+    fn tc_12_tc_17_tc_63_tc_92_search_core_replaces_chunks_with_stable_doc_id() {
+        let core = LocalSearchCore::new();
+        let conn = test_conn();
+        core.initialize(&conn).expect("initialize schema");
+
+        let old_doc = core
+            .prepare(&IndexDocument {
+                source: "src".to_string(),
+                format: "text/plain".to_string(),
+                title: Some("Old title".to_string()),
+                text: "oldcoreword in the first version".to_string(),
+                replace_doc_id: None,
+            })
+            .expect("prepare old");
+        let doc_id = core.store(&conn, &old_doc).expect("store old");
+        insert_host_item(&conn, doc_id);
+        assert_eq!(
+            core.search(&conn, &search_request("oldcoreword"))
+                .expect("search old")
+                .hits
+                .len(),
+            1
+        );
+
+        let new_doc = core
+            .prepare(&IndexDocument {
+                source: "src".to_string(),
+                format: "text/plain".to_string(),
+                title: Some("New title".to_string()),
+                text: "newcoreword in the second version".to_string(),
+                replace_doc_id: Some(doc_id),
+            })
+            .expect("prepare new");
+        {
+            let tx = conn.unchecked_transaction().expect("begin tx");
+            let replaced = core.store(&tx, &new_doc).expect("replace in tx");
+            assert_eq!(replaced, doc_id);
+            // Dropping the transaction rolls the replacement back.
+        }
+        assert_eq!(
+            core.search(&conn, &search_request("oldcoreword"))
+                .expect("search old after rollback")
+                .hits
+                .len(),
+            1
+        );
+        assert!(core
+            .search(&conn, &search_request("newcoreword"))
+            .expect("search new after rollback")
+            .hits
+            .is_empty());
+
+        {
+            let tx = conn.unchecked_transaction().expect("begin tx");
+            let replaced = core.store(&tx, &new_doc).expect("replace in tx");
+            assert_eq!(replaced, doc_id);
+            tx.commit().expect("commit replacement");
+        }
+        assert!(core
+            .search(&conn, &search_request("oldcoreword"))
+            .expect("search old after replace")
+            .hits
+            .is_empty());
+        let hits = core
+            .search(&conn, &search_request("newcoreword"))
+            .expect("search new after replace")
+            .hits;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].doc_id, doc_id);
+        let (documents, chunks, stale): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT
+                    (SELECT COUNT(*) FROM search_documents),
+                    (SELECT COUNT(*) FROM search_chunks WHERE doc_id = ?1),
+                    (SELECT COUNT(*) FROM search_chunks
+                     WHERE doc_id = ?1 AND text LIKE '%oldcoreword%')",
+                params![doc_id.0],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("chunk counts");
+        assert_eq!(documents, 1);
+        assert_eq!(chunks, 1);
+        assert_eq!(stale, 0);
+    }
+
     // TC-61: the descriptor is the built-in potion-multilingual-128M metadata.
     #[test]
     fn tc_61_model_descriptor_metadata() {

@@ -16,6 +16,10 @@ use crate::search::{
 
 const DB_FILE: &str = "hausteich.sqlite3";
 
+/// Default and maximum page size for `GET /v1/sources/{source}/items`.
+pub(crate) const DEFAULT_ITEM_LIST_LIMIT: usize = 100;
+pub(crate) const MAX_ITEM_LIST_LIMIT: usize = 1000;
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS registrations (
     id TEXT PRIMARY KEY,
@@ -162,6 +166,13 @@ pub enum PutItemOutcome {
     Unchanged(StoredItem),
 }
 
+/// One entry in the paged item list: the external id and its current version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemSummary {
+    pub id: String,
+    pub version: String,
+}
+
 /// One passage of a grouped search hit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchPassage {
@@ -202,6 +213,8 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("registration not found")]
     NotFound,
+    #[error("source not found")]
+    SourceNotFound,
     #[error("item not found")]
     ItemNotFound,
     #[error("invalid credentials")]
@@ -635,6 +648,95 @@ impl Storage {
     pub fn get_item(&self, source_id: &str, external_id: &str) -> Result<StoredItem, StorageError> {
         let conn = self.conn.lock().expect("storage mutex poisoned");
         load_item(&conn, source_id, external_id)?.ok_or(StorageError::ItemNotFound)
+    }
+
+    /// Lists one source's item ids and versions in id order, starting just
+    /// after `after` when given and returning at most `limit` entries.
+    pub fn list_items(
+        &self,
+        source_id: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ItemSummary>, StorageError> {
+        if limit == 0 || limit > MAX_ITEM_LIST_LIMIT {
+            return Err(StorageError::Validation(format!(
+                "limit must be between 1 and {MAX_ITEM_LIST_LIMIT}"
+            )));
+        }
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sources WHERE id = ?1",
+                params![source_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StorageError::SourceNotFound);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT external_id, version FROM items
+             WHERE source_id = ?1 AND (?2 IS NULL OR external_id > ?2 COLLATE BINARY)
+             ORDER BY external_id COLLATE BINARY
+             LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![source_id, after, limit as i64], |row| {
+                Ok(ItemSummary {
+                    id: row.get(0)?,
+                    version: row.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Removes one item and all descendants that name it as `parent`, together
+    /// with their indexed chunks, in one host transaction. An unknown id is a
+    /// no-op.
+    pub fn delete_item(&self, source_id: &str, external_id: &str) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().expect("storage mutex poisoned");
+        let tx = conn.transaction()?;
+
+        // UNION deduplicates so a malformed parent cycle cannot loop forever.
+        let doomed: Vec<(String, Option<i64>)> = {
+            let mut stmt = tx.prepare(
+                "WITH RECURSIVE doomed(external_id) AS (
+                    SELECT external_id FROM items
+                    WHERE source_id = ?1 AND external_id = ?2
+                    UNION
+                    SELECT i.external_id
+                    FROM items i
+                    JOIN doomed d ON i.parent = d.external_id
+                    WHERE i.source_id = ?1
+                 )
+                 SELECT i.external_id, i.doc_id
+                 FROM items i
+                 JOIN doomed d ON d.external_id = i.external_id
+                 WHERE i.source_id = ?1
+                 ORDER BY i.external_id",
+            )?;
+            let rows = stmt
+                .query_map(params![source_id, external_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        for (_, doc_id) in &doomed {
+            if let Some(doc_id) = doc_id {
+                self.search.delete(&tx, CoreDocId(*doc_id))?;
+            }
+        }
+        for (doomed_id, _) in &doomed {
+            tx.execute(
+                "DELETE FROM items WHERE source_id = ?1 AND external_id = ?2",
+                params![source_id, doomed_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Runs a grouped search through the search core and hydrates each hit with

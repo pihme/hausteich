@@ -131,9 +131,7 @@ pub(crate) trait SearchCore: Send + Sync {
         conn: &Connection,
         document: &PreparedDocument,
     ) -> Result<CoreDocId, SearchError>;
-    /// Deletes one document's indexed state. Kept on the boundary for the
-    /// item-deletion flow; storage calls it once deletion is exposed.
-    #[allow(dead_code)]
+    /// Deletes one document's indexed state.
     fn delete(&self, conn: &Connection, doc_id: CoreDocId) -> Result<(), SearchError>;
     fn search(
         &self,
