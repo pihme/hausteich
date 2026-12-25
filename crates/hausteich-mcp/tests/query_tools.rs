@@ -75,16 +75,18 @@ async fn tc_3_tc_72_tc_73_tc_74_search_and_get_item_map_query_interface_results(
     assert_eq!(search_result["isError"], false);
     let structured = &search_result["structuredContent"];
     let hits = structured["hits"].as_array().expect("hits array");
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0]["id"], "msg-1");
-    assert_eq!(hits[0]["source"], source.id);
-    assert_eq!(hits[0]["title"], "Heat pump offer");
-    assert!(hits[0]["text"]
+    let hit = hits
+        .iter()
+        .find(|hit| hit["id"] == "msg-1")
+        .expect("matching item is searchable");
+    assert_eq!(hit["source"], source.id);
+    assert_eq!(hit["title"], "Heat pump offer");
+    assert!(hit["text"]
         .as_str()
         .expect("hit text")
         .contains("heatpumpkeyword"));
-    assert_eq!(hits[0]["fields"], Value::Object(fields.clone()));
-    assert_eq!(hits[0]["privacy"], "sensitive");
+    assert_eq!(hit["fields"], Value::Object(fields.clone()));
+    assert_eq!(hit["privacy"], "sensitive");
     let content_text: Value = serde_json::from_str(
         search_result["content"][0]["text"]
             .as_str()

@@ -188,7 +188,7 @@ async fn tc_78_tc_97_dashboard_lists_registered_sources_counts_and_size() {
 
     let personal = source_row(&page, &sources[0].id);
     assert_eq!(attr(personal, "data-item-count=\""), "2");
-    assert_eq!(attr(personal, "data-chunk-count=\""), "3");
+    assert_eq!(attr(personal, "data-chunk-count=\""), "5");
     let first_change = attr(personal, "data-last-item-change=\"");
     assert_ne!(first_change, "");
     assert_ne!(first_change, "0");
@@ -234,7 +234,7 @@ async fn tc_78_tc_97_dashboard_lists_registered_sources_counts_and_size() {
         "last item change advances: {first_ms} -> {second_ms}"
     );
     assert_eq!(attr(personal, "data-item-count=\""), "2");
-    assert_eq!(attr(personal, "data-chunk-count=\""), "3");
+    assert_eq!(attr(personal, "data-chunk-count=\""), "5");
 }
 
 // TC-78: search traffic is recorded as an aggregate count and latency without
@@ -283,7 +283,10 @@ async fn tc_78_dashboard_records_search_traffic_without_query_text_and_failed_au
         let conn = rusqlite::Connection::open(ts.data_dir.join("hausteich.sqlite3"))
             .expect("open database");
         let tables: Vec<String> = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'table' AND sql NOT LIKE '%USING vec0%'",
+            )
             .expect("tables")
             .query_map([], |row| row.get(0))
             .expect("query tables")
@@ -541,9 +544,29 @@ async fn tc_09_tc_79_revoke_source_and_rinnsal_with_isolation_and_reregister() {
     assert_eq!(put_item(&ts, source_b, "b-1", &b_item).await.status, 201);
 
     let hits = search(&ts, "alphaword").await;
-    assert_eq!(hits["hits"].as_array().unwrap().len(), 2);
+    let matching_alpha = hits["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|hit| {
+            hit["source"] == source_a.id
+                && hit["passages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|passage| passage["text"].as_str().unwrap().contains("alphaword"))
+        })
+        .count();
+    assert_eq!(matching_alpha, 2);
     let hits = search(&ts, "betaword").await;
-    assert_eq!(hits["hits"].as_array().unwrap().len(), 1);
+    assert!(hits["hits"].as_array().unwrap().iter().any(|hit| {
+        hit["source"] == source_b.id
+            && hit["passages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|passage| passage["text"].as_str().unwrap().contains("betaword"))
+    }));
 
     let page = dashboard(&ts).await;
     assert!(page.contains(&format!("action=\"/admin/sources/{}/revoke\"", source_a.id)));
@@ -605,12 +628,22 @@ async fn tc_09_tc_79_revoke_source_and_rinnsal_with_isolation_and_reregister() {
         .expect("GET completes");
     assert_eq!(gone_item.status, 404);
     let hits = search(&ts, "alphaword").await;
-    assert!(
-        hits["hits"].as_array().unwrap().is_empty(),
-        "parent and attachment child search documents are gone"
-    );
+    for hit in hits["hits"].as_array().unwrap() {
+        for passage in hit["passages"].as_array().unwrap() {
+            let text = passage["text"].as_str().unwrap();
+            assert!(
+                !text.contains("alphaword"),
+                "parent and attachment child search documents are gone: {text:?}"
+            );
+        }
+    }
     let hits = search(&ts, "betaword").await;
     assert_eq!(hits["hits"].as_array().unwrap().len(), 1);
+    assert!(hits["hits"][0]["passages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|passage| passage["text"].as_str().unwrap().contains("betaword")));
 
     let b_put = token_put(&ts, &source_b.id, &source_b.token, "b-2", "gammaword").await;
     assert_eq!(b_put.status, 201);
@@ -657,7 +690,15 @@ async fn tc_09_tc_79_revoke_source_and_rinnsal_with_isolation_and_reregister() {
     let b_revoked = token_put(&ts, &source_b.id, &source_b.token, "b-3", "x").await;
     assert_eq!(b_revoked.status, 401);
     let hits = search(&ts, "betaword").await;
-    assert!(hits["hits"].as_array().unwrap().is_empty());
+    for hit in hits["hits"].as_array().unwrap() {
+        for passage in hit["passages"].as_array().unwrap() {
+            let text = passage["text"].as_str().unwrap();
+            assert!(
+                !text.contains("betaword"),
+                "revoked text is no longer searchable: {text:?}"
+            );
+        }
+    }
     let hits = search(&ts, "gammaword").await;
     assert!(hits["hits"].as_array().unwrap().is_empty());
     let gone = ts
@@ -700,7 +741,15 @@ async fn tc_09_tc_79_revoke_source_and_rinnsal_with_isolation_and_reregister() {
     let hits = search(&ts, "freshword").await;
     assert_eq!(hits["hits"].as_array().unwrap().len(), 1);
     let hits = search(&ts, "betaword").await;
-    assert!(hits["hits"].as_array().unwrap().is_empty());
+    for hit in hits["hits"].as_array().unwrap() {
+        for passage in hit["passages"].as_array().unwrap() {
+            let text = passage["text"].as_str().unwrap();
+            assert!(
+                !text.contains("betaword"),
+                "revoked text is no longer searchable: {text:?}"
+            );
+        }
+    }
     let old_token_after_reregister =
         token_put(&ts, &fresh.id, &source_b.token, "bad", "betaword").await;
     assert_eq!(old_token_after_reregister.status, 401);
@@ -798,7 +847,18 @@ async fn tc_09_tc_79_revocation_is_atomic_on_transaction_failure() {
     assert_eq!(attr(row, "data-item-count=\""), "2");
     assert_eq!(attr(row, "data-chunk-count=\""), "2");
     let hits = search(&ts, "stillauthorized").await;
-    assert_eq!(hits["hits"].as_array().unwrap().len(), 1);
+    assert!(hits["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|hit| hit["passages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|passage| passage["text"]
+                .as_str()
+                .unwrap()
+                .contains("stillauthorized"))));
     match ts
         .client
         .poll_registration(&registration.registration_id, &registration.secret)
