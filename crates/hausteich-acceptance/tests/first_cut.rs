@@ -85,6 +85,18 @@ fn search_hits(response: &Value) -> Vec<Value> {
         .clone()
 }
 
+fn hits_contain(hits: &[Value], needle: &str) -> bool {
+    hits.iter().any(|hit| {
+        hit["passages"].as_array().is_some_and(|passages| {
+            passages.iter().any(|passage| {
+                passage["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(needle))
+            })
+        })
+    })
+}
+
 fn search_hit_in_first_ten(response: &Value, locator: &str) -> (usize, Value) {
     let hits = search_hits(response);
     assert!(hits.len() <= 10, "a search returns at most ten hits");
@@ -485,7 +497,7 @@ async fn tc_01_tc_03_tc_72_tc_73_tc_74_tc_75_tc_79_tc_91_tc_92_tc_93_tc_94_tc_96
         .search(json!({"query": "obsoletepremium", "limit": 10}))
         .await;
     assert!(
-        search_hits(&stale_search).is_empty(),
+        !hits_contain(&search_hits(&stale_search), "obsoletepremium"),
         "old text disappears from search: {stale_search}"
     );
     let fresh_search = mcp
@@ -551,7 +563,7 @@ async fn tc_01_tc_03_tc_72_tc_73_tc_74_tc_75_tc_79_tc_91_tc_92_tc_93_tc_94_tc_96
         .search(json!({"query": "oldnewsletter", "limit": 10}))
         .await;
     assert!(
-        search_hits(&deleted_search).is_empty(),
+        !hits_contain(&search_hits(&deleted_search), "oldnewsletter"),
         "deleted item leaves search: {deleted_search}"
     );
     let deleted_item = mcp
@@ -879,19 +891,21 @@ async fn tc_09_tc_79_tc_96_denial_single_source_revocation_and_reregistration() 
     assert_eq!(report.mailboxes[1].delivered, 1);
 
     let alpha_hits = search_direct(&ts, "singlealpha").await;
-    assert_eq!(alpha_hits.len(), 1);
-    assert_eq!(alpha_hits[0]["source"], source_a.id);
-    let alpha_item_id = alpha_hits[0]["id"]
-        .as_str()
-        .expect("alpha item id")
-        .to_string();
+    let alpha_hit = alpha_hits
+        .iter()
+        .find(|hit| {
+            hit["source"] == source_a.id && hits_contain(std::slice::from_ref(*hit), "singlealpha")
+        })
+        .unwrap_or_else(|| panic!("expected source A hit containing singlealpha: {alpha_hits:?}"));
+    let alpha_item_id = alpha_hit["id"].as_str().expect("alpha item id").to_string();
     let beta_hits = search_direct(&ts, "singlebeta").await;
-    assert_eq!(beta_hits.len(), 1);
-    assert_eq!(beta_hits[0]["source"], source_b.id);
-    let beta_item_id = beta_hits[0]["id"]
-        .as_str()
-        .expect("beta item id")
-        .to_string();
+    let beta_hit = beta_hits
+        .iter()
+        .find(|hit| {
+            hit["source"] == source_b.id && hits_contain(std::slice::from_ref(*hit), "singlebeta")
+        })
+        .unwrap_or_else(|| panic!("expected source B hit containing singlebeta: {beta_hits:?}"));
+    let beta_item_id = beta_hit["id"].as_str().expect("beta item id").to_string();
 
     // Revoke only source A: B's items, token and search results remain.
     let revoked_source = ts
@@ -906,7 +920,8 @@ async fn tc_09_tc_79_tc_96_denial_single_source_revocation_and_reregistration() 
     assert_eq!(attr(row_b, "data-item-count=\""), "1");
     assert_eq!(attr(row_b, "data-chunk-count=\""), "1");
     assert!(html.contains("imap-multi"));
-    assert!(search_direct(&ts, "singlealpha").await.is_empty());
+    let alpha_hits = search_direct(&ts, "singlealpha").await;
+    assert!(!hits_contain(&alpha_hits, "singlealpha"));
     let beta_hits = search_direct(&ts, "singlebeta").await;
     assert_eq!(beta_hits.len(), 1);
     assert_eq!(beta_hits[0]["source"], source_b.id);
@@ -1011,7 +1026,8 @@ async fn tc_09_tc_79_tc_96_denial_single_source_revocation_and_reregistration() 
     let fresh_hits = search_direct(&ts, "freshword").await;
     assert_eq!(fresh_hits.len(), 1);
     assert_eq!(fresh_hits[0]["source"], fresh.id);
-    assert!(search_direct(&ts, "singlebeta").await.is_empty());
+    let beta_hits = search_direct(&ts, "singlebeta").await;
+    assert!(!hits_contain(&beta_hits, "singlebeta"));
     let old_token_attempt = put_payload(&ts, &fresh.id, &source_b.token, "old-1", "x").await;
     assert_eq!(old_token_attempt.status, 401);
 }

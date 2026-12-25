@@ -777,10 +777,15 @@ async fn tc_89_tc_92_changed_message_replaces_text_and_search_finds_only_new_tex
         .expect("search")
         .json()
         .expect("search JSON");
-    assert!(
-        old_hits["hits"].as_array().unwrap().is_empty(),
-        "old text disappears from search: {old_hits}"
-    );
+    for hit in old_hits["hits"].as_array().unwrap() {
+        for passage in hit["passages"].as_array().unwrap() {
+            let text = passage["text"].as_str().unwrap();
+            assert!(
+                !text.contains("obsoletealpha"),
+                "old text disappears from search: {old_hits}"
+            );
+        }
+    }
     let new_hits: Value = ts
         .client
         .post_json(
@@ -792,8 +797,18 @@ async fn tc_89_tc_92_changed_message_replaces_text_and_search_finds_only_new_tex
         .json()
         .expect("search JSON");
     let new_hits = new_hits["hits"].as_array().unwrap();
-    assert_eq!(new_hits.len(), 1);
-    assert_eq!(new_hits[0]["id"], item_id);
+    let hit = new_hits
+        .iter()
+        .find(|hit| hit["id"] == item_id)
+        .expect("replaced item is searchable");
+    assert!(hit["passages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|passage| passage["text"]
+            .as_str()
+            .unwrap()
+            .contains("replacementbeta")));
 
     let third = rinnsal.sync_once(&state).await.expect("noop sync");
     assert_eq!(third.mailboxes[0].delivered, 0);
@@ -987,10 +1002,15 @@ async fn tc_90_deleted_message_is_removed_from_pond_after_next_run() {
         .expect("search")
         .json()
         .expect("search JSON");
-    assert!(
-        gone_search["hits"].as_array().unwrap().is_empty(),
-        "deleted text is no longer searchable: {gone_search}"
-    );
+    for hit in gone_search["hits"].as_array().unwrap() {
+        for passage in hit["passages"].as_array().unwrap() {
+            let text = passage["text"].as_str().unwrap();
+            assert!(
+                !text.contains("gonetoken"),
+                "deleted text is no longer searchable: {gone_search}"
+            );
+        }
+    }
     let keep_search: Value = ts
         .client
         .post_json("/v1/search", &json!({"query": "keeptoken", "limit": 10}))
@@ -998,7 +1018,16 @@ async fn tc_90_deleted_message_is_removed_from_pond_after_next_run() {
         .expect("search")
         .json()
         .expect("search JSON");
-    assert_eq!(keep_search["hits"][0]["id"], keep_id);
+    assert!(keep_search["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|hit| hit["id"] == keep_id
+            && hit["passages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|passage| passage["text"].as_str().unwrap().contains("keeptoken"))));
 
     let third = rinnsal.sync_once(&state).await.expect("noop sync");
     assert_eq!(third.mailboxes[0].deleted, 0);

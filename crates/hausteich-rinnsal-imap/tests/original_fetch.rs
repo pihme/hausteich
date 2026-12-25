@@ -488,7 +488,8 @@ async fn tc_94_running_binary_serves_original_and_killed_process_goes_offline() 
     .await;
 
     let mut item_id = String::new();
-    for _ in 0..200 {
+    let sync_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while tokio::time::Instant::now() < sync_deadline {
         let list: Value = ts
             .client
             .get(&format!("/v1/sources/{}/items", source.id))

@@ -1,16 +1,16 @@
 //! Hausteich's internal search-core boundary.
 //!
-//! Domain types live here. Backends (the temporary local SQLite backend today,
-//! a RAGite adapter later) implement [`SearchCore`]. HTTP and intake types stay
-//! outside this module so a backend can be replaced without changing the API.
+//! Domain types live here. The RAGite adapter implements [`SearchCore`].
+//! HTTP and intake types stay outside this module so the backend can be
+//! replaced without changing the API.
 
 use std::collections::HashMap;
 
 use rusqlite::Connection;
 
-mod local;
+mod ragite;
 
-pub(crate) use local::LocalSearchCore;
+pub(crate) use ragite::RagiteSearchCore;
 
 /// Opaque document id owned by the search core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -21,7 +21,7 @@ pub(crate) struct CoreDocId(pub(crate) i64);
 pub(crate) struct ModelDescriptor {
     pub(crate) id: String,
     pub(crate) dimension: usize,
-    pub(crate) cosine_cutoff: f32,
+    pub(crate) cosine_cutoff: f64,
 }
 
 /// The indexed content of one item, before chunking and embedding.
@@ -34,15 +34,15 @@ pub(crate) struct IndexDocument {
     pub(crate) replace_doc_id: Option<CoreDocId>,
 }
 
-/// One prepared chunk. `heading_path` is the chunker's heading path without
-/// the item title; the core adds the title as the outermost entry.
+/// One prepared chunk. `heading_path` is the final heading path with the item
+/// title as the outermost entry when the item has a non-empty title.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PreparedChunk {
     pub(crate) text: String,
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) heading_path: Vec<String>,
-    pub(crate) meta_json: String,
+    pub(crate) meta_json: Option<String>,
     pub(crate) embedding: Vec<f32>,
 }
 
@@ -52,7 +52,6 @@ pub(crate) struct PreparedChunk {
 pub(crate) struct PreparedDocument {
     pub(crate) source: String,
     pub(crate) format: String,
-    pub(crate) title: Option<String>,
     pub(crate) text: String,
     pub(crate) replace_doc_id: Option<CoreDocId>,
     pub(crate) chunks: Vec<PreparedChunk>,
@@ -87,7 +86,7 @@ pub(crate) struct Passage {
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) heading_path: Vec<String>,
-    pub(crate) meta_json: String,
+    pub(crate) meta_json: Option<String>,
 }
 
 /// One grouped document hit: best chunk score and up to three best passages.
@@ -115,6 +114,10 @@ pub enum SearchError {
     InvalidFilter(String),
     #[error("document not found")]
     DocumentNotFound,
+    #[error("embedding error: {0}")]
+    Embedding(String),
+    #[error("RAGite error: {0}")]
+    Ragite(String),
     #[error("SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 }

@@ -439,7 +439,7 @@ impl Storage {
         std::fs::create_dir_all(data_dir)?;
         let db_path = data_dir.join(DB_FILE);
         {
-            let conn = Connection::open(&db_path)?;
+            let mut conn = Connection::open(&db_path)?;
             conn.busy_timeout(retry.busy_timeout)?;
             conn.execute_batch(
                 "PRAGMA journal_mode = WAL;
@@ -460,7 +460,9 @@ impl Storage {
                     "search core returned an invalid model descriptor".to_string(),
                 )));
             }
-            search.initialize(&conn)?;
+            let tx = conn.transaction()?;
+            search.initialize(&tx)?;
+            tx.commit()?;
         }
         Ok(Self {
             db_path: db_path.clone(),
@@ -1656,7 +1658,7 @@ mod tests {
     use serde_json::Map;
 
     use super::*;
-    use crate::search::{LocalSearchCore, SearchFilters, SearchRequest};
+    use crate::search::{RagiteSearchCore, SearchFilters, SearchRequest};
 
     fn input(version: &str, text: &str, title: &str) -> ItemInput {
         ItemInput {
@@ -1686,8 +1688,11 @@ mod tests {
 
     fn open_storage() -> (tempfile::TempDir, Arc<Storage>) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let storage =
-            Storage::open(dir.path(), Arc::new(LocalSearchCore::new())).expect("storage opens");
+        let storage = Storage::open(
+            dir.path(),
+            Arc::new(RagiteSearchCore::new().expect("RAGite core")),
+        )
+        .expect("storage opens");
         (dir, Arc::new(storage))
     }
 
@@ -1774,13 +1779,21 @@ mod tests {
             let item = search_storage
                 .get_item(&source_id, "m1")
                 .expect("item read must succeed during a write");
-            let _ = send.send((old_hits.len(), new_hits.len(), item.version, item.title));
+            let old_has_oldword = old_hits
+                .iter()
+                .flat_map(|hit| &hit.passages)
+                .any(|passage| passage.text.contains("oldword"));
+            let new_has_newword = new_hits
+                .iter()
+                .flat_map(|hit| &hit.passages)
+                .any(|passage| passage.text.contains("newword"));
+            let _ = send.send((old_has_oldword, new_has_newword, item.version, item.title));
         });
-        let (old_hits, new_hits, item_version, item_title) = recv
+        let (old_has_oldword, new_has_newword, item_version, item_title) = recv
             .recv_timeout(Duration::from_secs(2))
             .expect("search must not block on the open write transaction");
-        assert_eq!(old_hits, 1, "old committed search state stays visible");
-        assert_eq!(new_hits, 0, "uncommitted search state is not visible");
+        assert!(old_has_oldword, "old committed search state stays visible");
+        assert!(!new_has_newword, "uncommitted search state is not visible");
         assert_eq!(item_version, "v1", "uncommitted item update is not visible");
         assert_eq!(item_title.as_deref(), Some("Old title"));
         handle.join().expect("reader thread joins");
@@ -1788,10 +1801,13 @@ mod tests {
         tx.commit().expect("commit write tx");
         drop(guard);
 
-        assert!(storage
+        let old_hits = storage
             .search(&request("oldword"))
-            .expect("search old after commit")
-            .is_empty());
+            .expect("search old after commit");
+        assert!(!old_hits
+            .iter()
+            .flat_map(|hit| &hit.passages)
+            .any(|passage| passage.text.contains("oldword")));
         let new_hits = storage
             .search(&request("newword"))
             .expect("search new after commit");
@@ -1851,10 +1867,17 @@ mod tests {
             .expect("previous chunks remain searchable");
         assert_eq!(old_hits.len(), 1);
         assert_eq!(old_hits[0].item.version, "v1");
-        assert!(storage
+        assert!(old_hits[0]
+            .passages
+            .iter()
+            .any(|passage| passage.text.contains("oldword")));
+        let failed_hits = storage
             .search(&request("newword"))
-            .expect("failed version is not searchable")
-            .is_empty());
+            .expect("failed version is not searchable");
+        assert!(!failed_hits
+            .iter()
+            .flat_map(|hit| &hit.passages)
+            .any(|passage| passage.text.contains("newword")));
 
         raw.execute_batch("DROP TRIGGER abort_item_update;")
             .expect("remove failing trigger");
@@ -1885,8 +1908,12 @@ mod tests {
             backoff: Duration::from_millis(2),
         };
         let storage = Arc::new(
-            Storage::open_with_retry(dir.path(), Arc::new(LocalSearchCore::new()), retry)
-                .expect("storage opens"),
+            Storage::open_with_retry(
+                dir.path(),
+                Arc::new(RagiteSearchCore::new().expect("RAGite core")),
+                retry,
+            )
+            .expect("storage opens"),
         );
         let source = approve_one_source(&storage);
         storage
@@ -1951,8 +1978,12 @@ mod tests {
             max_attempts: 2,
             backoff: Duration::from_millis(2),
         };
-        let storage = Storage::open_with_retry(dir.path(), Arc::new(LocalSearchCore::new()), retry)
-            .expect("storage opens");
+        let storage = Storage::open_with_retry(
+            dir.path(),
+            Arc::new(RagiteSearchCore::new().expect("RAGite core")),
+            retry,
+        )
+        .expect("storage opens");
         let source = approve_one_source(&storage);
         storage
             .put_item(
@@ -2051,16 +2082,23 @@ mod tests {
             .expect("search final word");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].item.version, final_version);
+        assert!(hits[0]
+            .passages
+            .iter()
+            .any(|passage| passage.text.contains(&format!("word{final_index}"))));
         for index in 0..=WRITERS {
             if index == final_index {
                 continue;
             }
+            let stale_word = format!("word{index}");
             assert!(
-                storage
-                    .search(&request(&format!("word{index}")))
+                !storage
+                    .search(&request(&stale_word))
                     .expect("search stale word")
-                    .is_empty(),
-                "stale word{index} remains after concurrent updates"
+                    .iter()
+                    .flat_map(|hit| &hit.passages)
+                    .any(|passage| passage.text.contains(&stale_word)),
+                "stale {stale_word} remains after concurrent updates"
             );
         }
     }
