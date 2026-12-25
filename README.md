@@ -2,7 +2,7 @@
 
 Working title. A private store for one household's own data, the small counterpart of a data lake: the pond by the house. Part of [Doce Lar](https://github.com/pihme/doce-lar).
 
-Status: the tracer bullet is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, item intake with chunking/indexing, versioned replacement, deletion with parent cascade, paged item listing, item reads, search and SQLite storage. The IMAP Rinnsal registers one or more mailboxes as sources and performs incremental sync of message bodies and metadata (attachments are listed in `fields.attachments` only): it compares each mailbox with the pond's paged item list, delivers only new or changed messages, updates moved messages in place and removes messages that disappeared. Originals, revocation, attachment conversion, the folder and paperless-ngx Rinnsale and the MCP adapter follow in later issues.
+Status: the tracer bullet is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, item intake with chunking/indexing, versioned replacement, deletion with parent cascade, paged item listing, item reads, search and WAL-mode SQLite storage with concurrent searches and writer connections. The IMAP Rinnsal registers one or more mailboxes as sources and performs incremental sync of message bodies and metadata (attachments are listed in `fields.attachments` only): it compares each mailbox with the pond's paged item list, delivers only new or changed messages, updates moved messages in place and removes messages that disappeared. Originals, revocation, attachment conversion, the folder and paperless-ngx Rinnsale and the MCP adapter follow in later issues.
 
 ## What it is
 
@@ -109,6 +109,8 @@ Implemented HTTPS endpoints:
 - `POST /admin/registrations/{registration}` — admin form action endpoint (`action=save|approve|deny`).
 
 The search and index core sits behind Hausteich's internal boundary in `crates/hausteich-server/src/search`. Until the RAGite crates land, a temporary local SQLite backend in that boundary provides chunking for the four accepted formats, title context, deterministic offline embeddings, full-text search with the six filters and the recorded `potion-multilingual-128M` model descriptor.
+
+SQLite runs in WAL mode. Searches and item reads use read-only connections with a consistent read snapshot, so they run concurrently with writes and see only committed state; writes use separate connections serialized by SQLite in immediate transactions, retry `SQLITE_BUSY` with a busy timeout, and report a retryable `503` if the database stays busy. Item fields, chunks and the search document are written in one transaction, so a failed write leaves the previous version intact.
 
 ## Contributing
 

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 
 use crate::storage::{PendingRegistration, SourceEdit, StorageError};
@@ -14,8 +14,15 @@ use crate::AppState;
 const KINDS: [&str; 3] = ["mail", "file", "document"];
 
 pub(super) async fn index(State(state): State<AppState>) -> Response {
-    match state.storage.pending_registrations() {
-        Ok(pending) => Html(render_page(&pending, &state.fingerprint)).into_response(),
+    let storage = state.storage.clone();
+    let result = tokio::task::spawn_blocking(move || storage.pending_registrations()).await;
+    match result {
+        Ok(Ok(pending)) => Html(render_page(&pending, &state.fingerprint)).into_response(),
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not load registrations: {err}"),
+        )
+            .into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("could not load registrations: {err}"),
@@ -39,15 +46,26 @@ pub(super) async fn decide(
         Err(message) => return (StatusCode::UNPROCESSABLE_ENTITY, message).into_response(),
     };
 
+    let storage = state.storage.clone();
     let result = match action {
-        "save" => state
-            .storage
-            .update_proposed_sources(&registration_id, &edits),
-        "approve" => state
-            .storage
-            .approve_registration(&registration_id, &edits)
-            .map(|_| ()),
-        "deny" => state.storage.deny_registration(&registration_id, &edits),
+        "save" => {
+            tokio::task::spawn_blocking(move || {
+                storage.update_proposed_sources(&registration_id, &edits)
+            })
+            .await
+        }
+        "approve" => {
+            tokio::task::spawn_blocking(move || {
+                storage
+                    .approve_registration(&registration_id, &edits)
+                    .map(|_| ())
+            })
+            .await
+        }
+        "deny" => {
+            tokio::task::spawn_blocking(move || storage.deny_registration(&registration_id, &edits))
+                .await
+        }
         _ => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -58,8 +76,13 @@ pub(super) async fn decide(
     };
 
     match result {
-        Ok(()) => Redirect::to("/").into_response(),
-        Err(err) => storage_error_response(err),
+        Ok(Ok(())) => Redirect::to("/").into_response(),
+        Ok(Err(err)) => storage_error_response(err),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not update registration: {err}"),
+        )
+            .into_response(),
     }
 }
 
@@ -107,6 +130,12 @@ fn storage_error_response(err: StorageError) -> Response {
         StorageError::Validation(message) => {
             (StatusCode::UNPROCESSABLE_ENTITY, message).into_response()
         }
+        StorageError::Busy => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "1")],
+            "database is busy; retry later",
+        )
+            .into_response(),
         other => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("could not update registration: {other}"),

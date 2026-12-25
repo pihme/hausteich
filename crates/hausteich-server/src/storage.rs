@@ -1,12 +1,16 @@
 //! SQLite storage owned by Hausteich.
 
-use std::path::Path;
+use std::error::Error as StdError;
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{
+    params, Connection, Error as SqliteError, ErrorCode, OptionalExtension, TransactionBehavior,
+};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -15,6 +19,118 @@ use crate::search::{
 };
 
 const DB_FILE: &str = "hausteich.sqlite3";
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(1);
+const BUSY_ATTEMPTS: u32 = 5;
+const BUSY_RETRY_BACKOFF: Duration = Duration::from_millis(25);
+const MAX_IDLE_CONNECTIONS: usize = 8;
+
+#[derive(Debug, Clone, Copy)]
+struct RetryConfig {
+    busy_timeout: Duration,
+    max_attempts: u32,
+    backoff: Duration,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            busy_timeout: BUSY_TIMEOUT,
+            max_attempts: BUSY_ATTEMPTS,
+            backoff: BUSY_RETRY_BACKOFF,
+        }
+    }
+}
+
+/// A small pool of SQLite connections. Connections are checked out for the
+/// duration of one operation and returned afterwards; new connections open on
+/// demand so concurrent readers and writers each get their own connection.
+struct ConnectionPool {
+    path: PathBuf,
+    read_only: bool,
+    busy_timeout: Duration,
+    idle: Mutex<Vec<Connection>>,
+}
+
+impl ConnectionPool {
+    fn new(path: PathBuf, read_only: bool, busy_timeout: Duration) -> Self {
+        Self {
+            path,
+            read_only,
+            busy_timeout,
+            idle: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn open_connection(&self) -> Result<Connection, StorageError> {
+        let conn = Connection::open(&self.path)?;
+        conn.busy_timeout(self.busy_timeout)?;
+        if self.read_only {
+            conn.execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 PRAGMA query_only = ON;",
+            )?;
+        } else {
+            conn.execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 PRAGMA synchronous = NORMAL;",
+            )?;
+        }
+        Ok(conn)
+    }
+
+    fn checkout(&self) -> Result<PooledConnection<'_>, StorageError> {
+        let conn = self
+            .idle
+            .lock()
+            .expect("connection pool mutex poisoned")
+            .pop();
+        let conn = match conn {
+            Some(conn) => conn,
+            None => self.open_connection()?,
+        };
+        Ok(PooledConnection {
+            pool: self,
+            conn: Some(conn),
+        })
+    }
+
+    fn release(&self, conn: Connection) {
+        let mut idle = self.idle.lock().expect("connection pool mutex poisoned");
+        if idle.len() < MAX_IDLE_CONNECTIONS {
+            idle.push(conn);
+        }
+    }
+}
+
+struct PooledConnection<'a> {
+    pool: &'a ConnectionPool,
+    conn: Option<Connection>,
+}
+
+impl Deref for PooledConnection<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("connection is checked out")
+    }
+}
+
+impl DerefMut for PooledConnection<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.conn.as_mut().expect("connection is checked out")
+    }
+}
+
+impl Drop for PooledConnection<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if conn.is_autocommit() {
+                self.pool.release(conn);
+            }
+        }
+    }
+}
 
 /// Default and maximum page size for `GET /v1/sources/{source}/items`.
 pub(crate) const DEFAULT_ITEM_LIST_LIMIT: usize = 100;
@@ -75,9 +191,13 @@ CREATE INDEX IF NOT EXISTS items_doc_id ON items(doc_id);
 CREATE INDEX IF NOT EXISTS items_parent ON items(source_id, parent);
 "#;
 
-/// SQLite-backed storage. Hausteich owns the single connection and all transactions.
+/// SQLite-backed storage. Hausteich owns the connection pools and all
+/// transactions; readers use read-only snapshots in WAL mode while writers use
+/// separate connections serialized by SQLite with busy retry.
 pub struct Storage {
-    conn: Mutex<Connection>,
+    read_pool: ConnectionPool,
+    write_pool: ConnectionPool,
+    retry: RetryConfig,
     search: Arc<dyn SearchCore>,
 }
 
@@ -227,6 +347,8 @@ pub enum StorageError {
     Validation(String),
     #[error("search error: {0}")]
     Search(#[from] SearchError),
+    #[error("database is busy; retry later")]
+    Busy,
     #[error("could not generate random token: {0}")]
     Random(String),
 }
@@ -234,29 +356,70 @@ pub enum StorageError {
 impl Storage {
     /// Opens (or creates) the database in `data_dir` with WAL enabled, busy
     /// handling and the host-owned schema, then initializes the search core on
-    /// that same connection.
+    /// that connection. Reads and writes use separate connection pools.
     pub fn open(data_dir: &Path, search: Arc<dyn SearchCore>) -> Result<Self, StorageError> {
+        Self::open_with_retry(data_dir, search, RetryConfig::default())
+    }
+
+    fn open_with_retry(
+        data_dir: &Path,
+        search: Arc<dyn SearchCore>,
+        retry: RetryConfig,
+    ) -> Result<Self, StorageError> {
         std::fs::create_dir_all(data_dir)?;
-        let conn = Connection::open(data_dir.join(DB_FILE))?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA synchronous = NORMAL;",
-        )?;
-        conn.execute_batch(SCHEMA)?;
-        let descriptor = search.model_descriptor();
-        if descriptor.id.is_empty() || descriptor.dimension == 0 || descriptor.cosine_cutoff <= 0.0
+        let db_path = data_dir.join(DB_FILE);
         {
-            return Err(StorageError::Search(SearchError::InvalidDocument(
-                "search core returned an invalid model descriptor".to_string(),
-            )));
+            let conn = Connection::open(&db_path)?;
+            conn.busy_timeout(retry.busy_timeout)?;
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA foreign_keys = ON;
+                 PRAGMA synchronous = NORMAL;",
+            )?;
+            conn.execute_batch(SCHEMA)?;
+            let descriptor = search.model_descriptor();
+            if descriptor.id.is_empty()
+                || descriptor.dimension == 0
+                || descriptor.cosine_cutoff <= 0.0
+            {
+                return Err(StorageError::Search(SearchError::InvalidDocument(
+                    "search core returned an invalid model descriptor".to_string(),
+                )));
+            }
+            search.initialize(&conn)?;
         }
-        search.initialize(&conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            read_pool: ConnectionPool::new(db_path.clone(), true, retry.busy_timeout),
+            write_pool: ConnectionPool::new(db_path, false, retry.busy_timeout),
+            retry,
             search,
         })
+    }
+
+    /// Runs a read-only operation against a consistent WAL snapshot from a
+    /// dedicated read connection. Busy errors are retried.
+    fn with_read<T>(
+        &self,
+        mut op: impl FnMut(&Connection) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let mut conn = self.read_pool.checkout()?;
+        run_with_busy_retry(&mut conn, self.retry, |conn| {
+            let result = {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+                op(&tx)
+            };
+            result
+        })
+    }
+
+    /// Runs a write operation on a writer connection, retrying the whole
+    /// operation when SQLite reports the database busy.
+    fn with_write<T>(
+        &self,
+        mut op: impl FnMut(&mut Connection) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let mut conn = self.write_pool.checkout()?;
+        run_with_busy_retry(&mut conn, self.retry, |conn| op(conn))
     }
 
     /// Stores a new pending registration with its proposed sources.
@@ -285,26 +448,28 @@ impl Storage {
         let secret_hash = hash_secret(&secret);
         let now = unix_now();
 
-        let mut conn = self.conn.lock().expect("storage mutex poisoned");
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO registrations (id, name, status, secret_hash, created_at)
-             VALUES (?1, ?2, 'pending', ?3, ?4)",
-            params![registration_id, name, secret_hash, now],
-        )?;
-        for (position, source) in sources.iter().enumerate() {
+        self.with_write(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
-                "INSERT INTO registration_sources (registration_id, position, name, kind)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    registration_id,
-                    position as i64,
-                    source.name.trim(),
-                    source.kind
-                ],
+                "INSERT INTO registrations (id, name, status, secret_hash, created_at)
+                 VALUES (?1, ?2, 'pending', ?3, ?4)",
+                params![registration_id, name, secret_hash, now],
             )?;
-        }
-        tx.commit()?;
+            for (position, source) in sources.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO registration_sources (registration_id, position, name, kind)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        registration_id,
+                        position as i64,
+                        source.name.trim(),
+                        source.kind
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
 
         Ok(NewRegistration {
             registration_id,
@@ -318,77 +483,80 @@ impl Storage {
         registration_id: &str,
         secret: &str,
     ) -> Result<RegistrationAnswer, StorageError> {
-        let conn = self.conn.lock().expect("storage mutex poisoned");
-        let row: Option<(String, String)> = conn
-            .query_row(
-                "SELECT status, secret_hash FROM registrations WHERE id = ?1",
-                params![registration_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let (status, secret_hash) = row.ok_or(StorageError::NotFound)?;
-        if !constant_time_eq(secret_hash.as_bytes(), hash_secret(secret).as_bytes()) {
-            return Err(StorageError::Unauthorized);
-        }
-        match status.as_str() {
-            "pending" => Ok(RegistrationAnswer::Pending),
-            "denied" => Ok(RegistrationAnswer::Denied),
-            "approved" => {
-                let sources = load_approved_sources(&conn, registration_id)?;
-                Ok(RegistrationAnswer::Approved(sources))
+        self.with_read(|conn| {
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT status, secret_hash FROM registrations WHERE id = ?1",
+                    params![registration_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let (status, secret_hash) = row.ok_or(StorageError::NotFound)?;
+            if !constant_time_eq(secret_hash.as_bytes(), hash_secret(secret).as_bytes()) {
+                return Err(StorageError::Unauthorized);
             }
-            other => Err(StorageError::Validation(format!(
-                "unknown registration status {other}"
-            ))),
-        }
+            match status.as_str() {
+                "pending" => Ok(RegistrationAnswer::Pending),
+                "denied" => Ok(RegistrationAnswer::Denied),
+                "approved" => {
+                    let sources = load_approved_sources(conn, registration_id)?;
+                    Ok(RegistrationAnswer::Approved(sources))
+                }
+                other => Err(StorageError::Validation(format!(
+                    "unknown registration status {other}"
+                ))),
+            }
+        })
     }
 
     /// Checks that `token` is a valid source token for exactly `source_id`.
     pub fn authorize_source(&self, source_id: &str, token: &str) -> Result<(), StorageError> {
-        let conn = self.conn.lock().expect("storage mutex poisoned");
-        let owner: Option<String> = conn
-            .query_row(
-                "SELECT id FROM sources WHERE token = ?1",
-                params![token],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match owner {
-            None => Err(StorageError::Unauthorized),
-            Some(owner) if owner == source_id => Ok(()),
-            Some(_) => Err(StorageError::Forbidden),
-        }
+        self.with_read(|conn| {
+            let owner: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM sources WHERE token = ?1",
+                    params![token],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match owner {
+                None => Err(StorageError::Unauthorized),
+                Some(owner) if owner == source_id => Ok(()),
+                Some(_) => Err(StorageError::Forbidden),
+            }
+        })
     }
 
     /// Lists pending registrations with their proposed sources for the admin UI.
     pub fn pending_registrations(&self) -> Result<Vec<PendingRegistration>, StorageError> {
-        let conn = self.conn.lock().expect("storage mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, name FROM registrations WHERE status = 'pending' ORDER BY created_at, id",
-        )?;
-        let rows: Vec<(String, String)> = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-
-        let mut pending = Vec::with_capacity(rows.len());
-        for (id, name) in rows {
-            let mut source_stmt = conn.prepare(
-                "SELECT position, name, kind FROM registration_sources
-                 WHERE registration_id = ?1 ORDER BY position",
+        self.with_read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, name FROM registrations WHERE status = 'pending' ORDER BY created_at, id",
             )?;
-            let sources: Vec<RegistrationSourceView> = source_stmt
-                .query_map(params![id], |row| {
-                    Ok(RegistrationSourceView {
-                        position: row.get(0)?,
-                        name: row.get(1)?,
-                        kind: row.get(2)?,
-                    })
-                })?
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
-            pending.push(PendingRegistration { id, name, sources });
-        }
-        Ok(pending)
+            drop(stmt);
+
+            let mut pending = Vec::with_capacity(rows.len());
+            for (id, name) in rows {
+                let mut source_stmt = conn.prepare(
+                    "SELECT position, name, kind FROM registration_sources
+                     WHERE registration_id = ?1 ORDER BY position",
+                )?;
+                let sources: Vec<RegistrationSourceView> = source_stmt
+                    .query_map(params![id], |row| {
+                        Ok(RegistrationSourceView {
+                            position: row.get(0)?,
+                            name: row.get(1)?,
+                            kind: row.get(2)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                pending.push(PendingRegistration { id, name, sources });
+            }
+            Ok(pending)
+        })
     }
 
     /// Saves edited proposed source names and kinds without deciding the registration.
@@ -397,12 +565,13 @@ impl Storage {
         registration_id: &str,
         edits: &[SourceEdit],
     ) -> Result<(), StorageError> {
-        let mut conn = self.conn.lock().expect("storage mutex poisoned");
-        let tx = conn.transaction()?;
-        require_pending(&tx, registration_id)?;
-        apply_edits(&tx, registration_id, edits)?;
-        tx.commit()?;
-        Ok(())
+        self.with_write(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            require_pending(&tx, registration_id)?;
+            apply_edits(&tx, registration_id, edits)?;
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     /// Approves a pending registration, optionally applying edits first, and creates
@@ -412,51 +581,52 @@ impl Storage {
         registration_id: &str,
         edits: &[SourceEdit],
     ) -> Result<Vec<ApprovedSource>, StorageError> {
-        let mut conn = self.conn.lock().expect("storage mutex poisoned");
-        let tx = conn.transaction()?;
-        require_pending(&tx, registration_id)?;
-        apply_edits(&tx, registration_id, edits)?;
+        self.with_write(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            require_pending(&tx, registration_id)?;
+            apply_edits(&tx, registration_id, edits)?;
 
-        let mut stmt = tx.prepare(
-            "SELECT position, name, kind FROM registration_sources
-             WHERE registration_id = ?1 ORDER BY position",
-        )?;
-        let proposed: Vec<(i64, String, String)> = stmt
-            .query_map(params![registration_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-        if proposed.is_empty() {
-            return Err(StorageError::Validation(
-                "registration has no proposed sources".to_string(),
-            ));
-        }
-
-        let now = unix_now();
-        let mut approved = Vec::with_capacity(proposed.len());
-        for (position, name, kind) in proposed {
-            validate_source(&name, &kind)?;
-            let id = format!("src_{}", random_b64(12)?);
-            let token = format!("tok_{}", random_b64(32)?);
-            tx.execute(
-                "INSERT INTO sources (id, registration_id, position, name, kind, token, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![id, registration_id, position, name, kind, token, now],
+            let mut stmt = tx.prepare(
+                "SELECT position, name, kind FROM registration_sources
+                 WHERE registration_id = ?1 ORDER BY position",
             )?;
-            approved.push(ApprovedSource {
-                id,
-                name,
-                kind,
-                token,
-            });
-        }
-        tx.execute(
-            "UPDATE registrations SET status = 'approved', decided_at = ?2 WHERE id = ?1",
-            params![registration_id, now],
-        )?;
-        tx.commit()?;
-        Ok(approved)
+            let proposed: Vec<(i64, String, String)> = stmt
+                .query_map(params![registration_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            if proposed.is_empty() {
+                return Err(StorageError::Validation(
+                    "registration has no proposed sources".to_string(),
+                ));
+            }
+
+            let now = unix_now();
+            let mut approved = Vec::with_capacity(proposed.len());
+            for (position, name, kind) in proposed {
+                validate_source(&name, &kind)?;
+                let id = format!("src_{}", random_b64(12)?);
+                let token = format!("tok_{}", random_b64(32)?);
+                tx.execute(
+                    "INSERT INTO sources (id, registration_id, position, name, kind, token, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![id, registration_id, position, name, kind, token, now],
+                )?;
+                approved.push(ApprovedSource {
+                    id,
+                    name,
+                    kind,
+                    token,
+                });
+            }
+            tx.execute(
+                "UPDATE registrations SET status = 'approved', decided_at = ?2 WHERE id = ?1",
+                params![registration_id, now],
+            )?;
+            tx.commit()?;
+            Ok(approved)
+        })
     }
 
     /// Denies a pending registration, optionally applying edits first.
@@ -465,16 +635,17 @@ impl Storage {
         registration_id: &str,
         edits: &[SourceEdit],
     ) -> Result<(), StorageError> {
-        let mut conn = self.conn.lock().expect("storage mutex poisoned");
-        let tx = conn.transaction()?;
-        require_pending(&tx, registration_id)?;
-        apply_edits(&tx, registration_id, edits)?;
-        tx.execute(
-            "UPDATE registrations SET status = 'denied', decided_at = ?2 WHERE id = ?1",
-            params![registration_id, unix_now()],
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.with_write(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            require_pending(&tx, registration_id)?;
+            apply_edits(&tx, registration_id, edits)?;
+            tx.execute(
+                "UPDATE registrations SET status = 'denied', decided_at = ?2 WHERE id = ?1",
+                params![registration_id, unix_now()],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     /// Delivers an item for one source: creates a new item, replaces it on a
@@ -486,140 +657,151 @@ impl Storage {
         input: ItemInput,
     ) -> Result<PutItemOutcome, StorageError> {
         validate_item_input(&input)?;
-        let mut conn = self.conn.lock().expect("storage mutex poisoned");
 
-        let existing: Option<(String, Option<i64>)> = conn
-            .query_row(
-                "SELECT version, doc_id FROM items WHERE source_id = ?1 AND external_id = ?2",
-                params![source_id, external_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((version, _)) = &existing {
-            if version == &input.version {
-                let item =
-                    load_item(&conn, source_id, external_id)?.ok_or(StorageError::ItemNotFound)?;
-                return Ok(PutItemOutcome::Unchanged(item));
-            }
+        enum Attempt {
+            Unchanged(Box<StoredItem>),
+            Created,
+            Updated,
         }
 
-        validate_parent(&conn, source_id, external_id, &input)?;
-        let replace_doc_id = existing
-            .as_ref()
-            .and_then(|(_, doc_id)| *doc_id)
-            .map(CoreDocId);
-        let prepared = self.search.prepare(&IndexDocument {
-            source: source_id.to_string(),
-            format: input.format.clone(),
-            title: input.title.clone(),
-            text: input.text.clone(),
-            replace_doc_id,
+        let attempt = self.with_write(|conn| {
+            let existing: Option<(String, Option<i64>)> = conn
+                .query_row(
+                    "SELECT version, doc_id FROM items WHERE source_id = ?1 AND external_id = ?2",
+                    params![source_id, external_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((version, _)) = &existing {
+                if version == &input.version {
+                    let item = load_item(conn, source_id, external_id)?
+                        .ok_or(StorageError::ItemNotFound)?;
+                    return Ok(Attempt::Unchanged(Box::new(item)));
+                }
+            }
+
+            validate_parent(conn, source_id, external_id, &input)?;
+            let replace_doc_id = existing
+                .as_ref()
+                .and_then(|(_, doc_id)| *doc_id)
+                .map(CoreDocId);
+            let prepared = self.search.prepare(&IndexDocument {
+                source: source_id.to_string(),
+                format: input.format.clone(),
+                title: input.title.clone(),
+                text: input.text.clone(),
+                replace_doc_id,
+            })?;
+
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Re-check under the transaction in case another connection changed the item.
+            let current: Option<(String, Option<i64>)> = tx
+                .query_row(
+                    "SELECT version, doc_id FROM items WHERE source_id = ?1 AND external_id = ?2",
+                    params![source_id, external_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((version, _)) = &current {
+                if version == &input.version {
+                    let item = load_item(&tx, source_id, external_id)?
+                        .ok_or(StorageError::ItemNotFound)?;
+                    return Ok(Attempt::Unchanged(Box::new(item)));
+                }
+            }
+            validate_parent(&tx, source_id, external_id, &input)?;
+
+            let tags_json = serde_json::to_string(&input.tags)
+                .map_err(|err| StorageError::Validation(err.to_string()))?;
+            let fields_json = serde_json::to_string(&input.fields)
+                .map_err(|err| StorageError::Validation(err.to_string()))?;
+            let date_key = input
+                .date
+                .as_deref()
+                .and_then(crate::date::normalize_iso8601_utc);
+            let is_new = current.is_none();
+            let existing_doc_id = current.and_then(|(_, doc_id)| doc_id);
+
+            let mut document = prepared;
+            document.replace_doc_id = existing_doc_id.map(CoreDocId);
+            let doc_id = self.search.store(&tx, &document)?;
+
+            if is_new {
+                tx.execute(
+                    "INSERT INTO items (
+                        source_id, external_id, version, format, text, title, author, date,
+                        date_key, container, tags_json, privacy, role, parent, locator,
+                        fields_json, doc_id, updated_at
+                     ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                        ?16, ?17, ?18
+                     )",
+                    params![
+                        source_id,
+                        external_id,
+                        input.version,
+                        input.format,
+                        input.text,
+                        input.title,
+                        input.author,
+                        input.date,
+                        date_key,
+                        input.container,
+                        tags_json,
+                        input.privacy,
+                        input.role,
+                        input.parent,
+                        input.locator,
+                        fields_json,
+                        doc_id.0,
+                        unix_now()
+                    ],
+                )?;
+            } else {
+                let updated = tx.execute(
+                    "UPDATE items SET
+                        version = ?3, format = ?4, text = ?5, title = ?6, author = ?7,
+                        date = ?8, date_key = ?9, container = ?10, tags_json = ?11,
+                        privacy = ?12, role = ?13, parent = ?14, locator = ?15,
+                        fields_json = ?16, doc_id = ?17, updated_at = ?18
+                     WHERE source_id = ?1 AND external_id = ?2",
+                    params![
+                        source_id,
+                        external_id,
+                        input.version,
+                        input.format,
+                        input.text,
+                        input.title,
+                        input.author,
+                        input.date,
+                        date_key,
+                        input.container,
+                        tags_json,
+                        input.privacy,
+                        input.role,
+                        input.parent,
+                        input.locator,
+                        fields_json,
+                        doc_id.0,
+                        unix_now()
+                    ],
+                )?;
+                if updated == 0 {
+                    return Err(StorageError::ItemNotFound);
+                }
+            }
+            tx.commit()?;
+            Ok(if is_new {
+                Attempt::Created
+            } else {
+                Attempt::Updated
+            })
         })?;
 
-        let tx = conn.transaction()?;
-        // Re-check under the transaction in case another connection changed the item.
-        let current: Option<(String, Option<i64>)> = tx
-            .query_row(
-                "SELECT version, doc_id FROM items WHERE source_id = ?1 AND external_id = ?2",
-                params![source_id, external_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((version, _)) = &current {
-            if version == &input.version {
-                let item =
-                    load_item(&tx, source_id, external_id)?.ok_or(StorageError::ItemNotFound)?;
-                return Ok(PutItemOutcome::Unchanged(item));
-            }
+        if let Attempt::Unchanged(item) = attempt {
+            return Ok(PutItemOutcome::Unchanged(*item));
         }
-        validate_parent(&tx, source_id, external_id, &input)?;
-
-        let tags_json = serde_json::to_string(&input.tags)
-            .map_err(|err| StorageError::Validation(err.to_string()))?;
-        let fields_json = serde_json::to_string(&input.fields)
-            .map_err(|err| StorageError::Validation(err.to_string()))?;
-        let date_key = input
-            .date
-            .as_deref()
-            .and_then(crate::date::normalize_iso8601_utc);
-        let is_new = current.is_none();
-        let existing_doc_id = current.and_then(|(_, doc_id)| doc_id);
-
-        let document = if prepared.replace_doc_id == existing_doc_id.map(CoreDocId) {
-            prepared
-        } else {
-            let mut adjusted = prepared;
-            adjusted.replace_doc_id = existing_doc_id.map(CoreDocId);
-            adjusted
-        };
-        let doc_id = self.search.store(&tx, &document)?;
-
-        if is_new {
-            tx.execute(
-                "INSERT INTO items (
-                    source_id, external_id, version, format, text, title, author, date,
-                    date_key, container, tags_json, privacy, role, parent, locator,
-                    fields_json, doc_id, updated_at
-                 ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                    ?16, ?17, ?18
-                 )",
-                params![
-                    source_id,
-                    external_id,
-                    input.version,
-                    input.format,
-                    input.text,
-                    input.title,
-                    input.author,
-                    input.date,
-                    date_key,
-                    input.container,
-                    tags_json,
-                    input.privacy,
-                    input.role,
-                    input.parent,
-                    input.locator,
-                    fields_json,
-                    doc_id.0,
-                    unix_now()
-                ],
-            )?;
-        } else {
-            let updated = tx.execute(
-                "UPDATE items SET
-                    version = ?3, format = ?4, text = ?5, title = ?6, author = ?7,
-                    date = ?8, date_key = ?9, container = ?10, tags_json = ?11,
-                    privacy = ?12, role = ?13, parent = ?14, locator = ?15,
-                    fields_json = ?16, doc_id = ?17, updated_at = ?18
-                 WHERE source_id = ?1 AND external_id = ?2",
-                params![
-                    source_id,
-                    external_id,
-                    input.version,
-                    input.format,
-                    input.text,
-                    input.title,
-                    input.author,
-                    input.date,
-                    date_key,
-                    input.container,
-                    tags_json,
-                    input.privacy,
-                    input.role,
-                    input.parent,
-                    input.locator,
-                    fields_json,
-                    doc_id.0,
-                    unix_now()
-                ],
-            )?;
-            if updated == 0 {
-                return Err(StorageError::ItemNotFound);
-            }
-        }
-        tx.commit()?;
-
+        let is_new = matches!(attempt, Attempt::Created);
         let item = StoredItem {
             source_id: source_id.to_string(),
             external_id: external_id.to_string(),
@@ -646,8 +828,9 @@ impl Storage {
 
     /// Reads one stored item by source and external id.
     pub fn get_item(&self, source_id: &str, external_id: &str) -> Result<StoredItem, StorageError> {
-        let conn = self.conn.lock().expect("storage mutex poisoned");
-        load_item(&conn, source_id, external_id)?.ok_or(StorageError::ItemNotFound)
+        self.with_read(|conn| {
+            load_item(conn, source_id, external_id)?.ok_or(StorageError::ItemNotFound)
+        })
     }
 
     /// Lists one source's item ids and versions in id order, starting just
@@ -663,117 +846,120 @@ impl Storage {
                 "limit must be between 1 and {MAX_ITEM_LIST_LIMIT}"
             )));
         }
-        let conn = self.conn.lock().expect("storage mutex poisoned");
-        let exists: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM sources WHERE id = ?1",
-                params![source_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if exists.is_none() {
-            return Err(StorageError::SourceNotFound);
-        }
-        let mut stmt = conn.prepare(
-            "SELECT external_id, version FROM items
-             WHERE source_id = ?1 AND (?2 IS NULL OR external_id > ?2 COLLATE BINARY)
-             ORDER BY external_id COLLATE BINARY
-             LIMIT ?3",
-        )?;
-        let rows = stmt
-            .query_map(params![source_id, after, limit as i64], |row| {
-                Ok(ItemSummary {
-                    id: row.get(0)?,
-                    version: row.get(1)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.with_read(|conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM sources WHERE id = ?1",
+                    params![source_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(StorageError::SourceNotFound);
+            }
+            let mut stmt = conn.prepare(
+                "SELECT external_id, version FROM items
+                 WHERE source_id = ?1 AND (?2 IS NULL OR external_id > ?2 COLLATE BINARY)
+                 ORDER BY external_id COLLATE BINARY
+                 LIMIT ?3",
+            )?;
+            let rows = stmt
+                .query_map(params![source_id, after, limit as i64], |row| {
+                    Ok(ItemSummary {
+                        id: row.get(0)?,
+                        version: row.get(1)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 
     /// Removes one item and all descendants that name it as `parent`, together
     /// with their indexed chunks, in one host transaction. An unknown id is a
     /// no-op.
     pub fn delete_item(&self, source_id: &str, external_id: &str) -> Result<(), StorageError> {
-        let mut conn = self.conn.lock().expect("storage mutex poisoned");
-        let tx = conn.transaction()?;
+        self.with_write(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        // UNION deduplicates so a malformed parent cycle cannot loop forever.
-        let doomed: Vec<(String, Option<i64>)> = {
-            let mut stmt = tx.prepare(
-                "WITH RECURSIVE doomed(external_id) AS (
-                    SELECT external_id FROM items
-                    WHERE source_id = ?1 AND external_id = ?2
-                    UNION
-                    SELECT i.external_id
-                    FROM items i
-                    JOIN doomed d ON i.parent = d.external_id
-                    WHERE i.source_id = ?1
-                 )
-                 SELECT i.external_id, i.doc_id
-                 FROM items i
-                 JOIN doomed d ON d.external_id = i.external_id
-                 WHERE i.source_id = ?1
-                 ORDER BY i.external_id",
-            )?;
-            let rows = stmt
-                .query_map(params![source_id, external_id], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            rows
-        };
+            // UNION deduplicates so a malformed parent cycle cannot loop forever.
+            let doomed: Vec<(String, Option<i64>)> = {
+                let mut stmt = tx.prepare(
+                    "WITH RECURSIVE doomed(external_id) AS (
+                        SELECT external_id FROM items
+                        WHERE source_id = ?1 AND external_id = ?2
+                        UNION
+                        SELECT i.external_id
+                        FROM items i
+                        JOIN doomed d ON i.parent = d.external_id
+                        WHERE i.source_id = ?1
+                     )
+                     SELECT i.external_id, i.doc_id
+                     FROM items i
+                     JOIN doomed d ON d.external_id = i.external_id
+                     WHERE i.source_id = ?1
+                     ORDER BY i.external_id",
+                )?;
+                let rows = stmt
+                    .query_map(params![source_id, external_id], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
 
-        for (_, doc_id) in &doomed {
-            if let Some(doc_id) = doc_id {
-                self.search.delete(&tx, CoreDocId(*doc_id))?;
+            for (_, doc_id) in &doomed {
+                if let Some(doc_id) = doc_id {
+                    self.search.delete(&tx, CoreDocId(*doc_id))?;
+                }
             }
-        }
-        for (doomed_id, _) in &doomed {
-            tx.execute(
-                "DELETE FROM items WHERE source_id = ?1 AND external_id = ?2",
-                params![source_id, doomed_id],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+            for (doomed_id, _) in &doomed {
+                tx.execute(
+                    "DELETE FROM items WHERE source_id = ?1 AND external_id = ?2",
+                    params![source_id, doomed_id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     /// Runs a grouped search through the search core and hydrates each hit with
     /// the item's Hausteich-owned metadata.
     pub fn search(&self, request: &SearchRequest) -> Result<Vec<SearchHit>, StorageError> {
-        let conn = self.conn.lock().expect("storage mutex poisoned");
-        let SearchResults { hits } = self.search.search(&conn, request)?;
-        let mut result = Vec::with_capacity(hits.len());
-        for hit in hits {
-            let item: Option<StoredItem> = conn
-                .query_row(
-                    "SELECT source_id, external_id, version, format, text, title, author,
-                            date, container, tags_json, privacy, role, parent, locator,
-                            fields_json
-                     FROM items WHERE doc_id = ?1",
-                    params![hit.doc_id.0],
-                    row_to_item,
-                )
-                .optional()?;
-            let Some(item) = item else {
-                continue;
-            };
-            let passages = hit
-                .passages
-                .into_iter()
-                .map(|passage| SearchPassage {
-                    text: passage.text,
-                    score: passage.score,
-                })
-                .collect();
-            result.push(SearchHit {
-                score: hit.score,
-                passages,
-                item,
-            });
-        }
-        Ok(result)
+        self.with_read(|conn| {
+            let SearchResults { hits } = self.search.search(conn, request)?;
+            let mut result = Vec::with_capacity(hits.len());
+            for hit in hits {
+                let item: Option<StoredItem> = conn
+                    .query_row(
+                        "SELECT source_id, external_id, version, format, text, title, author,
+                                date, container, tags_json, privacy, role, parent, locator,
+                                fields_json
+                         FROM items WHERE doc_id = ?1",
+                        params![hit.doc_id.0],
+                        row_to_item,
+                    )
+                    .optional()?;
+                let Some(item) = item else {
+                    continue;
+                };
+                let passages = hit
+                    .passages
+                    .into_iter()
+                    .map(|passage| SearchPassage {
+                        text: passage.text,
+                        score: passage.score,
+                    })
+                    .collect();
+                result.push(SearchHit {
+                    score: hit.score,
+                    passages,
+                    item,
+                });
+            }
+            Ok(result)
+        })
     }
 }
 
@@ -976,4 +1162,471 @@ fn unix_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn run_with_busy_retry<T>(
+    conn: &mut Connection,
+    config: RetryConfig,
+    mut op: impl FnMut(&mut Connection) -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    let attempts = config.max_attempts.max(1);
+    for attempt in 1..=attempts {
+        match op(conn) {
+            Ok(value) => return Ok(value),
+            Err(err) if is_busy_error(&err) => {
+                rollback_if_needed(conn);
+                if attempt == attempts {
+                    return Err(StorageError::Busy);
+                }
+                std::thread::sleep(config.backoff.saturating_mul(attempt));
+            }
+            Err(err) => {
+                rollback_if_needed(conn);
+                return Err(err);
+            }
+        }
+    }
+    Err(StorageError::Busy)
+}
+
+fn rollback_if_needed(conn: &Connection) {
+    if !conn.is_autocommit() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+}
+
+fn is_busy_error(err: &StorageError) -> bool {
+    let mut current: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(source) = current {
+        if let Some(SqliteError::SqliteFailure(code, _)) = source.downcast_ref::<SqliteError>() {
+            if matches!(
+                code.code,
+                ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+            ) {
+                return true;
+            }
+        }
+        current = source.source();
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, Barrier};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use serde_json::Map;
+
+    use super::*;
+    use crate::search::{LocalSearchCore, SearchFilters, SearchRequest};
+
+    fn input(version: &str, text: &str, title: &str) -> ItemInput {
+        ItemInput {
+            version: version.to_string(),
+            format: "text/plain".to_string(),
+            text: text.to_string(),
+            title: Some(title.to_string()),
+            author: None,
+            date: None,
+            container: None,
+            tags: Vec::new(),
+            privacy: "default".to_string(),
+            role: None,
+            parent: None,
+            locator: None,
+            fields: Map::new(),
+        }
+    }
+
+    fn request(query: &str) -> SearchRequest {
+        SearchRequest {
+            query: query.to_string(),
+            filters: SearchFilters::default(),
+            limit: 10,
+        }
+    }
+
+    fn open_storage() -> (tempfile::TempDir, Arc<Storage>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage =
+            Storage::open(dir.path(), Arc::new(LocalSearchCore::new())).expect("storage opens");
+        (dir, Arc::new(storage))
+    }
+
+    fn approve_one_source(storage: &Storage) -> ApprovedSource {
+        let registration = storage
+            .register(
+                "test-rinnsal",
+                &[ProposedSource {
+                    name: "INBOX".to_string(),
+                    kind: "mail".to_string(),
+                }],
+            )
+            .expect("register");
+        storage
+            .approve_registration(&registration.registration_id, &[])
+            .expect("approve")
+            .into_iter()
+            .next()
+            .expect("one source")
+    }
+
+    // TC-30, TC-84, TC-95: a search during an open write transaction sees
+    // only committed state, returns without waiting for the write to commit,
+    // and sees the new state after commit. Never a half-updated item.
+    #[test]
+    fn tc_30_tc_84_tc_95_search_during_open_write_transaction_sees_only_committed_state() {
+        let (_dir, storage) = open_storage();
+        let source = approve_one_source(&storage);
+        storage
+            .put_item(
+                &source.id,
+                "m1",
+                input("v1", "oldword in version one", "Old title"),
+            )
+            .expect("put v1");
+
+        let doc_id: i64 = {
+            let guard = storage.write_pool.checkout().expect("writer connection");
+            guard
+                .query_row(
+                    "SELECT doc_id FROM items WHERE source_id = ?1 AND external_id = 'm1'",
+                    params![source.id],
+                    |row| row.get(0),
+                )
+                .expect("doc id")
+        };
+        let prepared = storage
+            .search
+            .prepare(&IndexDocument {
+                source: source.id.clone(),
+                format: "text/plain".to_string(),
+                title: Some("New title".to_string()),
+                text: "newword in version two".to_string(),
+                replace_doc_id: Some(CoreDocId(doc_id)),
+            })
+            .expect("prepare v2");
+
+        let mut guard = storage.write_pool.checkout().expect("writer connection");
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .expect("begin write tx");
+        storage
+            .search
+            .store(&tx, &prepared)
+            .expect("store v2 search");
+        tx.execute(
+            "UPDATE items SET version = 'v2', text = 'newword in version two',
+                    title = 'New title', updated_at = updated_at + 1
+             WHERE source_id = ?1 AND external_id = 'm1'",
+            params![source.id],
+        )
+        .expect("update item");
+
+        let search_storage = Arc::clone(&storage);
+        let source_id = source.id.clone();
+        let (send, recv) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let old_hits = search_storage
+                .search(&request("oldword"))
+                .expect("search must succeed during a write");
+            let new_hits = search_storage
+                .search(&request("newword"))
+                .expect("search for uncommitted text succeeds");
+            let item = search_storage
+                .get_item(&source_id, "m1")
+                .expect("item read must succeed during a write");
+            let _ = send.send((old_hits.len(), new_hits.len(), item.version, item.title));
+        });
+        let (old_hits, new_hits, item_version, item_title) = recv
+            .recv_timeout(Duration::from_secs(2))
+            .expect("search must not block on the open write transaction");
+        assert_eq!(old_hits, 1, "old committed search state stays visible");
+        assert_eq!(new_hits, 0, "uncommitted search state is not visible");
+        assert_eq!(item_version, "v1", "uncommitted item update is not visible");
+        assert_eq!(item_title.as_deref(), Some("Old title"));
+        handle.join().expect("reader thread joins");
+
+        tx.commit().expect("commit write tx");
+        drop(guard);
+
+        assert!(storage
+            .search(&request("oldword"))
+            .expect("search old after commit")
+            .is_empty());
+        let new_hits = storage
+            .search(&request("newword"))
+            .expect("search new after commit");
+        assert_eq!(new_hits.len(), 1);
+        assert_eq!(new_hits[0].item.version, "v2");
+        assert_eq!(new_hits[0].item.title.as_deref(), Some("New title"));
+        assert!(new_hits[0].passages[0].text.contains("newword"));
+    }
+
+    // TC-30, TC-31: a write that fails after updating the search tables in its
+    // transaction rolls back both search and item rows, leaving the prior item
+    // and its chunks intact and searchable.
+    #[test]
+    fn tc_30_tc_31_failed_write_rolls_back_previous_item_and_chunks() {
+        let (dir, storage) = open_storage();
+        let source = approve_one_source(&storage);
+        storage
+            .put_item(
+                &source.id,
+                "m1",
+                input("v1", "oldword in version one", "Old title"),
+            )
+            .expect("put v1");
+
+        let raw = Connection::open(dir.path().join(DB_FILE)).expect("raw host connection");
+        raw.busy_timeout(Duration::from_secs(1))
+            .expect("busy timeout");
+        raw.execute_batch(
+            "CREATE TRIGGER abort_item_update
+             BEFORE UPDATE ON items
+             WHEN OLD.external_id = 'm1'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected item update failure');
+             END;",
+        )
+        .expect("inject failing trigger");
+
+        let err = storage
+            .put_item(
+                &source.id,
+                "m1",
+                input("v2", "newword in version two", "New title"),
+            )
+            .expect_err("injected failure is reported");
+        assert!(
+            matches!(err, StorageError::Sqlite(_)),
+            "unexpected error: {err}"
+        );
+
+        let item = storage
+            .get_item(&source.id, "m1")
+            .expect("previous item remains");
+        assert_eq!(item.version, "v1");
+        assert_eq!(item.text, "oldword in version one");
+        let old_hits = storage
+            .search(&request("oldword"))
+            .expect("previous chunks remain searchable");
+        assert_eq!(old_hits.len(), 1);
+        assert_eq!(old_hits[0].item.version, "v1");
+        assert!(storage
+            .search(&request("newword"))
+            .expect("failed version is not searchable")
+            .is_empty());
+
+        raw.execute_batch("DROP TRIGGER abort_item_update;")
+            .expect("remove failing trigger");
+        storage
+            .put_item(
+                &source.id,
+                "m1",
+                input("v2", "newword in version two", "New title"),
+            )
+            .expect("later write succeeds");
+        assert_eq!(
+            storage
+                .get_item(&source.id, "m1")
+                .expect("updated item")
+                .version,
+            "v2"
+        );
+    }
+
+    // TC-31: when SQLite reports busy, the writer rolls back, retries the
+    // whole transaction, and succeeds once the lock is released.
+    #[test]
+    fn tc_31_write_retries_on_sqlite_busy_until_lock_releases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let retry = RetryConfig {
+            busy_timeout: Duration::from_millis(20),
+            max_attempts: 100,
+            backoff: Duration::from_millis(2),
+        };
+        let storage = Arc::new(
+            Storage::open_with_retry(dir.path(), Arc::new(LocalSearchCore::new()), retry)
+                .expect("storage opens"),
+        );
+        let source = approve_one_source(&storage);
+        storage
+            .put_item(
+                &source.id,
+                "m1",
+                input("v1", "oldword in version one", "Old title"),
+            )
+            .expect("put v1");
+
+        let raw = Connection::open(dir.path().join(DB_FILE)).expect("raw host connection");
+        raw.busy_timeout(Duration::from_secs(1))
+            .expect("busy timeout");
+        raw.execute_batch("BEGIN IMMEDIATE")
+            .expect("hold write lock");
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let writer_storage = Arc::clone(&storage);
+        let writer_attempts = Arc::clone(&attempts);
+        let source_id = source.id.clone();
+        let handle = thread::spawn(move || {
+            writer_storage.with_write(|conn| {
+                writer_attempts.fetch_add(1, Ordering::SeqCst);
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "UPDATE items SET version = 'v2', updated_at = updated_at + 1
+                     WHERE source_id = ?1 AND external_id = 'm1'",
+                    params![source_id],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while attempts.load(Ordering::SeqCst) < 2 {
+            assert!(Instant::now() < deadline, "writer did not retry after busy");
+            thread::yield_now();
+        }
+        raw.execute_batch("ROLLBACK").expect("release write lock");
+        handle
+            .join()
+            .expect("writer thread joins")
+            .expect("write succeeds after busy retry");
+        assert!(attempts.load(Ordering::SeqCst) >= 2);
+        assert_eq!(
+            storage
+                .get_item(&source.id, "m1")
+                .expect("updated item")
+                .version,
+            "v2"
+        );
+    }
+
+    // TC-31: a busy lock that outlasts all retries is reported as a retryable
+    // busy error and leaves committed state unchanged.
+    #[test]
+    fn tc_31_busy_error_reported_after_retries_exhausted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let retry = RetryConfig {
+            busy_timeout: Duration::from_millis(15),
+            max_attempts: 2,
+            backoff: Duration::from_millis(2),
+        };
+        let storage = Storage::open_with_retry(dir.path(), Arc::new(LocalSearchCore::new()), retry)
+            .expect("storage opens");
+        let source = approve_one_source(&storage);
+        storage
+            .put_item(
+                &source.id,
+                "m1",
+                input("v1", "oldword in version one", "Old title"),
+            )
+            .expect("put v1");
+
+        let raw = Connection::open(dir.path().join(DB_FILE)).expect("raw host connection");
+        raw.busy_timeout(Duration::from_secs(1))
+            .expect("busy timeout");
+        raw.execute_batch("BEGIN IMMEDIATE")
+            .expect("hold write lock");
+
+        let err = storage
+            .put_item(
+                &source.id,
+                "m1",
+                input("v2", "newword in version two", "New title"),
+            )
+            .expect_err("busy is reported after retries");
+        assert!(matches!(err, StorageError::Busy), "unexpected error: {err}");
+        assert_eq!(
+            storage
+                .get_item(&source.id, "m1")
+                .expect("previous item remains")
+                .version,
+            "v1"
+        );
+
+        raw.execute_batch("ROLLBACK").expect("release write lock");
+        storage
+            .put_item(
+                &source.id,
+                "m1",
+                input("v2", "newword in version two", "New title"),
+            )
+            .expect("write succeeds after lock release");
+    }
+
+    // TC-31: several writer connections may attempt writes at the same time;
+    // SQLite serializes them and all updates complete without busy failure or
+    // stale chunks.
+    #[test]
+    fn tc_31_multiple_writer_connections_serialize_updates() {
+        let (_dir, storage) = open_storage();
+        let source = approve_one_source(&storage);
+        storage
+            .put_item(&source.id, "m1", input("v0", "word0 initial", "Initial"))
+            .expect("put initial");
+
+        const WRITERS: usize = 8;
+        let barrier = Arc::new(Barrier::new(WRITERS));
+        let mut handles = Vec::new();
+        for index in 1..=WRITERS {
+            let storage = Arc::clone(&storage);
+            let barrier = Arc::clone(&barrier);
+            let source_id = source.id.clone();
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                storage
+                    .put_item(
+                        &source_id,
+                        "m1",
+                        input(
+                            &format!("v{index}"),
+                            &format!("word{index} version {index}"),
+                            &format!("Title {index}"),
+                        ),
+                    )
+                    .map(|_| ())
+            }));
+        }
+        for handle in handles {
+            handle
+                .join()
+                .expect("writer thread joins")
+                .expect("concurrent writer succeeds");
+        }
+
+        let final_item = storage
+            .get_item(&source.id, "m1")
+            .expect("final item exists");
+        let final_version = final_item.version.clone();
+        let final_index: usize = final_version
+            .strip_prefix('v')
+            .expect("version format")
+            .parse()
+            .expect("version number");
+        assert!((1..=WRITERS).contains(&final_index));
+        assert_eq!(final_item.title, Some(format!("Title {final_index}")));
+
+        let hits = storage
+            .search(&request(&format!("word{final_index}")))
+            .expect("search final word");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].item.version, final_version);
+        for index in 0..=WRITERS {
+            if index == final_index {
+                continue;
+            }
+            assert!(
+                storage
+                    .search(&request(&format!("word{index}")))
+                    .expect("search stale word")
+                    .is_empty(),
+                "stale word{index} remains after concurrent updates"
+            );
+        }
+    }
 }
