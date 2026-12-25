@@ -2,7 +2,7 @@
 
 Working title. A private store for one household's own data, the small counterpart of a data lake: the pond by the house. Part of [Doce Lar](https://github.com/pihme/doce-lar).
 
-Status: just started. Nothing is built yet.
+Status: first server slice is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, and SQLite storage. Item intake, search, originals, revocation, the IMAP Rinnsal and the MCP adapter follow in later issues.
 
 ## What it is
 
@@ -24,7 +24,14 @@ Find an old mail or document by describing it. Three Rinnsale, built in this ord
 
 ## Requirements
 
-The server and Rinnsale are Rust. The exact workspace layout and toolchain versions are added with the first implementation; the reference environment is `nix/reference-env`.
+The server and Rinnsale are Rust. The toolchain and build/test environment is the Nix reference environment in `nix/reference-env`; use it for every build and test.
+
+The workspace under `crates/` has:
+
+- `crates/hausteich-server` — the HTTPS server, admin UI and SQLite storage.
+- `crates/hausteich-client` — the pinned HTTPS client used by Rinnsale and tests (SHA-256 certificate pinning, registration polling).
+
+Later crates for the IMAP Rinnsal and the MCP adapter are added under `crates/` as separate binaries/crates.
 
 ## Getting started
 
@@ -34,7 +41,24 @@ cd hausteich
 nix develop ./nix/reference-env -c cargo test --workspace
 ```
 
-The repository currently holds specifications only; build and run steps follow with the first implementation.
+Run the server:
+
+```bash
+nix develop ./nix/reference-env -c cargo run -p hausteich-server -- \
+  --data-dir ./hausteich-data --listen 0.0.0.0:8443
+```
+
+On first start the server generates a self-signed certificate and prints its URL and SHA-256 fingerprint. The admin UI is served at `https://<host>:8443/`; the browser accepts the self-signed warning once. Rinnsale are configured with the server URL and the certificate fingerprint and pin it.
+
+Implemented HTTPS endpoints for the registration flow:
+
+- `POST /v1/registrations` — propose a Rinnsal name and one or more sources; returns a registration id and secret.
+- `GET /v1/registrations/{registration}` with `Authorization: Bearer <secret>` — answers `pending`, `approved` (with sources and source tokens) or `denied`.
+- `GET /v1/tls-fingerprint` — the certificate SHA-256 fingerprint (also shown in the admin UI).
+- `GET /` — admin UI: pending registrations, edit proposed source names and kinds, save, approve or deny.
+- `POST /admin/registrations/{registration}` — admin form action endpoint (`action=save|approve|deny`).
+
+`PUT /v1/sources/{source}/items/{id}` currently checks the source token and returns `501 Not Implemented`; item intake is added in a later issue.
 
 ## Contributing
 

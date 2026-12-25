@@ -1,0 +1,375 @@
+//! Pinned HTTPS client for Hausteich.
+//!
+//! Rinnsale are configured with the server URL and the SHA-256 fingerprint of the
+//! server's self-signed certificate. This crate implements that pinning directly:
+//! the certificate must match the configured fingerprint, no CA trust store is used.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+use hyper::Request;
+use hyper_util::rt::TokioIo;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+/// Error returned by the pinned HTTPS client.
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("server URL must be an https URL with a host: {0}")]
+    InvalidUrl(String),
+    #[error("invalid SHA-256 fingerprint: {0}")]
+    InvalidFingerprint(String),
+    #[error("invalid HTTP request: {0}")]
+    InvalidRequest(String),
+    #[error("TLS error: {0}")]
+    Tls(#[from] TlsError),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("HTTP error: {0}")]
+    Http(#[from] hyper::Error),
+    #[error("invalid JSON response: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("unexpected HTTP status {status}: {body}")]
+    UnexpectedStatus { status: u16, body: String },
+}
+
+/// A proposed source in a Rinnsal registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposedSource {
+    pub name: String,
+    pub kind: String,
+}
+
+/// The registration id and secret returned by `POST /v1/registrations`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistrationResponse {
+    pub registration_id: String,
+    pub secret: String,
+}
+
+/// A source returned after approval, with its own source token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedSource {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub token: String,
+}
+
+/// The answer to `GET /v1/registrations/{registration}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RegistrationState {
+    Pending,
+    Approved { sources: Vec<ApprovedSource> },
+    Denied,
+}
+
+/// Raw HTTP response returned by [`PinnedClient::send`].
+#[derive(Debug, Clone)]
+pub struct ClientResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+impl ClientResponse {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    pub fn json<T: DeserializeOwned>(&self) -> Result<T, ClientError> {
+        Ok(serde_json::from_slice(&self.body)?)
+    }
+}
+
+/// HTTPS client that pins the server certificate's SHA-256 fingerprint.
+#[derive(Clone)]
+pub struct PinnedClient {
+    authority: String,
+    host: String,
+    port: u16,
+    tls_config: Arc<ClientConfig>,
+}
+
+impl PinnedClient {
+    /// Creates a client that only accepts a certificate whose DER SHA-256 matches
+    /// `fingerprint`. Hex digits may be separated by `:` or whitespace.
+    pub fn new(server_url: &str, fingerprint: &str) -> Result<Self, ClientError> {
+        let uri: hyper::Uri = server_url
+            .parse()
+            .map_err(|_| ClientError::InvalidUrl(server_url.to_string()))?;
+        if uri.scheme_str() != Some("https") {
+            return Err(ClientError::InvalidUrl(server_url.to_string()));
+        }
+        let authority = uri
+            .authority()
+            .ok_or_else(|| ClientError::InvalidUrl(server_url.to_string()))?
+            .as_str()
+            .to_string();
+        let host = uri
+            .host()
+            .ok_or_else(|| ClientError::InvalidUrl(server_url.to_string()))?
+            .to_string();
+        let port = uri.port_u16().unwrap_or(443);
+        let expected = parse_fingerprint(fingerprint)?;
+
+        let provider = ring_provider();
+        let verifier = Arc::new(FingerprintVerifier {
+            expected,
+            provider: Arc::clone(&provider),
+        });
+        let tls_config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| ClientError::InvalidRequest(e.to_string()))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+
+        Ok(Self {
+            authority,
+            host,
+            port,
+            tls_config: Arc::new(tls_config),
+        })
+    }
+
+    /// Sends one HTTP/1.1 request over a freshly pinned TLS connection.
+    pub async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        content_type: Option<&str>,
+        body: Option<&[u8]>,
+    ) -> Result<ClientResponse, ClientError> {
+        if !path.starts_with('/') {
+            return Err(ClientError::InvalidRequest(
+                "path must start with '/'".to_string(),
+            ));
+        }
+
+        let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
+        let server_name = ServerName::try_from(self.host.clone())
+            .map_err(|e| ClientError::InvalidRequest(e.to_string()))?;
+        let connector = TlsConnector::from(self.tls_config.clone());
+        let tls = connector.connect(server_name, tcp).await?;
+        let io = TokioIo::new(tls);
+
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(HOST, &self.authority);
+        if let Some(token) = bearer {
+            builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if let Some(content_type) = content_type {
+            builder = builder.header(CONTENT_TYPE, content_type);
+        }
+        let request = builder
+            .body(Full::new(Bytes::copy_from_slice(body.unwrap_or_default())))
+            .map_err(|e| ClientError::InvalidRequest(e.to_string()))?;
+
+        let response = sender.send_request(request).await?;
+        let status = response.status().as_u16();
+        let body = response.into_body().collect().await?.to_bytes().to_vec();
+        Ok(ClientResponse { status, body })
+    }
+
+    pub async fn get(&self, path: &str) -> Result<ClientResponse, ClientError> {
+        self.send("GET", path, None, None, None).await
+    }
+
+    pub async fn post_json<T: Serialize>(
+        &self,
+        path: &str,
+        value: &T,
+    ) -> Result<ClientResponse, ClientError> {
+        let body = serde_json::to_vec(value)?;
+        self.send("POST", path, None, Some("application/json"), Some(&body))
+            .await
+    }
+
+    pub async fn post_form(
+        &self,
+        path: &str,
+        fields: &[(&str, &str)],
+    ) -> Result<ClientResponse, ClientError> {
+        let body = form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(fields.iter().copied())
+            .finish();
+        self.send(
+            "POST",
+            path,
+            None,
+            Some("application/x-www-form-urlencoded"),
+            Some(body.as_bytes()),
+        )
+        .await
+    }
+
+    /// Registers a Rinnsal with its name and proposed sources.
+    pub async fn register(
+        &self,
+        name: &str,
+        sources: &[ProposedSource],
+    ) -> Result<RegistrationResponse, ClientError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            name: &'a str,
+            sources: &'a [ProposedSource],
+        }
+        let response = self
+            .post_json("/v1/registrations", &Body { name, sources })
+            .await?;
+        if response.status != 201 {
+            return Err(ClientError::UnexpectedStatus {
+                status: response.status,
+                body: response.text(),
+            });
+        }
+        response.json()
+    }
+
+    /// Polls one registration with its secret.
+    pub async fn poll_registration(
+        &self,
+        registration_id: &str,
+        secret: &str,
+    ) -> Result<RegistrationState, ClientError> {
+        let path = format!("/v1/registrations/{registration_id}");
+        let response = self.send("GET", &path, Some(secret), None, None).await?;
+        if response.status != 200 {
+            return Err(ClientError::UnexpectedStatus {
+                status: response.status,
+                body: response.text(),
+            });
+        }
+        response.json()
+    }
+
+    /// Polls until the owner approves or denies the registration. A denied
+    /// Rinnsal gets [`RegistrationState::Denied`] and is expected to exit.
+    pub async fn wait_for_decision(
+        &self,
+        registration: &RegistrationResponse,
+        poll_interval: Duration,
+    ) -> Result<RegistrationState, ClientError> {
+        loop {
+            let state = self
+                .poll_registration(&registration.registration_id, &registration.secret)
+                .await?;
+            if !matches!(state, RegistrationState::Pending) {
+                return Ok(state);
+            }
+            tokio::time::sleep(poll_interval).await;
+        }
+    }
+}
+
+impl fmt::Debug for PinnedClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinnedClient")
+            .field("authority", &self.authority)
+            .finish_non_exhaustive()
+    }
+}
+
+#[allow(deprecated)] // ring is the only crypto provider compiled into the client
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn parse_fingerprint(fingerprint: &str) -> Result<[u8; 32], ClientError> {
+    let cleaned: String = fingerprint
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ':')
+        .collect();
+    if cleaned.len() != 64 {
+        return Err(ClientError::InvalidFingerprint(
+            "expected 64 hex characters".to_string(),
+        ));
+    }
+    let mut bytes = [0u8; 32];
+    for (index, pair) in cleaned.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let pair = std::str::from_utf8(pair)
+            .map_err(|_| ClientError::InvalidFingerprint("not ASCII hex".to_string()))?;
+        bytes[index] = u8::from_str_radix(pair, 16)
+            .map_err(|_| ClientError::InvalidFingerprint("not hex".to_string()))?;
+    }
+    Ok(bytes)
+}
+
+#[derive(Debug)]
+struct FingerprintVerifier {
+    expected: [u8; 32],
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl ServerCertVerifier for FingerprintVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        let digest = Sha256::digest(end_entity.as_ref());
+        if digest.as_slice() == self.expected {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(TlsError::General(
+                "server certificate SHA-256 fingerprint mismatch".to_string(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
