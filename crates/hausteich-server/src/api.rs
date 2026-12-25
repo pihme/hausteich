@@ -1,13 +1,15 @@
 //! REST endpoint handlers for registrations and the certificate fingerprint.
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Map, Value};
 
-use crate::storage::StorageError;
+use crate::search::{SearchError, SearchFilters, SearchRequest};
+use crate::storage::{ItemInput, PutItemOutcome, SearchHit, StorageError, StoredItem};
 use crate::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -99,30 +101,252 @@ pub(super) async fn tls_fingerprint(State(state): State<AppState>) -> Json<serde
     Json(json!({ "sha256": state.fingerprint }))
 }
 
-pub(super) async fn put_item_placeholder(
+pub(super) async fn put_item(
     State(state): State<AppState>,
-    Path((source_id, _item_id)): Path<(String, String)>,
+    Path((source_id, item_id)): Path<(String, String)>,
     headers: HeaderMap,
+    payload: Result<Json<Value>, JsonRejection>,
 ) -> Response {
     let Some(token) = bearer_token(&headers) else {
         return unauthorized_with("missing or invalid source token");
     };
-    match state.storage.authorize_source(&source_id, token) {
-        Ok(()) => (
-            StatusCode::NOT_IMPLEMENTED,
-            Json(json!({
-                "error": "item intake is not implemented in this change; the source token was accepted"
-            })),
-        )
-            .into_response(),
-        Err(StorageError::Unauthorized) => unauthorized_with("missing or invalid source token"),
-        Err(StorageError::Forbidden) => (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "source token does not belong to this source"})),
+    if let Err(err) = state.storage.authorize_source(&source_id, token) {
+        return storage_error_response(err);
+    }
+    let payload = match payload {
+        Ok(Json(value)) => value,
+        Err(rejection) => {
+            return (
+                rejection.status(),
+                Json(json!({"error": rejection.body_text()})),
+            )
+                .into_response();
+        }
+    };
+    let input = match parse_item_input(payload) {
+        Ok(input) => input,
+        Err(message) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"error": message})),
+            )
+                .into_response();
+        }
+    };
+    match state.storage.put_item(&source_id, &item_id, input) {
+        Ok(outcome) => {
+            let (status, item) = match outcome {
+                PutItemOutcome::Created(item) => (StatusCode::CREATED, item),
+                PutItemOutcome::Updated(item) => (StatusCode::OK, item),
+                PutItemOutcome::Unchanged(item) => (StatusCode::OK, item),
+            };
+            (status, Json(item_json(&item, true))).into_response()
+        }
+        Err(err) => storage_error_response(err),
+    }
+}
+
+pub(super) async fn get_item(
+    State(state): State<AppState>,
+    Path((source_id, item_id)): Path<(String, String)>,
+) -> Response {
+    match state.storage.get_item(&source_id, &item_id) {
+        Ok(item) => (StatusCode::OK, Json(item_json(&item, true))).into_response(),
+        Err(StorageError::ItemNotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "item not found"})),
         )
             .into_response(),
         Err(err) => storage_error_response(err),
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct SearchBody {
+    pub query: String,
+    #[serde(default)]
+    pub filters: Option<SearchFiltersBody>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct SearchFiltersBody {
+    pub sources: Option<OneOrMany>,
+    pub kinds: Option<OneOrMany>,
+    pub author: Option<OneOrMany>,
+    pub after: Option<String>,
+    pub before: Option<String>,
+    pub container: Option<OneOrMany>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(super) enum OneOrMany {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl OneOrMany {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(value) => vec![value],
+            Self::Many(values) => values,
+        }
+    }
+}
+
+pub(super) async fn search(
+    State(state): State<AppState>,
+    payload: Result<Json<SearchBody>, JsonRejection>,
+) -> Response {
+    let Json(body) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => {
+            return (
+                rejection.status(),
+                Json(json!({"error": rejection.body_text()})),
+            )
+                .into_response();
+        }
+    };
+    let filters = body.filters.unwrap_or_default();
+    let request = SearchRequest {
+        query: body.query,
+        filters: SearchFilters {
+            sources: filters.sources.map(OneOrMany::into_vec),
+            kinds: filters.kinds.map(OneOrMany::into_vec),
+            author: filters.author.map(OneOrMany::into_vec),
+            after: filters.after,
+            before: filters.before,
+            container: filters.container.map(OneOrMany::into_vec),
+        },
+        limit: body.limit.unwrap_or(10),
+    };
+    match state.storage.search(&request) {
+        Ok(hits) => {
+            let hits: Vec<Value> = hits.iter().map(hit_json).collect();
+            (StatusCode::OK, Json(json!({ "hits": hits }))).into_response()
+        }
+        Err(err) => storage_error_response(err),
+    }
+}
+
+fn parse_item_input(value: Value) -> Result<ItemInput, String> {
+    let Value::Object(object) = value else {
+        return Err("item body must be a JSON object".to_string());
+    };
+    let version = required_string(&object, "version")?;
+    if version.trim().is_empty() {
+        return Err("version must not be empty".to_string());
+    }
+    let raw_format = required_string(&object, "format")?;
+    let format = raw_format.trim().to_ascii_lowercase();
+    if !matches!(
+        format.as_str(),
+        "text/plain" | "text/markdown" | "text/html" | "application/vnd.docling.document+json"
+    ) {
+        return Err(format!("unsupported format {raw_format:?}"));
+    }
+    let text = required_string(&object, "text")?;
+    let privacy = match optional_string(&object, "privacy")? {
+        None => "default".to_string(),
+        Some(privacy) if matches!(privacy.as_str(), "default" | "sensitive") => privacy,
+        Some(other) => {
+            return Err(format!(
+                "unknown privacy level {other:?}; expected default or sensitive"
+            ));
+        }
+    };
+    let tags = match object.get("tags") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| "tags must be an array of strings".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err("tags must be an array of strings".to_string()),
+    };
+    let fields = match object.get("fields") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(fields)) => fields.clone(),
+        Some(_) => return Err("fields must be an object".to_string()),
+    };
+
+    Ok(ItemInput {
+        version,
+        format,
+        text,
+        title: optional_string(&object, "title")?,
+        author: optional_string(&object, "author")?,
+        date: optional_string(&object, "date")?,
+        container: optional_string(&object, "container")?,
+        tags,
+        privacy,
+        role: optional_string(&object, "role")?,
+        parent: optional_string(&object, "parent")?,
+        locator: optional_string(&object, "locator")?,
+        fields,
+    })
+}
+
+fn required_string(object: &Map<String, Value>, key: &str) -> Result<String, String> {
+    match object.get(key) {
+        Some(Value::String(value)) => Ok(value.clone()),
+        Some(Value::Null) | None => Err(format!("{key} is required")),
+        Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
+fn optional_string(object: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
+fn item_json(item: &StoredItem, include_text: bool) -> Value {
+    let mut object = Map::new();
+    object.insert("source".to_string(), json!(item.source_id));
+    object.insert("id".to_string(), json!(item.external_id));
+    object.insert("version".to_string(), json!(item.version));
+    object.insert("format".to_string(), json!(item.format));
+    if include_text {
+        object.insert("text".to_string(), json!(item.text));
+    }
+    object.insert("title".to_string(), json!(item.title));
+    object.insert("author".to_string(), json!(item.author));
+    object.insert("date".to_string(), json!(item.date));
+    object.insert("container".to_string(), json!(item.container));
+    object.insert("tags".to_string(), json!(item.tags));
+    object.insert("privacy".to_string(), json!(item.privacy));
+    object.insert("role".to_string(), json!(item.role));
+    object.insert("parent".to_string(), json!(item.parent));
+    object.insert("locator".to_string(), json!(item.locator));
+    object.insert("fields".to_string(), Value::Object(item.fields.clone()));
+    Value::Object(object)
+}
+
+fn hit_json(hit: &SearchHit) -> Value {
+    let mut object = match item_json(&hit.item, false) {
+        Value::Object(object) => object,
+        _ => Map::new(),
+    };
+    let passages: Vec<Value> = hit
+        .passages
+        .iter()
+        .map(|passage| json!({"text": passage.text, "score": passage.score}))
+        .collect();
+    let best_text = hit.passages.first().map(|passage| passage.text.clone());
+    object.insert("score".to_string(), json!(hit.score));
+    object.insert("text".to_string(), json!(best_text));
+    object.insert("passages".to_string(), Value::Array(passages));
+    Value::Object(object)
 }
 
 pub(super) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -159,6 +383,11 @@ pub(super) fn storage_error_response(err: StorageError) -> Response {
             Json(json!({"error": "registration not found"})),
         )
             .into_response(),
+        StorageError::ItemNotFound => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "item not found"})),
+        )
+            .into_response(),
         StorageError::Unauthorized => unauthorized(),
         StorageError::Forbidden => (
             StatusCode::FORBIDDEN,
@@ -173,6 +402,20 @@ pub(super) fn storage_error_response(err: StorageError) -> Response {
         StorageError::Validation(message) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({"error": message})),
+        )
+            .into_response(),
+        err @ StorageError::Search(
+            SearchError::UnsupportedFormat(_)
+            | SearchError::InvalidDocument(_)
+            | SearchError::InvalidFilter(_),
+        ) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": err.to_string()})),
+        )
+            .into_response(),
+        err @ StorageError::Search(SearchError::DocumentNotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": err.to_string()})),
         )
             .into_response(),
         other => (

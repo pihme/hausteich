@@ -1,0 +1,143 @@
+//! Hausteich's internal search-core boundary.
+//!
+//! Domain types live here. Backends (the temporary local SQLite backend today,
+//! a RAGite adapter later) implement [`SearchCore`]. HTTP and intake types stay
+//! outside this module so a backend can be replaced without changing the API.
+
+use rusqlite::Connection;
+
+mod local;
+
+pub(crate) use local::LocalSearchCore;
+
+/// Opaque document id owned by the search core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct CoreDocId(pub(crate) i64);
+
+/// The embedding model recorded for a search table.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ModelDescriptor {
+    pub(crate) id: String,
+    pub(crate) dimension: usize,
+    pub(crate) cosine_cutoff: f32,
+}
+
+/// The indexed content of one item, before chunking and embedding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IndexDocument {
+    pub(crate) source: String,
+    pub(crate) format: String,
+    pub(crate) title: Option<String>,
+    pub(crate) text: String,
+    pub(crate) replace_doc_id: Option<CoreDocId>,
+}
+
+/// One prepared chunk. `heading_path` is the chunker's heading path without
+/// the item title; the core adds the title as the outermost entry.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PreparedChunk {
+    pub(crate) text: String,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) heading_path: Vec<String>,
+    pub(crate) meta_json: String,
+    pub(crate) embedding: Vec<f32>,
+}
+
+/// A document prepared outside the write transaction (chunking and embedding
+/// done on the CPU), ready to be stored in the host transaction.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PreparedDocument {
+    pub(crate) source: String,
+    pub(crate) format: String,
+    pub(crate) title: Option<String>,
+    pub(crate) text: String,
+    pub(crate) replace_doc_id: Option<CoreDocId>,
+    pub(crate) chunks: Vec<PreparedChunk>,
+}
+
+/// Filters over Hausteich-owned item fields. `None` means the filter is absent;
+/// `Some(empty)` is an empty `IN` list and matches nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SearchFilters {
+    pub(crate) sources: Option<Vec<String>>,
+    pub(crate) kinds: Option<Vec<String>>,
+    pub(crate) author: Option<Vec<String>>,
+    pub(crate) after: Option<String>,
+    pub(crate) before: Option<String>,
+    pub(crate) container: Option<Vec<String>>,
+}
+
+/// A grouped search request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SearchRequest {
+    pub(crate) query: String,
+    pub(crate) filters: SearchFilters,
+    pub(crate) limit: usize,
+}
+
+/// One matching chunk in a grouped hit.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Passage {
+    pub(crate) chunk_id: i64,
+    pub(crate) text: String,
+    pub(crate) score: f64,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) heading_path: Vec<String>,
+    pub(crate) meta_json: String,
+}
+
+/// One grouped document hit: best chunk score and up to three best passages.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DocumentHit {
+    pub(crate) doc_id: CoreDocId,
+    pub(crate) score: f64,
+    pub(crate) passages: Vec<Passage>,
+}
+
+/// Grouped search result, best hit first.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SearchResults {
+    pub(crate) hits: Vec<DocumentHit>,
+}
+
+/// Errors returned by the search core.
+#[derive(Debug, thiserror::Error)]
+pub enum SearchError {
+    #[error("unsupported format: {0}")]
+    UnsupportedFormat(String),
+    #[error("invalid document: {0}")]
+    InvalidDocument(String),
+    #[error("invalid filter: {0}")]
+    InvalidFilter(String),
+    #[error("document not found")]
+    DocumentNotFound,
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+/// The replaceable search and index core.
+///
+/// Every database method takes a host-owned connection or transaction and
+/// never opens a database or commits. Preparation is separate from storage so
+/// CPU work happens outside the SQLite write transaction.
+pub(crate) trait SearchCore: Send + Sync {
+    fn model_descriptor(&self) -> ModelDescriptor;
+    fn initialize(&self, conn: &Connection) -> Result<(), SearchError>;
+    fn prepare(&self, document: &IndexDocument) -> Result<PreparedDocument, SearchError>;
+    fn store(
+        &self,
+        conn: &Connection,
+        document: &PreparedDocument,
+    ) -> Result<CoreDocId, SearchError>;
+    /// Deletes one document's indexed state. Kept on the boundary for the
+    /// item-deletion flow; storage calls it once deletion is exposed.
+    #[allow(dead_code)]
+    fn delete(&self, conn: &Connection, doc_id: CoreDocId) -> Result<(), SearchError>;
+    fn search(
+        &self,
+        conn: &Connection,
+        request: &SearchRequest,
+    ) -> Result<SearchResults, SearchError>;
+}

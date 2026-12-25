@@ -2,7 +2,7 @@
 
 Working title. A private store for one household's own data, the small counterpart of a data lake: the pond by the house. Part of [Doce Lar](https://github.com/pihme/doce-lar).
 
-Status: first server slice is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, and SQLite storage. Item intake, search, originals, revocation, the IMAP Rinnsal and the MCP adapter follow in later issues.
+Status: the tracer bullet is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, item intake with chunking/indexing, item reads, search and SQLite storage. The item list, deletion, originals, revocation, the IMAP Rinnsal and the MCP adapter follow in later issues.
 
 ## What it is
 
@@ -50,15 +50,18 @@ nix develop ./nix/reference-env -c cargo run -p hausteich-server -- \
 
 On first start the server generates a self-signed certificate and prints its URL and SHA-256 fingerprint. The admin UI is served at `https://<host>:8443/`; the browser accepts the self-signed warning once. Rinnsale are configured with the server URL and the certificate fingerprint and pin it.
 
-Implemented HTTPS endpoints for the registration flow:
+Implemented HTTPS endpoints:
 
 - `POST /v1/registrations` — propose a Rinnsal name and one or more sources; returns a registration id and secret.
 - `GET /v1/registrations/{registration}` with `Authorization: Bearer <secret>` — answers `pending`, `approved` (with sources and source tokens) or `denied`.
+- `PUT /v1/sources/{source}/items/{id}` with `Authorization: Bearer <source token>` — deliver an item with common fields and custom `fields` (201 for a new id, 200 for the same version or a replacement). Attachments require a held `parent`.
+- `GET /v1/sources/{source}/items/{id}` — read the stored text and all fields of one item.
+- `POST /v1/search` — search with `query`, `filters` (`sources`, `kinds`, `author`, `after`, `before`, `container`) and `limit`; answers `{"hits": [...]}` with one grouped hit per item, up to three best passages, item score equal to best chunk score and all item metadata fields.
 - `GET /v1/tls-fingerprint` — the certificate SHA-256 fingerprint (also shown in the admin UI).
 - `GET /` — admin UI: pending registrations, edit proposed source names and kinds, save, approve or deny.
 - `POST /admin/registrations/{registration}` — admin form action endpoint (`action=save|approve|deny`).
 
-`PUT /v1/sources/{source}/items/{id}` currently checks the source token and returns `501 Not Implemented`; item intake is added in a later issue.
+The search and index core sits behind Hausteich's internal boundary in `crates/hausteich-server/src/search`. Until the RAGite crates land, a temporary local SQLite backend in that boundary provides chunking for the four accepted formats, title context, deterministic offline embeddings, full-text search with the six filters and the recorded `potion-multilingual-128M` model descriptor.
 
 ## Contributing
 
