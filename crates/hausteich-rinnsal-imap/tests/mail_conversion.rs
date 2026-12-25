@@ -111,11 +111,49 @@ fn tc_34_item_id_is_stable_across_folders_and_version_tracks_folder_and_flags() 
     let archive =
         parse_message(raw.as_bytes(), "Archive/2026", &["\\Seen".into()]).expect("parses");
     let flagged = parse_message(raw.as_bytes(), "INBOX", &[]).expect("parses");
+    let reordered_flags = parse_message(
+        raw.as_bytes(),
+        "INBOX",
+        &["\\Answered".into(), "\\Seen".into()],
+    )
+    .expect("parses");
+    let same_flags = parse_message(
+        raw.as_bytes(),
+        "INBOX",
+        &["\\Seen".into(), "\\Answered".into()],
+    )
+    .expect("parses");
 
     assert_eq!(inbox.item_id, archive.item_id);
     assert_eq!(inbox.item_id, flagged.item_id);
     assert_ne!(inbox.payload.version, archive.payload.version);
     assert_ne!(inbox.payload.version, flagged.payload.version);
+    assert_eq!(
+        reordered_flags.payload.version, same_flags.payload.version,
+        "flag order does not affect the version"
+    );
+    assert_ne!(inbox.payload.version, reordered_flags.payload.version);
+
+    // A server rewrite with the same message id, folder and flags must not
+    // change the version even when the raw RFC 822 bytes differ.
+    let rewritten = concat!(
+        "Message-ID: <stable-1@example.test>\r\n",
+        "Subject: Plain subject\r\n",
+        "Date: Sat, 14 Mar 2026 10:26:53 +0100\r\n",
+        "To: bob@example.test\r\n",
+        "From: Alice <alice@example.test>\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        "SGVsbG8gcGxhaW4uDQo+IHF1b3RlZCByZXBseSBzdGF5cw0KLS0gDQpTaWduYXR1cmUgc3RheXMNCg==\r\n",
+    );
+    let rewritten_inbox =
+        parse_message(rewritten.as_bytes(), "INBOX", &["\\Seen".into()]).expect("parses");
+    assert_eq!(inbox.item_id, rewritten_inbox.item_id);
+    assert_eq!(
+        inbox.payload.version, rewritten_inbox.payload.version,
+        "raw message rewrites do not change the version"
+    );
     assert_eq!(inbox.payload.format, "text/plain");
     assert_eq!(
         inbox.payload.text,
