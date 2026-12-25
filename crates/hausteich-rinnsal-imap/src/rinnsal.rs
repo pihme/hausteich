@@ -4,12 +4,15 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use hausteich_client::{ClientError, PinnedClient, ProposedSource, RegistrationState};
+use hausteich_client::{ClientError, FetchTask, PinnedClient, ProposedSource, RegistrationState};
 
 use crate::config::{ConfigError, MailboxConfig, RinnsalConfig};
 use crate::imap::{ImapClient, ImapError, ImapSession};
 use crate::mail::{parse_message, MailError, ParsedMessage};
 use crate::state::{RinnsalState, StateError, StoredSource};
+
+/// Maximum original size the IMAP Rinnsal delivers, matching the server limit.
+pub const MAX_ORIGINAL_BYTES: usize = 50 * 1024 * 1024;
 
 /// Outcome of ensuring the Rinnsal is registered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +142,48 @@ pub enum RinnsalError {
         status: u16,
         body: String,
     },
+    #[error(
+        "could not hold the fetch long-poll for source {source_name:?} ({source_id}): {source}"
+    )]
+    FetchPollClient {
+        source_name: String,
+        source_id: String,
+        #[source]
+        source: Box<ClientError>,
+    },
+    #[error(
+        "fetch long-poll for source {source_name:?} ({source_id}) failed with HTTP {status}: {body}"
+    )]
+    FetchPollRejected {
+        source_name: String,
+        source_id: String,
+        status: u16,
+        body: String,
+    },
+    #[error(
+        "could not deliver fetch {fetch_id} for item {item_id} of source {source_name:?} ({source_id}): {source}"
+    )]
+    FetchDeliveryClient {
+        source_name: String,
+        source_id: String,
+        fetch_id: String,
+        item_id: String,
+        #[source]
+        source: Box<ClientError>,
+    },
+    #[error(
+        "fetch delivery for item {item_id} of source {source_name:?} ({source_id}) failed with HTTP {status}: {body}"
+    )]
+    FetchDeliveryRejected {
+        source_name: String,
+        source_id: String,
+        fetch_id: String,
+        item_id: String,
+        status: u16,
+        body: String,
+    },
+    #[error("fetch service task failed: {0}")]
+    FetchTask(String),
 }
 
 impl From<ClientError> for RinnsalError {
@@ -148,6 +193,7 @@ impl From<ClientError> for RinnsalError {
 }
 
 /// A configured IMAP Rinnsal.
+#[derive(Clone)]
 pub struct Rinnsal {
     config: RinnsalConfig,
     client: PinnedClient,
@@ -230,6 +276,161 @@ impl Rinnsal {
                 Ok(RegistrationDecision::Approved(state))
             }
         }
+    }
+
+    /// Holds the fetch long-poll for every approved source in `state` and
+    /// serves original fetch requests until a fatal error occurs or the task
+    /// is dropped/aborted (which closes the connections and goes offline).
+    pub async fn serve_fetches(&self, state: &RinnsalState) -> Result<(), RinnsalError> {
+        let mut tasks = tokio::task::JoinSet::new();
+        for source in state.sources.clone() {
+            let rinnsal = self.clone();
+            tasks.spawn(async move { rinnsal.fetch_source_loop(source).await });
+        }
+        while let Some(result) = tasks.join_next().await {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(err),
+                Err(err) => return Err(RinnsalError::FetchTask(err.to_string())),
+            }
+        }
+        Ok(())
+    }
+
+    async fn fetch_source_loop(&self, source: StoredSource) -> Result<(), RinnsalError> {
+        let mailbox = self
+            .config
+            .mailboxes
+            .iter()
+            .find(|mailbox| mailbox.name == source.mailbox)
+            .cloned()
+            .ok_or_else(|| RinnsalError::MissingSource {
+                mailbox: source.mailbox.clone(),
+                state_file: self.config.state_file.clone(),
+            })?;
+
+        loop {
+            match self.client.long_poll_fetch(&source.id, &source.token).await {
+                Ok(task) => self.deliver_fetch(&source, &mailbox, task).await?,
+                Err(ClientError::UnexpectedStatus { status, body })
+                    if matches!(status, 401 | 403) =>
+                {
+                    return Err(RinnsalError::SourceTokenRejected {
+                        source_name: source.name.clone(),
+                        source_id: source.id.clone(),
+                        status,
+                        body,
+                    });
+                }
+                Err(ClientError::UnexpectedStatus { status, body }) => {
+                    return Err(RinnsalError::FetchPollRejected {
+                        source_name: source.name.clone(),
+                        source_id: source.id.clone(),
+                        status,
+                        body,
+                    });
+                }
+                Err(_) => {
+                    // The connection ended or Hausteich is temporarily
+                    // unreachable; retry to stay online while the process runs.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+
+    async fn deliver_fetch(
+        &self,
+        source: &StoredSource,
+        mailbox: &MailboxConfig,
+        task: FetchTask,
+    ) -> Result<(), RinnsalError> {
+        let raw = self.locate_original(mailbox, &task.id).await?;
+        let response = match raw {
+            None => self
+                .client
+                .put_fetch_gone(&source.id, &task.fetch_id, &source.token)
+                .await
+                .map_err(|err| RinnsalError::FetchDeliveryClient {
+                    source_name: source.name.clone(),
+                    source_id: source.id.clone(),
+                    fetch_id: task.fetch_id.clone(),
+                    item_id: task.id.clone(),
+                    source: Box::new(err),
+                }),
+            Some(bytes) if bytes.len() > MAX_ORIGINAL_BYTES => self
+                .client
+                .put_fetch_too_large(
+                    &source.id,
+                    &task.fetch_id,
+                    &source.token,
+                    Some(bytes.len() as u64),
+                )
+                .await
+                .map_err(|err| RinnsalError::FetchDeliveryClient {
+                    source_name: source.name.clone(),
+                    source_id: source.id.clone(),
+                    fetch_id: task.fetch_id.clone(),
+                    item_id: task.id.clone(),
+                    source: Box::new(err),
+                }),
+            Some(bytes) => self
+                .client
+                .put_fetch_original(
+                    &source.id,
+                    &task.fetch_id,
+                    &source.token,
+                    "message/rfc822",
+                    &bytes,
+                )
+                .await
+                .map_err(|err| RinnsalError::FetchDeliveryClient {
+                    source_name: source.name.clone(),
+                    source_id: source.id.clone(),
+                    fetch_id: task.fetch_id.clone(),
+                    item_id: task.id.clone(),
+                    source: Box::new(err),
+                }),
+        }?;
+
+        match response.status {
+            200 | 204 | 404 | 413 => Ok(()),
+            401 | 403 => Err(RinnsalError::SourceTokenRejected {
+                source_name: source.name.clone(),
+                source_id: source.id.clone(),
+                status: response.status,
+                body: response.text(),
+            }),
+            status => Err(RinnsalError::FetchDeliveryRejected {
+                source_name: source.name.clone(),
+                source_id: source.id.clone(),
+                fetch_id: task.fetch_id,
+                item_id: task.id,
+                status,
+                body: response.text(),
+            }),
+        }
+    }
+
+    /// Connects to the Rinnsal's own configured mailbox and scans only its
+    /// configured folders, matching the item by recomputing its external id
+    /// from the message. The locator from Hausteich is never followed.
+    async fn locate_original(
+        &self,
+        mailbox: &MailboxConfig,
+        item_id: &str,
+    ) -> Result<Option<Vec<u8>>, RinnsalError> {
+        let imap = ImapClient::from_config(mailbox);
+        let mut session = imap.connect().await.map_err(|source| RinnsalError::Imap {
+            mailbox: mailbox.name.clone(),
+            source,
+        })?;
+        let result = locate_in_session(&mut session, mailbox, item_id).await;
+        let _ = session.logout().await;
+        result.map_err(|source| RinnsalError::Imap {
+            mailbox: mailbox.name.clone(),
+            source,
+        })
     }
 
     /// Runs one sync over all configured mailboxes, comparing each mailbox
@@ -453,4 +654,32 @@ impl Rinnsal {
             unchanged,
         })
     }
+}
+
+async fn locate_in_session(
+    session: &mut ImapSession,
+    mailbox: &MailboxConfig,
+    item_id: &str,
+) -> Result<Option<Vec<u8>>, ImapError> {
+    let folders = if mailbox.folders.is_empty() {
+        session.list_folders().await?
+    } else {
+        mailbox.folders.clone()
+    };
+    for folder in folders {
+        session.examine(&folder).await?;
+        let uids = session.uid_search_all().await?;
+        for uid in uids {
+            let Some(message) = session.uid_fetch(uid).await? else {
+                continue;
+            };
+            let Ok(parsed) = parse_message(&message.raw, &message.folder, &message.flags) else {
+                continue;
+            };
+            if parsed.item_id == item_id {
+                return Ok(Some(message.raw));
+            }
+        }
+    }
+    Ok(None)
 }

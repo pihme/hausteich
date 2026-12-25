@@ -1,19 +1,29 @@
-//! REST endpoint handlers for registrations and the certificate fingerprint.
+//! REST endpoint handlers for registrations, items, fetches and search.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use tokio::sync::oneshot;
 
+use crate::fetch::{FetchOutcome, FetchTask, OnlineGuard, FETCH_RESULT_MEDIA_TYPE};
 use crate::search::{SearchError, SearchFilters, SearchRequest};
 use crate::storage::{
     ItemInput, PutItemOutcome, SearchHit, StorageError, StoredItem, DEFAULT_ITEM_LIST_LIMIT,
     MAX_ITEM_LIST_LIMIT,
 };
 use crate::AppState;
+
+const RETRY_AFTER_SECONDS: u32 = 30;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct RegisterBody {
@@ -161,6 +171,263 @@ pub(super) async fn get_item(
         )
             .into_response(),
         Err(err) => storage_error_response(err),
+    }
+}
+
+/// Long-poll held open by a Rinnsal for one source. While it is open the
+/// source is online; yielding the task or dropping the body ends the call.
+struct LongPollStream {
+    rx: oneshot::Receiver<FetchTask>,
+    guard: Option<OnlineGuard>,
+    done: bool,
+}
+
+impl Stream for LongPollStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+        match Pin::new(&mut self.rx).poll(cx) {
+            Poll::Ready(Ok(task)) => {
+                self.done = true;
+                // The long-poll answers and ends now; the source is offline
+                // until the Rinnsal opens its next call.
+                self.guard.take();
+                match serde_json::to_vec(&task) {
+                    Ok(bytes) => Poll::Ready(Some(Ok(Bytes::from(bytes)))),
+                    Err(_) => Poll::Ready(None),
+                }
+            }
+            Poll::Ready(Err(_)) => {
+                self.done = true;
+                self.guard.take();
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+pub(super) async fn get_fetches(
+    State(state): State<AppState>,
+    Path(source_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(token) = bearer_token(&headers) else {
+        return unauthorized_with("missing or invalid source token");
+    };
+    if let Err(err) = state.storage.authorize_source(&source_id, token) {
+        return storage_error_response(err);
+    }
+    let (rx, guard) = match state.fetches.register_long_poll(&source_id) {
+        Ok(registered) => registered,
+        Err(err) => return storage_error_response(err),
+    };
+    let stream = LongPollStream {
+        rx,
+        guard: Some(guard),
+        done: false,
+    };
+    let mut response = Response::new(Body::from_stream(stream));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+#[derive(Debug, Deserialize)]
+struct FetchResultBody {
+    status: String,
+    #[serde(default)]
+    size: Option<u64>,
+}
+
+pub(super) async fn put_fetch(
+    State(state): State<AppState>,
+    Path((source_id, fetch_id)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let headers = parts.headers;
+    let Some(token) = bearer_token(&headers) else {
+        return unauthorized_with("missing or invalid source token");
+    };
+    if let Err(err) = state.storage.authorize_source(&source_id, token) {
+        return storage_error_response(err);
+    }
+
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(content_type) = content_type else {
+        return validation_response("fetch PUT requires a Content-Type media type");
+    };
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim()
+        .to_ascii_lowercase();
+
+    if essence == FETCH_RESULT_MEDIA_TYPE {
+        let bytes = match axum::body::to_bytes(body, 1024 * 1024).await {
+            Ok(bytes) => bytes,
+            Err(_) => return validation_response("fetch result body is too large"),
+        };
+        let result: FetchResultBody = match serde_json::from_slice(&bytes) {
+            Ok(result) => result,
+            Err(err) => return validation_response(&format!("invalid fetch result JSON: {err}")),
+        };
+        let outcome = match result.status.as_str() {
+            "gone" => FetchOutcome::Gone,
+            "too_large" => FetchOutcome::TooLarge { size: result.size },
+            other => {
+                return validation_response(&format!(
+                    "unknown fetch result status {other:?}; expected gone or too_large"
+                ))
+            }
+        };
+        return match state.fetches.complete_fetch(&source_id, &fetch_id, outcome) {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(err) => storage_error_response(err),
+        };
+    }
+
+    let max = state.fetches.max_original_bytes;
+    let bytes = match axum::body::to_bytes(body, max.saturating_add(1)).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            let size = headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok());
+            return finish_fetch_too_large(&state, &source_id, &fetch_id, size);
+        }
+    };
+    if bytes.len() > max {
+        return finish_fetch_too_large(&state, &source_id, &fetch_id, Some(bytes.len() as u64));
+    }
+
+    match state.fetches.complete_fetch(
+        &source_id,
+        &fetch_id,
+        FetchOutcome::Original {
+            media_type: content_type.to_string(),
+            bytes: bytes.to_vec(),
+        },
+    ) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => storage_error_response(err),
+    }
+}
+
+fn finish_fetch_too_large(
+    state: &AppState,
+    source_id: &str,
+    fetch_id: &str,
+    size: Option<u64>,
+) -> Response {
+    match state
+        .fetches
+        .complete_fetch(source_id, fetch_id, FetchOutcome::TooLarge { size })
+    {
+        Ok(()) => payload_too_large_response(state.fetches.max_original_bytes, size),
+        Err(err) => storage_error_response(err),
+    }
+}
+
+fn validation_response(message: &str) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({"error": message})),
+    )
+        .into_response()
+}
+
+fn payload_too_large_response(limit: usize, size: Option<u64>) -> Response {
+    let mut body = Map::new();
+    body.insert(
+        "error".to_string(),
+        json!(format!(
+            "original exceeds the maximum size of {limit} bytes"
+        )),
+    );
+    if let Some(size) = size {
+        body.insert("size".to_string(), json!(size));
+    }
+    (StatusCode::PAYLOAD_TOO_LARGE, Json(Value::Object(body))).into_response()
+}
+
+fn original_unavailable() -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from_str(&RETRY_AFTER_SECONDS.to_string()).expect("valid retry-after"),
+    );
+    response
+}
+
+fn original_gone() -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::GONE;
+    response
+}
+
+pub(super) async fn get_original(
+    State(state): State<AppState>,
+    Path((source_id, item_id)): Path<(String, String)>,
+) -> Response {
+    let item = match state.storage.get_item(&source_id, &item_id) {
+        Ok(item) => item,
+        Err(err) => return storage_error_response(err),
+    };
+    let created =
+        match state
+            .fetches
+            .create_fetch(&source_id, &item.external_id, item.locator.clone())
+        {
+            Ok(Some(created)) => created,
+            Ok(None) => return original_unavailable(),
+            Err(err) => return storage_error_response(err),
+        };
+    let (fetch_id, rx) = created;
+    let mut guard = state.fetches.pending_guard(fetch_id);
+    let outcome = match tokio::time::timeout(state.fetches.timeout, rx).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_)) => return original_unavailable(),
+        Err(_) => return original_unavailable(),
+    };
+    guard.disarm();
+    match outcome {
+        FetchOutcome::Original { media_type, bytes } => {
+            if bytes.len() > state.fetches.max_original_bytes {
+                return payload_too_large_response(
+                    state.fetches.max_original_bytes,
+                    Some(bytes.len() as u64),
+                );
+            }
+            let content_type = match HeaderValue::from_str(&media_type) {
+                Ok(value) => value,
+                Err(_) => return validation_response("invalid original media type"),
+            };
+            let mut response = Response::new(Body::from(bytes));
+            *response.status_mut() = StatusCode::OK;
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, content_type);
+            response
+        }
+        FetchOutcome::Gone => original_gone(),
+        FetchOutcome::TooLarge { size } => {
+            payload_too_large_response(state.fetches.max_original_bytes, size)
+        }
     }
 }
 
@@ -452,6 +719,11 @@ pub(super) fn storage_error_response(err: StorageError) -> Response {
         StorageError::ItemNotFound => (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "item not found"})),
+        )
+            .into_response(),
+        StorageError::FetchNotFound => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "fetch not found"})),
         )
             .into_response(),
         StorageError::Unauthorized => unauthorized(),

@@ -14,6 +14,7 @@ The server and Rinnsale are Rust. The workspace lives under `crates/`: `hausteic
 
 - Reference environment: `nix/reference-env` (devShell) is binding for build and test. Run them as `nix develop ./nix/reference-env -c <cmd>`, locally and in CI; local and CI must match. Add language tools there. Extra tools (browsers, native libraries, pinned binaries) each get their own flake under `nix/<purpose>`, and that flake's devShell takes the reference environment with `inputsFrom` when a command needs both. Each `flake.lock` is committed and updated by Dependabot. No Nix lock is a release input yet; that changes when a release build is configured.
 - Tests: `cargo test --workspace` must pass before anything lands on `main`. Tests stay offline: no real accounts, tokens or live services.
+- Original fetches go through the server's in-memory fetch broker and the source's long-poll; Hausteich never stores or caches originals and never opens a connection to a Rinnsal. Source online/last-seen state is persisted in SQLite (`sources.online`, `sources.last_seen`) for the dashboard; fetch timeout and size limit default to 10 seconds and 50 MB and are configurable for tests via `FetchConfig` / `start_server_with_fetch_config`.
 - Release tool: `.github/scripts/release.py`, configured by `.github/release.json` (release paths, version file, assets). The release configuration is added with the first crate and release build.
 
 ## Shared rules

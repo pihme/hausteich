@@ -340,7 +340,7 @@ fn parse_args_quoted(args: &str) -> Vec<String> {
 }
 
 use hausteich_client::PinnedClient;
-use hausteich_server::{start_server, RunningServer, ServerConfig};
+use hausteich_server::{start_server_with_fetch_config, FetchConfig, RunningServer, ServerConfig};
 use tempfile::TempDir;
 
 pub struct TestHausteich {
@@ -351,12 +351,18 @@ pub struct TestHausteich {
 
 impl TestHausteich {
     pub async fn start() -> Self {
+        Self::start_with_fetch_config(FetchConfig::default()).await
+    }
+
+    pub async fn start_with_fetch_config(fetch_config: FetchConfig) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = ServerConfig {
             data_dir: dir.path().to_path_buf(),
             listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
         };
-        let server = start_server(config).await.expect("Hausteich server starts");
+        let server = start_server_with_fetch_config(config, fetch_config)
+            .await
+            .expect("Hausteich server starts");
         let client =
             PinnedClient::new(&server.base_url(), &server.fingerprint()).expect("pinned client");
         Self {

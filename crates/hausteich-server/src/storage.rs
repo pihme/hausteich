@@ -46,7 +46,9 @@ CREATE TABLE IF NOT EXISTS sources (
     name TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('mail', 'file', 'document')),
     token TEXT NOT NULL UNIQUE,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    online INTEGER NOT NULL DEFAULT 0,
+    last_seen INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS items (
@@ -221,6 +223,8 @@ pub enum StorageError {
     Unauthorized,
     #[error("source token does not belong to this source")]
     Forbidden,
+    #[error("fetch not found")]
+    FetchNotFound,
     #[error("registration is not pending")]
     Conflict,
     #[error("validation failed: {0}")]
@@ -245,6 +249,10 @@ impl Storage {
              PRAGMA synchronous = NORMAL;",
         )?;
         conn.execute_batch(SCHEMA)?;
+        ensure_source_status_columns(&conn)?;
+        // A restart loses every open long-poll, so no source is online until
+        // its Rinnsal reconnects.
+        conn.execute("UPDATE sources SET online = 0", [])?;
         let descriptor = search.model_descriptor();
         if descriptor.id.is_empty() || descriptor.dimension == 0 || descriptor.cosine_cutoff <= 0.0
         {
@@ -358,6 +366,36 @@ impl Storage {
             Some(owner) if owner == source_id => Ok(()),
             Some(_) => Err(StorageError::Forbidden),
         }
+    }
+
+    /// Marks a source online and records the current time as last seen.
+    pub fn mark_source_online(&self, source_id: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+        conn.execute(
+            "UPDATE sources SET online = 1, last_seen = ?2 WHERE id = ?1",
+            params![source_id, unix_now()],
+        )?;
+        Ok(())
+    }
+
+    /// Marks a source offline and records the current time as last seen.
+    pub fn mark_source_offline(&self, source_id: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+        conn.execute(
+            "UPDATE sources SET online = 0, last_seen = ?2 WHERE id = ?1",
+            params![source_id, unix_now()],
+        )?;
+        Ok(())
+    }
+
+    /// Records source activity without changing its online state.
+    pub fn touch_source(&self, source_id: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+        conn.execute(
+            "UPDATE sources SET last_seen = ?2 WHERE id = ?1",
+            params![source_id, unix_now()],
+        )?;
+        Ok(())
     }
 
     /// Lists pending registrations with their proposed sources for the admin UI.
@@ -775,6 +813,21 @@ impl Storage {
         }
         Ok(result)
     }
+}
+
+fn ensure_source_status_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare("PRAGMA table_info(sources)")?;
+    let columns: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if !columns.iter().any(|column| column == "online") {
+        conn.execute_batch("ALTER TABLE sources ADD COLUMN online INTEGER NOT NULL DEFAULT 0")?;
+    }
+    if !columns.iter().any(|column| column == "last_seen") {
+        conn.execute_batch("ALTER TABLE sources ADD COLUMN last_seen INTEGER")?;
+    }
+    Ok(())
 }
 
 const ITEM_COLUMNS: &str = "source_id, external_id, version, format, text, title, author, \

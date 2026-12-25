@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
-use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST, RETRY_AFTER};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -115,11 +115,26 @@ struct ItemListResponse {
     items: Vec<ItemSummary>,
 }
 
+/// Header media type used by fetch PUTs that report a non-original result
+/// (`gone` or `too_large`) instead of raw original bytes.
+pub const FETCH_RESULT_MEDIA_TYPE: &str = "application/vnd.hausteich.fetch-result+json";
+
+/// The task returned by the source's open `GET /v1/sources/{source}/fetches`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchTask {
+    pub fetch_id: String,
+    pub id: String,
+    #[serde(default)]
+    pub locator: Option<String>,
+}
+
 /// Raw HTTP response returned by [`PinnedClient::send`].
 #[derive(Debug, Clone)]
 pub struct ClientResponse {
     pub status: u16,
     pub body: Vec<u8>,
+    pub content_type: Option<String>,
+    pub retry_after: Option<u64>,
 }
 
 impl ClientResponse {
@@ -206,9 +221,9 @@ impl PinnedClient {
         let io = TokioIo::new(tls);
 
         let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await?;
-        tokio::spawn(async move {
+        let _connection_guard = ConnectionTask(tokio::spawn(async move {
             let _ = connection.await;
-        });
+        }));
 
         let mut builder = Request::builder()
             .method(method)
@@ -226,8 +241,23 @@ impl PinnedClient {
 
         let response = sender.send_request(request).await?;
         let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok());
         let body = response.into_body().collect().await?.to_bytes().to_vec();
-        Ok(ClientResponse { status, body })
+        Ok(ClientResponse {
+            status,
+            body,
+            content_type,
+            retry_after,
+        })
     }
 
     pub async fn get(&self, path: &str) -> Result<ClientResponse, ClientError> {
@@ -348,6 +378,96 @@ impl PinnedClient {
         Ok(items)
     }
 
+    /// Holds the source's fetch long-poll open until Hausteich hands out a
+    /// fetch task. Dropping the returned future closes the connection.
+    pub async fn long_poll_fetch(
+        &self,
+        source_id: &str,
+        token: &str,
+    ) -> Result<FetchTask, ClientError> {
+        let path = format!("/v1/sources/{}/fetches", encode_path_segment(source_id));
+        let response = self.send("GET", &path, Some(token), None, None).await?;
+        if response.status != 200 {
+            return Err(ClientError::UnexpectedStatus {
+                status: response.status,
+                body: response.text(),
+            });
+        }
+        response.json()
+    }
+
+    async fn put_fetch_result(
+        &self,
+        source_id: &str,
+        fetch_id: &str,
+        token: &str,
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<ClientResponse, ClientError> {
+        let path = format!(
+            "/v1/sources/{}/fetches/{}",
+            encode_path_segment(source_id),
+            encode_path_segment(fetch_id)
+        );
+        self.send("PUT", &path, Some(token), Some(content_type), Some(body))
+            .await
+    }
+
+    /// Delivers raw original bytes with their media type for one fetch.
+    pub async fn put_fetch_original(
+        &self,
+        source_id: &str,
+        fetch_id: &str,
+        token: &str,
+        media_type: &str,
+        bytes: &[u8],
+    ) -> Result<ClientResponse, ClientError> {
+        self.put_fetch_result(source_id, fetch_id, token, media_type, bytes)
+            .await
+    }
+
+    /// Reports that the requested original is gone from the source.
+    pub async fn put_fetch_gone(
+        &self,
+        source_id: &str,
+        fetch_id: &str,
+        token: &str,
+    ) -> Result<ClientResponse, ClientError> {
+        let body = serde_json::to_vec(&serde_json::json!({"status": "gone"}))?;
+        self.put_fetch_result(source_id, fetch_id, token, FETCH_RESULT_MEDIA_TYPE, &body)
+            .await
+    }
+
+    /// Reports that the requested original exceeds the size limit.
+    pub async fn put_fetch_too_large(
+        &self,
+        source_id: &str,
+        fetch_id: &str,
+        token: &str,
+        size: Option<u64>,
+    ) -> Result<ClientResponse, ClientError> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "status": "too_large",
+            "size": size,
+        }))?;
+        self.put_fetch_result(source_id, fetch_id, token, FETCH_RESULT_MEDIA_TYPE, &body)
+            .await
+    }
+
+    /// Requests the original of one item without an application token.
+    pub async fn get_original(
+        &self,
+        source_id: &str,
+        item_id: &str,
+    ) -> Result<ClientResponse, ClientError> {
+        let path = format!(
+            "/v1/sources/{}/items/{}/original",
+            encode_path_segment(source_id),
+            encode_path_segment(item_id)
+        );
+        self.send("GET", &path, None, None, None).await
+    }
+
     /// Registers a Rinnsal with its name and proposed sources.
     pub async fn register(
         &self,
@@ -412,6 +532,14 @@ impl fmt::Debug for PinnedClient {
         f.debug_struct("PinnedClient")
             .field("authority", &self.authority)
             .finish_non_exhaustive()
+    }
+}
+
+struct ConnectionTask(tokio::task::JoinHandle<()>);
+
+impl Drop for ConnectionTask {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
