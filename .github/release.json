@@ -1,0 +1,29 @@
+{
+  "components": [
+    {
+      "name": "hausteich-server",
+      "paths": [
+        "crates/hausteich-server/",
+        "Cargo.toml",
+        "Cargo.lock"
+      ],
+      "build": [
+        [
+          "nix",
+          "develop",
+          "./nix/reference-env",
+          "-c",
+          "cargo",
+          "build",
+          "--release",
+          "-p",
+          "hausteich-server"
+        ]
+      ],
+      "assets": [
+        "target/release/hausteich-server"
+      ],
+      "notes": "Hausteich server release."
+    }
+  ]
+}

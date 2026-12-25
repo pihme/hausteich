@@ -10,7 +10,7 @@ License: **PolyForm Noncommercial 1.0.0** (`LICENSE`). Source-available, not OSI
 
 ## How to work here
 
-The server and Rinnsale are Rust. The repository currently holds specifications only; the workspace layout, runtime versions and test coverage are added with the first implementation. The main documents are `SPEC.md`, `SPEC-formal.md`, `STACK.md`, `RAGITE.md` and `GLOSSARY.md`.
+The server and Rinnsale are Rust. The workspace lives under `crates/`: `hausteich-server` (HTTPS server, admin UI, SQLite), `hausteich-client` (pinned HTTPS client for Rinnsale), with later `hausteich-rinnsal-imap` and `hausteich-mcp` crates added as separate binaries/crates. The main documents are `SPEC.md`, `SPEC-formal.md`, `STACK.md`, `RAGITE.md` and `GLOSSARY.md`.
 
 - Reference environment: `nix/reference-env` (devShell) is binding for build and test. Run them as `nix develop ./nix/reference-env -c <cmd>`, locally and in CI; local and CI must match. Add language tools there. Extra tools (browsers, native libraries, pinned binaries) each get their own flake under `nix/<purpose>`, and that flake's devShell takes the reference environment with `inputsFrom` when a command needs both. Each `flake.lock` is committed and updated by Dependabot. No Nix lock is a release input yet; that changes when a release build is configured.
 - Tests: `cargo test --workspace` must pass before anything lands on `main`. Tests stay offline: no real accounts, tokens or live services.
