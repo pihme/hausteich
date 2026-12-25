@@ -1,13 +1,18 @@
 //! SQLite storage owned by Hausteich.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+
+use crate::search::{
+    CoreDocId, IndexDocument, SearchCore, SearchError, SearchRequest, SearchResults,
+};
 
 const DB_FILE: &str = "hausteich.sqlite3";
 
@@ -39,11 +44,37 @@ CREATE TABLE IF NOT EXISTS sources (
     token TEXT NOT NULL UNIQUE,
     created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS items (
+    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    external_id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    format TEXT NOT NULL,
+    text TEXT NOT NULL,
+    title TEXT,
+    author TEXT,
+    date TEXT,
+    date_key TEXT,
+    container TEXT,
+    tags_json TEXT NOT NULL,
+    privacy TEXT NOT NULL CHECK (privacy IN ('default', 'sensitive')),
+    role TEXT,
+    parent TEXT,
+    locator TEXT,
+    fields_json TEXT NOT NULL,
+    doc_id INTEGER UNIQUE,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (source_id, external_id)
+);
+
+CREATE INDEX IF NOT EXISTS items_doc_id ON items(doc_id);
+CREATE INDEX IF NOT EXISTS items_parent ON items(source_id, parent);
 "#;
 
 /// SQLite-backed storage. Hausteich owns the single connection and all transactions.
 pub struct Storage {
     conn: Mutex<Connection>,
+    search: Arc<dyn SearchCore>,
 }
 
 /// A source proposed in a registration.
@@ -85,6 +116,67 @@ pub struct RegistrationSourceView {
     pub kind: String,
 }
 
+/// A validated item delivered through the intake endpoint.
+#[derive(Debug, Clone)]
+pub struct ItemInput {
+    pub version: String,
+    pub format: String,
+    pub text: String,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub date: Option<String>,
+    pub container: Option<String>,
+    pub tags: Vec<String>,
+    pub privacy: String,
+    pub role: Option<String>,
+    pub parent: Option<String>,
+    pub locator: Option<String>,
+    pub fields: Map<String, Value>,
+}
+
+/// An item stored in Hausteich's own tables.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredItem {
+    pub source_id: String,
+    pub external_id: String,
+    pub version: String,
+    pub format: String,
+    pub text: String,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub date: Option<String>,
+    pub container: Option<String>,
+    pub tags: Vec<String>,
+    pub privacy: String,
+    pub role: Option<String>,
+    pub parent: Option<String>,
+    pub locator: Option<String>,
+    pub fields: Map<String, Value>,
+}
+
+/// The result of delivering an item.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PutItemOutcome {
+    Created(StoredItem),
+    Updated(StoredItem),
+    Unchanged(StoredItem),
+}
+
+/// One passage of a grouped search hit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchPassage {
+    pub text: String,
+    pub score: f64,
+}
+
+/// A grouped search hit with its hydrated item metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchHit {
+    pub score: f64,
+    pub passages: Vec<SearchPassage>,
+    pub item: StoredItem,
+}
+
 /// An edit to a proposed source while a registration is pending.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceEdit {
@@ -110,6 +202,8 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("registration not found")]
     NotFound,
+    #[error("item not found")]
+    ItemNotFound,
     #[error("invalid credentials")]
     Unauthorized,
     #[error("source token does not belong to this source")]
@@ -118,15 +212,19 @@ pub enum StorageError {
     Conflict,
     #[error("validation failed: {0}")]
     Validation(String),
+    #[error("search error: {0}")]
+    Search(#[from] SearchError),
     #[error("could not generate random token: {0}")]
     Random(String),
 }
 
 impl Storage {
-    /// Opens (or creates) the database in `data_dir` with WAL enabled and applies the schema.
-    pub fn open(data_dir: &Path) -> Result<Self, StorageError> {
+    /// Opens (or creates) the database in `data_dir` with WAL enabled, busy
+    /// handling and the host-owned schema, then initializes the search core on
+    /// that same connection.
+    pub fn open(data_dir: &Path, search: Arc<dyn SearchCore>) -> Result<Self, StorageError> {
         std::fs::create_dir_all(data_dir)?;
-        let conn = Connection::open(data_dir.join(DB_FILE))?;
+        let mut conn = Connection::open(data_dir.join(DB_FILE))?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -134,8 +232,21 @@ impl Storage {
              PRAGMA synchronous = NORMAL;",
         )?;
         conn.execute_batch(SCHEMA)?;
+        let descriptor = search.model_descriptor();
+        if descriptor.id.is_empty() || descriptor.dimension == 0 || descriptor.cosine_cutoff <= 0.0
+        {
+            return Err(StorageError::Search(SearchError::InvalidDocument(
+                "search core returned an invalid model descriptor".to_string(),
+            )));
+        }
+        {
+            let tx = conn.transaction()?;
+            search.initialize(&tx)?;
+            tx.commit()?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
+            search,
         })
     }
 
@@ -356,6 +467,314 @@ impl Storage {
         tx.commit()?;
         Ok(())
     }
+
+    /// Delivers an item for one source: creates a new item, replaces it on a
+    /// new version, or does nothing when the stored version is unchanged.
+    pub fn put_item(
+        &self,
+        source_id: &str,
+        external_id: &str,
+        input: ItemInput,
+    ) -> Result<PutItemOutcome, StorageError> {
+        validate_item_input(&input)?;
+        let mut conn = self.conn.lock().expect("storage mutex poisoned");
+
+        let existing: Option<(String, Option<i64>)> = conn
+            .query_row(
+                "SELECT version, doc_id FROM items WHERE source_id = ?1 AND external_id = ?2",
+                params![source_id, external_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((version, _)) = &existing {
+            if version == &input.version {
+                let item =
+                    load_item(&conn, source_id, external_id)?.ok_or(StorageError::ItemNotFound)?;
+                return Ok(PutItemOutcome::Unchanged(item));
+            }
+        }
+
+        validate_parent(&conn, source_id, external_id, &input)?;
+        let replace_doc_id = existing
+            .as_ref()
+            .and_then(|(_, doc_id)| *doc_id)
+            .map(CoreDocId);
+        let prepared = self.search.prepare(&IndexDocument {
+            source: source_id.to_string(),
+            format: input.format.clone(),
+            title: input.title.clone(),
+            text: input.text.clone(),
+            replace_doc_id,
+        })?;
+
+        let tx = conn.transaction()?;
+        // Re-check under the transaction in case another connection changed the item.
+        let current: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT version, doc_id FROM items WHERE source_id = ?1 AND external_id = ?2",
+                params![source_id, external_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((version, _)) = &current {
+            if version == &input.version {
+                let item =
+                    load_item(&tx, source_id, external_id)?.ok_or(StorageError::ItemNotFound)?;
+                return Ok(PutItemOutcome::Unchanged(item));
+            }
+        }
+        validate_parent(&tx, source_id, external_id, &input)?;
+
+        let tags_json = serde_json::to_string(&input.tags)
+            .map_err(|err| StorageError::Validation(err.to_string()))?;
+        let fields_json = serde_json::to_string(&input.fields)
+            .map_err(|err| StorageError::Validation(err.to_string()))?;
+        let date_key = input
+            .date
+            .as_deref()
+            .and_then(crate::date::normalize_iso8601_utc);
+        let is_new = current.is_none();
+        let existing_doc_id = current.and_then(|(_, doc_id)| doc_id);
+
+        let document = if prepared.replace_doc_id == existing_doc_id.map(CoreDocId) {
+            prepared
+        } else {
+            let mut adjusted = prepared;
+            adjusted.replace_doc_id = existing_doc_id.map(CoreDocId);
+            adjusted
+        };
+        let doc_id = self.search.store(&tx, &document)?;
+
+        if is_new {
+            tx.execute(
+                "INSERT INTO items (
+                    source_id, external_id, version, format, text, title, author, date,
+                    date_key, container, tags_json, privacy, role, parent, locator,
+                    fields_json, doc_id, updated_at
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                    ?16, ?17, ?18
+                 )",
+                params![
+                    source_id,
+                    external_id,
+                    input.version,
+                    input.format,
+                    input.text,
+                    input.title,
+                    input.author,
+                    input.date,
+                    date_key,
+                    input.container,
+                    tags_json,
+                    input.privacy,
+                    input.role,
+                    input.parent,
+                    input.locator,
+                    fields_json,
+                    doc_id.0,
+                    unix_now()
+                ],
+            )?;
+        } else {
+            let updated = tx.execute(
+                "UPDATE items SET
+                    version = ?3, format = ?4, text = ?5, title = ?6, author = ?7,
+                    date = ?8, date_key = ?9, container = ?10, tags_json = ?11,
+                    privacy = ?12, role = ?13, parent = ?14, locator = ?15,
+                    fields_json = ?16, doc_id = ?17, updated_at = ?18
+                 WHERE source_id = ?1 AND external_id = ?2",
+                params![
+                    source_id,
+                    external_id,
+                    input.version,
+                    input.format,
+                    input.text,
+                    input.title,
+                    input.author,
+                    input.date,
+                    date_key,
+                    input.container,
+                    tags_json,
+                    input.privacy,
+                    input.role,
+                    input.parent,
+                    input.locator,
+                    fields_json,
+                    doc_id.0,
+                    unix_now()
+                ],
+            )?;
+            if updated == 0 {
+                return Err(StorageError::ItemNotFound);
+            }
+        }
+        tx.commit()?;
+
+        let item = StoredItem {
+            source_id: source_id.to_string(),
+            external_id: external_id.to_string(),
+            version: input.version,
+            format: input.format,
+            text: input.text,
+            title: input.title,
+            author: input.author,
+            date: input.date,
+            container: input.container,
+            tags: input.tags,
+            privacy: input.privacy,
+            role: input.role,
+            parent: input.parent,
+            locator: input.locator,
+            fields: input.fields,
+        };
+        Ok(if is_new {
+            PutItemOutcome::Created(item)
+        } else {
+            PutItemOutcome::Updated(item)
+        })
+    }
+
+    /// Reads one stored item by source and external id.
+    pub fn get_item(&self, source_id: &str, external_id: &str) -> Result<StoredItem, StorageError> {
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+        load_item(&conn, source_id, external_id)?.ok_or(StorageError::ItemNotFound)
+    }
+
+    /// Runs a grouped search through the search core and hydrates each hit with
+    /// the item's Hausteich-owned metadata.
+    pub fn search(&self, request: &SearchRequest) -> Result<Vec<SearchHit>, StorageError> {
+        let conn = self.conn.lock().expect("storage mutex poisoned");
+        let SearchResults { hits } = self.search.search(&conn, request)?;
+        let mut result = Vec::with_capacity(hits.len());
+        for hit in hits {
+            let item: Option<StoredItem> = conn
+                .query_row(
+                    "SELECT source_id, external_id, version, format, text, title, author,
+                            date, container, tags_json, privacy, role, parent, locator,
+                            fields_json
+                     FROM items WHERE doc_id = ?1",
+                    params![hit.doc_id.0],
+                    row_to_item,
+                )
+                .optional()?;
+            let Some(item) = item else {
+                continue;
+            };
+            let passages = hit
+                .passages
+                .into_iter()
+                .map(|passage| SearchPassage {
+                    text: passage.text,
+                    score: passage.score,
+                })
+                .collect();
+            result.push(SearchHit {
+                score: hit.score,
+                passages,
+                item,
+            });
+        }
+        Ok(result)
+    }
+}
+
+const ITEM_COLUMNS: &str = "source_id, external_id, version, format, text, title, author, \
+                            date, container, tags_json, privacy, role, parent, locator, fields_json";
+
+fn load_item(
+    conn: &Connection,
+    source_id: &str,
+    external_id: &str,
+) -> Result<Option<StoredItem>, StorageError> {
+    let sql = format!("SELECT {ITEM_COLUMNS} FROM items WHERE source_id = ?1 AND external_id = ?2");
+    Ok(conn
+        .query_row(&sql, params![source_id, external_id], row_to_item)
+        .optional()?)
+}
+
+fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredItem> {
+    let tags_json: String = row.get(9)?;
+    let fields_json: String = row.get(14)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    let fields: Map<String, Value> = serde_json::from_str(&fields_json).unwrap_or_default();
+    Ok(StoredItem {
+        source_id: row.get(0)?,
+        external_id: row.get(1)?,
+        version: row.get(2)?,
+        format: row.get(3)?,
+        text: row.get(4)?,
+        title: row.get(5)?,
+        author: row.get(6)?,
+        date: row.get(7)?,
+        container: row.get(8)?,
+        tags,
+        privacy: row.get(10)?,
+        role: row.get(11)?,
+        parent: row.get(12)?,
+        locator: row.get(13)?,
+        fields,
+    })
+}
+
+fn validate_item_input(input: &ItemInput) -> Result<(), StorageError> {
+    if input.version.trim().is_empty() {
+        return Err(StorageError::Validation(
+            "version must not be empty".to_string(),
+        ));
+    }
+    if !matches!(
+        input.format.as_str(),
+        "text/plain" | "text/markdown" | "text/html" | "application/vnd.docling.document+json"
+    ) {
+        return Err(StorageError::Validation(format!(
+            "unsupported format {:?}",
+            input.format
+        )));
+    }
+    match input.privacy.as_str() {
+        "default" | "sensitive" => {}
+        other => {
+            return Err(StorageError::Validation(format!(
+                "unknown privacy level {other:?}; expected default or sensitive"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_parent(
+    conn: &Connection,
+    source_id: &str,
+    external_id: &str,
+    input: &ItemInput,
+) -> Result<(), StorageError> {
+    if input.role.as_deref() != Some("attachment") {
+        return Ok(());
+    }
+    let Some(parent) = input.parent.as_deref().filter(|parent| !parent.is_empty()) else {
+        return Err(StorageError::Validation(
+            "an attachment requires a parent".to_string(),
+        ));
+    };
+    if parent == external_id {
+        return Err(StorageError::Validation(
+            "an item cannot be its own parent".to_string(),
+        ));
+    }
+    let held: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM items WHERE source_id = ?1 AND external_id = ?2",
+            params![source_id, parent],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if held.is_none() {
+        return Err(StorageError::Validation(format!(
+            "attachment parent {parent:?} is not held for this source"
+        )));
+    }
+    Ok(())
 }
 
 fn require_pending(

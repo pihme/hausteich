@@ -2,7 +2,7 @@
 
 Working title. A private store for one household's own data, the small counterpart of a data lake: the pond by the house. Part of [Doce Lar](https://github.com/pihme/doce-lar).
 
-Status: first server slice is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, and SQLite storage. Item intake, search, originals, revocation, the IMAP Rinnsal and the MCP adapter follow in later issues.
+Status: the tracer bullet is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, item intake with chunking/indexing, item reads, search and SQLite storage. The item list, deletion, originals, revocation, the IMAP Rinnsal and the MCP adapter follow in later issues.
 
 ## What it is
 
@@ -38,6 +38,8 @@ Later crates for the IMAP Rinnsal and the MCP adapter are added under `crates/` 
 ```bash
 git clone https://github.com/pihme/hausteich.git
 cd hausteich
+nix develop ./nix/reference-env -c cargo fetch --locked
+nix develop ./nix/reference-env -c ./scripts/fetch-ragite-model.sh
 nix develop ./nix/reference-env -c cargo test --workspace
 ```
 
@@ -50,15 +52,20 @@ nix develop ./nix/reference-env -c cargo run -p hausteich-server -- \
 
 On first start the server generates a self-signed certificate and prints its URL and SHA-256 fingerprint. The admin UI is served at `https://<host>:8443/`; the browser accepts the self-signed warning once. Rinnsale are configured with the server URL and the certificate fingerprint and pin it.
 
-Implemented HTTPS endpoints for the registration flow:
+Implemented HTTPS endpoints:
 
 - `POST /v1/registrations` — propose a Rinnsal name and one or more sources; returns a registration id and secret.
 - `GET /v1/registrations/{registration}` with `Authorization: Bearer <secret>` — answers `pending`, `approved` (with sources and source tokens) or `denied`.
+- `PUT /v1/sources/{source}/items/{id}` with `Authorization: Bearer <source token>` — deliver an item with common fields and custom `fields` (201 for a new id, 200 for the same version or a replacement). Attachments require a held `parent`.
+- `GET /v1/sources/{source}/items/{id}` — read the stored text and all fields of one item.
+- `POST /v1/search` — search with `query`, `filters` (`sources`, `kinds`, `author`, `after`, `before`, `container`) and `limit`; answers `{"hits": [...]}` with one grouped hit per item, up to three best passages, item score equal to best chunk score and all item metadata fields.
 - `GET /v1/tls-fingerprint` — the certificate SHA-256 fingerprint (also shown in the admin UI).
 - `GET /` — admin UI: pending registrations, edit proposed source names and kinds, save, approve or deny.
 - `POST /admin/registrations/{registration}` — admin form action endpoint (`action=save|approve|deny`).
 
-`PUT /v1/sources/{source}/items/{id}` currently checks the source token and returns `501 Not Implemented`; item intake is added in a later issue.
+The search and index core sits behind Hausteich's internal boundary in `crates/hausteich-server/src/search`. Its RAGite adapter (`search/ragite.rs`) uses the RAGite Rust library, pinned to RAGite commit `eb49842e94b70413cdccb981973172065fec1fb6`: RAGite's built-in cutters cut the four accepted formats, `ragite::Context::prepare` adds the item title as the outermost heading-path entry, and the built-in `potion-multilingual-128M` model from `ragite-models` computes embeddings locally on the CPU. The RAGite table stores the model descriptor (technical id, dimension 256 and cosine cutoff 1.0) in SQLite, and grouped hybrid search uses RAGite's candidate filter for the six Hausteich pre-filters. Hausteich owns SQLite and its transactions; RAGite never opens a database or commits.
+
+RAGite keeps its model files as Git LFS objects, so a fresh Cargo git checkout contains LFS pointer files until they are hydrated. Run `cargo fetch --locked` and then `./scripts/fetch-ragite-model.sh` (in the Nix reference environment) before building or testing. The script downloads or reuses the pinned Hugging Face revision in `${XDG_CACHE_HOME:-$HOME/.cache}/hausteich/potion-multilingual-128M`, verifies the model, tokenizer and config SHA-256 hashes, and copies the real files into every Cargo checkout of the pinned RAGite revision. Model weights are not committed to Hausteich. CI runs the same steps before formatting, linting and tests; after hydration the tests themselves do not use the network.
 
 ## Contributing
 

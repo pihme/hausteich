@@ -244,9 +244,8 @@ async fn tc_06_tc_07_admin_edits_approves_and_denies_registrations() {
 }
 
 // TC-8, TC-9, TC-86: approval returns one token per source; a source token can
-// write only to its own source. Item intake is wired in later tickets, so an
-// authorized write stops at the not-implemented placeholder while another
-// source or an invalid token is rejected before it.
+// write only to its own source, while another source or an invalid token is
+// rejected before intake validation runs.
 #[tokio::test]
 async fn tc_08_token_isolation_between_sources() {
     let ts = TestServer::start().await;
@@ -289,15 +288,24 @@ async fn tc_08_token_isolation_between_sources() {
     let other_path = format!("/v1/sources/{}/items/msg-1", sources[1].id);
 
     // Token for source 0 accepted on source 0.
+    let own_body = serde_json::to_vec(&serde_json::json!({
+        "version": "v1",
+        "format": "text/plain",
+        "text": "hello from source zero"
+    }))
+    .expect("JSON body");
     let own = ts
         .client
-        .send("PUT", &own_path, Some(&sources[0].token), None, Some(b"{}"))
+        .send(
+            "PUT",
+            &own_path,
+            Some(&sources[0].token),
+            Some("application/json"),
+            Some(&own_body),
+        )
         .await
         .expect("request completes");
-    assert_eq!(
-        own.status, 501,
-        "authorized write reaches the intake placeholder"
-    );
+    assert_eq!(own.status, 201, "authorized write is accepted as intake");
 
     // Token for source 0 rejected on source 1.
     let cross = ts

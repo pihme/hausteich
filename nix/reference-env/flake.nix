@@ -10,7 +10,7 @@
     in {
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
-          packages = with pkgs; [ rustc cargo clippy rustfmt sqlite ];
+          packages = with pkgs; [ curl rustc cargo clippy rustfmt sqlite ];
         };
       });
     };

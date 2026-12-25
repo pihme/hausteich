@@ -15,9 +15,12 @@ use tokio_rustls::TlsAcceptor;
 
 mod admin;
 mod api;
+mod date;
+mod search;
 mod storage;
 mod tls;
 
+use search::RagiteSearchCore;
 use storage::Storage;
 
 /// Configuration for starting the Hausteich server.
@@ -95,7 +98,9 @@ pub enum ServerError {
 /// Starts the HTTPS server and returns a handle to its address, fingerprint and shutdown.
 pub async fn start_server(config: ServerConfig) -> Result<RunningServer, ServerError> {
     let identity = tls::TlsIdentity::load_or_generate(&config.data_dir)?;
-    let storage = Arc::new(Storage::open(&config.data_dir)?);
+    let search: Arc<dyn search::SearchCore> =
+        Arc::new(RagiteSearchCore::new().map_err(storage::StorageError::from)?);
+    let storage = Arc::new(Storage::open(&config.data_dir, search)?);
     let fingerprint = identity.fingerprint.clone();
     let state = AppState {
         storage,
@@ -140,8 +145,9 @@ fn router(state: AppState) -> Router {
         .route("/v1/tls-fingerprint", get(api::tls_fingerprint))
         .route(
             "/v1/sources/{source}/items/{id}",
-            put(api::put_item_placeholder),
+            put(api::put_item).get(api::get_item),
         )
+        .route("/v1/search", post(api::search))
         .with_state(state)
 }
 
