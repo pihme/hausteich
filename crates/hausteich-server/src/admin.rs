@@ -7,7 +7,9 @@ use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 
-use crate::storage::{PendingRegistration, SourceEdit, StorageError};
+use crate::storage::{
+    DashboardData, DashboardRinnsal, DashboardSource, PendingRegistration, SourceEdit, StorageError,
+};
 use crate::tls::colon_fingerprint;
 use crate::AppState;
 
@@ -15,17 +17,24 @@ const KINDS: [&str; 3] = ["mail", "file", "document"];
 
 pub(super) async fn index(State(state): State<AppState>) -> Response {
     let storage = state.storage.clone();
-    let result = tokio::task::spawn_blocking(move || storage.pending_registrations()).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let pending = storage.pending_registrations()?;
+        let dashboard = storage.dashboard()?;
+        Ok::<_, StorageError>((pending, dashboard))
+    })
+    .await;
     match result {
-        Ok(Ok(pending)) => Html(render_page(&pending, &state.fingerprint)).into_response(),
+        Ok(Ok((pending, dashboard))) => {
+            Html(render_page(&pending, &dashboard, &state.fingerprint)).into_response()
+        }
         Ok(Err(err)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("could not load registrations: {err}"),
+            format!("could not load dashboard: {err}"),
         )
             .into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("could not load registrations: {err}"),
+            format!("could not load dashboard: {err}"),
         )
             .into_response(),
     }
@@ -50,7 +59,9 @@ pub(super) async fn decide(
     let result = match action {
         "save" => {
             tokio::task::spawn_blocking(move || {
-                storage.update_proposed_sources(&registration_id, &edits)
+                storage
+                    .update_proposed_sources(&registration_id, &edits)
+                    .map(|_| Vec::new())
             })
             .await
         }
@@ -58,29 +69,82 @@ pub(super) async fn decide(
             tokio::task::spawn_blocking(move || {
                 storage
                     .approve_registration(&registration_id, &edits)
-                    .map(|_| ())
+                    .map(|_| Vec::new())
             })
             .await
         }
         "deny" => {
-            tokio::task::spawn_blocking(move || storage.deny_registration(&registration_id, &edits))
-                .await
+            tokio::task::spawn_blocking(move || {
+                storage
+                    .deny_registration(&registration_id, &edits)
+                    .map(|_| Vec::new())
+            })
+            .await
+        }
+        "revoke" => {
+            tokio::task::spawn_blocking(move || storage.revoke_registration(&registration_id)).await
         }
         _ => {
             return (
                 StatusCode::BAD_REQUEST,
-                "unknown admin action; expected save, approve or deny",
+                "unknown admin action; expected save, approve, deny or revoke",
             )
                 .into_response()
         }
     };
 
     match result {
-        Ok(Ok(())) => Redirect::to("/").into_response(),
+        Ok(Ok(source_ids)) => {
+            for source_id in source_ids {
+                state.fetches.revoke_source(&source_id);
+            }
+            Redirect::to("/").into_response()
+        }
         Ok(Err(err)) => storage_error_response(err),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("could not update registration: {err}"),
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn revoke_registration(
+    State(state): State<AppState>,
+    Path(registration_id): Path<String>,
+) -> Response {
+    let storage = state.storage.clone();
+    match tokio::task::spawn_blocking(move || storage.revoke_registration(&registration_id)).await {
+        Ok(Ok(source_ids)) => {
+            for source_id in source_ids {
+                state.fetches.revoke_source(&source_id);
+            }
+            Redirect::to("/").into_response()
+        }
+        Ok(Err(err)) => storage_error_response(err),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not revoke Rinnsal: {err}"),
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn revoke_source(
+    State(state): State<AppState>,
+    Path(source_id): Path<String>,
+) -> Response {
+    let storage = state.storage.clone();
+    let broker_source_id = source_id.clone();
+    match tokio::task::spawn_blocking(move || storage.revoke_source(&source_id)).await {
+        Ok(Ok(())) => {
+            state.fetches.revoke_source(&broker_source_id);
+            Redirect::to("/").into_response()
+        }
+        Ok(Err(err)) => storage_error_response(err),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not revoke source: {err}"),
         )
             .into_response(),
     }
@@ -144,7 +208,11 @@ fn storage_error_response(err: StorageError) -> Response {
     }
 }
 
-fn render_page(pending: &[PendingRegistration], fingerprint: &str) -> String {
+fn render_page(
+    pending: &[PendingRegistration],
+    dashboard: &DashboardData,
+    fingerprint: &str,
+) -> String {
     let mut html = String::new();
     html.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     html.push_str("<title>Hausteich Admin</title>\n</head>\n<body>\n");
@@ -166,14 +234,154 @@ fn render_page(pending: &[PendingRegistration], fingerprint: &str) -> String {
         render_registration(&mut html, registration);
     }
 
-    html.push_str("</section>\n</body>\n</html>\n");
+    html.push_str("</section>\n");
+    render_dashboard(&mut html, dashboard);
+    html.push_str("</body>\n</html>\n");
     html
+}
+
+fn render_dashboard(html: &mut String, dashboard: &DashboardData) {
+    html.push_str("<section id=\"dashboard\">\n<h2>Dashboard</h2>\n");
+    let average_latency_micros = dashboard
+        .search_total_latency_micros
+        .checked_div(dashboard.search_count)
+        .unwrap_or(0);
+    html.push_str(&format!(
+        "<div id=\"database-size\" data-database-size-bytes=\"{}\">\n\
+         <h3>Total SQLite database size</h3>\n\
+         <p><span class=\"database-size-bytes\">{}</span> bytes</p>\n</div>\n",
+        dashboard.database_size_bytes, dashboard.database_size_bytes
+    ));
+    html.push_str(&format!(
+        "<div id=\"search-traffic\" data-search-count=\"{}\" \
+         data-search-total-latency-micros=\"{}\" \
+         data-search-average-latency-micros=\"{average_latency_micros}\">\n\
+         <h3>Search traffic</h3>\n\
+         <p>Searches: <span class=\"search-count\">{}</span></p>\n\
+         <p>Average latency: <span class=\"search-latency-ms\">{:.3} ms</span> \
+         (total {:.3} ms)</p>\n</div>\n",
+        dashboard.search_count,
+        dashboard.search_total_latency_micros,
+        dashboard.search_count,
+        average_latency_micros as f64 / 1000.0,
+        dashboard.search_total_latency_micros as f64 / 1000.0,
+    ));
+    html.push_str(&format!(
+        "<div id=\"failed-auth\" data-failed-auth-count=\"{}\">\n\
+         <h3>Failed authentication attempts</h3>\n\
+         <p>Failed authentication attempts: \
+         <span class=\"failed-auth-count\">{}</span></p>\n</div>\n",
+        dashboard.failed_auth_attempts, dashboard.failed_auth_attempts
+    ));
+    html.push_str("<section id=\"registered-rinnsale\">\n<h2>Registered Rinnsale</h2>\n");
+    if dashboard.rinnsale.is_empty() {
+        html.push_str("<p class=\"empty\">No registered Rinnsale.</p>\n");
+    }
+    for rinnsal in &dashboard.rinnsale {
+        render_rinnsal(html, rinnsal);
+    }
+    html.push_str("</section>\n</section>\n");
+}
+
+fn render_rinnsal(html: &mut String, rinnsal: &DashboardRinnsal) {
+    let id = escape_html(&rinnsal.registration_id);
+    let online = rinnsal.sources.iter().any(|source| source.online);
+    let last_seen = rinnsal
+        .sources
+        .iter()
+        .filter_map(|source| source.last_seen)
+        .max();
+    html.push_str(&format!(
+        "<article class=\"rinnsal\" data-registration-id=\"{id}\" \
+         data-status=\"approved\" data-online=\"{}\">\n",
+        bool_text(online)
+    ));
+    html.push_str(&format!(
+        "<h3>Rinnsal: {}</h3>\n",
+        escape_html(&rinnsal.name)
+    ));
+    html.push_str(&format!(
+        "<p>Status: <span class=\"status\">{}</span>; last seen: {}</p>\n",
+        status_text(online),
+        last_seen_html(last_seen)
+    ));
+    html.push_str(&format!(
+        "<form method=\"post\" action=\"/admin/registrations/{id}/revoke\">\
+         <button type=\"submit\">Revoke Rinnsal</button></form>\n"
+    ));
+    html.push_str(
+        "<table>\n<thead><tr><th>Source</th><th>Kind</th><th>Status</th>\
+         <th>Last seen</th><th>Items</th><th>Chunks</th><th>Last item change</th>\
+         <th>Action</th></tr></thead>\n<tbody>\n",
+    );
+    for source in &rinnsal.sources {
+        render_source_row(html, source);
+    }
+    html.push_str("</tbody>\n</table>\n</article>\n");
+}
+
+fn render_source_row(html: &mut String, source: &DashboardSource) {
+    let id = escape_html(&source.id);
+    let last_change = source
+        .last_item_change_ms
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    html.push_str(&format!(
+        "<tr class=\"source\" data-source-id=\"{id}\" data-online=\"{}\" \
+         data-item-count=\"{}\" data-chunk-count=\"{}\" \
+         data-last-item-change=\"{last_change}\">\n",
+        bool_text(source.online),
+        source.item_count,
+        source.chunk_count
+    ));
+    html.push_str(&format!(
+        "<td>{}</td><td>{}</td><td class=\"status\">{}</td>\
+         <td class=\"last-seen\">{}</td><td class=\"items\">{}</td>\
+         <td class=\"chunks\">{}</td><td class=\"last-item-change\">{}</td>\
+         <td class=\"actions\"><form method=\"post\" action=\"/admin/sources/{id}/revoke\">\
+         <button type=\"submit\">Revoke source</button></form></td>\n",
+        escape_html(&source.name),
+        escape_html(&source.kind),
+        status_text(source.online),
+        last_seen_html(source.last_seen),
+        source.item_count,
+        source.chunk_count,
+        source
+            .last_item_change_ms
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "never".to_string()),
+    ));
+    html.push_str("</tr>\n");
+}
+
+fn bool_text(value: bool) -> &'static str {
+    if value {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+fn status_text(online: bool) -> &'static str {
+    if online {
+        "online"
+    } else {
+        "offline"
+    }
+}
+
+fn last_seen_html(last_seen: Option<i64>) -> String {
+    match last_seen {
+        Some(seconds) => format!("<time data-last-seen=\"{seconds}\">{seconds}</time>"),
+        None => "never".to_string(),
+    }
 }
 
 fn render_registration(html: &mut String, registration: &PendingRegistration) {
     let id = escape_html(&registration.id);
     html.push_str(&format!(
-        "<article class=\"registration\" data-registration-id=\"{id}\">\n"
+        "<article class=\"registration\" data-registration-id=\"{id}\" \
+         data-status=\"pending\">\n"
     ));
     html.push_str(&format!(
         "<h3>Rinnsal: {}</h3>\n",

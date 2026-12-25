@@ -186,6 +186,16 @@ impl FetchBroker {
         inner.pending.remove(fetch_id);
     }
 
+    /// Drops the long-poll connections and pending fetches of a revoked source
+    /// so its old connection cannot stay open after the source is deleted.
+    pub(crate) fn revoke_source(&self, source_id: &str) {
+        let mut inner = self.inner.lock().expect("fetch mutex poisoned");
+        inner.waiters.remove(source_id);
+        inner
+            .pending
+            .retain(|_, pending| pending.source_id != source_id);
+    }
+
     /// Creates an RAII guard that cancels the fetch if the application request
     /// is dropped before a result arrives.
     pub(crate) fn pending_guard(self: &Arc<Self>, fetch_id: String) -> PendingFetchGuard {

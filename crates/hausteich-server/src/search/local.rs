@@ -249,6 +249,34 @@ impl SearchCore for LocalSearchCore {
         Ok(())
     }
 
+    fn chunk_counts(&self, conn: &Connection) -> Result<HashMap<String, u64>, SearchError> {
+        let mut stmt = conn.prepare(
+            "SELECT d.source, COUNT(c.chunk_id)
+             FROM search_documents d
+             LEFT JOIN search_chunks c ON c.doc_id = d.doc_id
+             GROUP BY d.source",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+            })?
+            .collect::<Result<HashMap<_, _>, _>>()?;
+        Ok(rows)
+    }
+
+    fn delete_source(&self, conn: &Connection, source: &str) -> Result<(), SearchError> {
+        conn.execute(
+            "DELETE FROM search_chunks
+             WHERE doc_id IN (SELECT doc_id FROM search_documents WHERE source = ?1)",
+            params![source],
+        )?;
+        conn.execute(
+            "DELETE FROM search_documents WHERE source = ?1",
+            params![source],
+        )?;
+        Ok(())
+    }
+
     fn search(
         &self,
         conn: &Connection,
