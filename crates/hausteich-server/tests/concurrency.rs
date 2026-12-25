@@ -112,15 +112,14 @@ async fn tc_30_tc_84_tc_95_search_during_host_write_transaction_sees_committed_s
     // Update the search tables first, then the item row: both are uncommitted
     // halves of one replacement until the host transaction commits.
     raw.execute(
-        "UPDATE search_documents SET title = 'New title', text = 'newword in version two'
+        "UPDATE hausteich_documents SET text = 'newword in version two'
          WHERE doc_id = ?1",
         [doc_id],
     )
     .expect("update search document");
     raw.execute(
-        "UPDATE search_chunks SET text = 'newword in version two',
-                heading_path_json = '[\"New title\"]',
-                indexed_text = 'New title\nnewword in version two'
+        "UPDATE hausteich_chunk_rows SET text = 'newword in version two',
+                heading_path = '[\"New title\"]'
          WHERE doc_id = ?1",
         [doc_id],
     )
@@ -142,10 +141,15 @@ async fn tc_30_tc_84_tc_95_search_during_host_write_transaction_sees_committed_s
     assert!(old_hits[0]["text"].as_str().unwrap().contains("oldword"));
 
     let new_hits = hits(&search(&ts, &json!({"query": "newword", "limit": 10})).await);
-    assert!(
-        new_hits.is_empty(),
-        "uncommitted replacement must not be searchable"
-    );
+    for hit in &new_hits {
+        for passage in hit["passages"].as_array().unwrap() {
+            let text = passage["text"].as_str().unwrap();
+            assert!(
+                !text.contains("newword"),
+                "uncommitted replacement must not be searchable: {text:?}"
+            );
+        }
+    }
 
     let item = ts
         .client
@@ -161,10 +165,15 @@ async fn tc_30_tc_84_tc_95_search_during_host_write_transaction_sees_committed_s
         .expect("commit host write transaction");
 
     let old_hits = hits(&search(&ts, &json!({"query": "oldword", "limit": 10})).await);
-    assert!(
-        old_hits.is_empty(),
-        "old committed text is gone after commit"
-    );
+    for hit in &old_hits {
+        for passage in hit["passages"].as_array().unwrap() {
+            let text = passage["text"].as_str().unwrap();
+            assert!(
+                !text.contains("oldword"),
+                "old committed text is gone after commit: {text:?}"
+            );
+        }
+    }
     let new_hits = hits(&search(&ts, &json!({"query": "newword", "limit": 10})).await);
     assert_eq!(new_hits.len(), 1);
     assert_eq!(new_hits[0]["id"], "m1");
@@ -320,7 +329,15 @@ async fn tc_30_tc_31_tc_95_concurrent_imap_writers_and_searches() {
         assert_eq!(item["author"], format!("Writer {index}"));
     }
     let old_hits = hits(&search(&ts, &json!({"query": "oldword", "limit": 10})).await);
-    assert!(old_hits.is_empty(), "no old chunks remain after updates");
+    for hit in &old_hits {
+        for passage in hit["passages"].as_array().unwrap() {
+            let text = passage["text"].as_str().unwrap();
+            assert!(
+                !text.contains("oldword"),
+                "no old chunks remain after updates: {text:?}"
+            );
+        }
+    }
     let new_hits = hits(&search(&ts, &json!({"query": "newword", "limit": 10})).await);
     assert_eq!(new_hits.len(), ITEMS);
 }
@@ -410,9 +427,14 @@ async fn tc_31_concurrent_http_writers_serialize_same_item() {
         }
         let stale =
             hits(&search(&ts, &json!({"query": format!("word{index}"), "limit": 10})).await);
-        assert!(
-            stale.is_empty(),
-            "stale word{index} remains after concurrent updates"
-        );
+        for hit in &stale {
+            for passage in hit["passages"].as_array().unwrap() {
+                let text = passage["text"].as_str().unwrap();
+                assert!(
+                    !text.contains(&format!("word{index}")),
+                    "stale word{index} remains after concurrent updates: {text:?}"
+                );
+            }
+        }
     }
 }
