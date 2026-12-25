@@ -39,8 +39,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let report = rinnsal.sync_once(&state).await?;
                 for mailbox in &report.mailboxes {
                     println!(
-                        "Synced {} message(s) for mailbox {:?} to source {}.",
-                        mailbox.messages, mailbox.mailbox, mailbox.source_id
+                        "Synced {} message(s) for mailbox {:?} to source {} ({} delivered, {} deleted, {} unchanged).",
+                        mailbox.messages,
+                        mailbox.mailbox,
+                        mailbox.source_id,
+                        mailbox.delivered,
+                        mailbox.deleted,
+                        mailbox.unchanged
                     );
                 }
                 if once {

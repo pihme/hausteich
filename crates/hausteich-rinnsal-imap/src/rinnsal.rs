@@ -1,5 +1,6 @@
-//! Registration and initial sync orchestration for the IMAP Rinnsal.
+//! Registration and incremental sync orchestration for the IMAP Rinnsal.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -7,7 +8,7 @@ use hausteich_client::{ClientError, PinnedClient, ProposedSource, RegistrationSt
 
 use crate::config::{ConfigError, MailboxConfig, RinnsalConfig};
 use crate::imap::{ImapClient, ImapError, ImapSession};
-use crate::mail::{parse_message, MailError};
+use crate::mail::{parse_message, MailError, ParsedMessage};
 use crate::state::{RinnsalState, StateError, StoredSource};
 
 /// Outcome of ensuring the Rinnsal is registered.
@@ -28,7 +29,14 @@ pub struct SyncReport {
 pub struct MailboxSyncReport {
     pub mailbox: String,
     pub source_id: String,
+    /// Number of messages currently present in the mailbox snapshot.
     pub messages: usize,
+    /// Number of items delivered to Hausteich in this pass.
+    pub delivered: usize,
+    /// Number of items removed from Hausteich in this pass.
+    pub deleted: usize,
+    /// Number of items already present with the same version.
+    pub unchanged: usize,
 }
 
 /// Errors surfaced by the Rinnsal.
@@ -91,6 +99,40 @@ pub enum RinnsalError {
         "delivery to source {source_name:?} ({source_id}) for item {item_id} failed with HTTP {status}: {body}"
     )]
     DeliveryRejected {
+        source_name: String,
+        source_id: String,
+        item_id: String,
+        status: u16,
+        body: String,
+    },
+    #[error("could not list items for source {source_name:?} ({source_id}): {source}")]
+    ListingClient {
+        source_name: String,
+        source_id: String,
+        #[source]
+        source: Box<ClientError>,
+    },
+    #[error(
+        "listing items for source {source_name:?} ({source_id}) failed with HTTP {status}: {body}"
+    )]
+    ListingRejected {
+        source_name: String,
+        source_id: String,
+        status: u16,
+        body: String,
+    },
+    #[error("could not delete item {item_id} from source {source_name:?} ({source_id}): {source}")]
+    DeletionClient {
+        source_name: String,
+        source_id: String,
+        item_id: String,
+        #[source]
+        source: Box<ClientError>,
+    },
+    #[error(
+        "deletion from source {source_name:?} ({source_id}) for item {item_id} failed with HTTP {status}: {body}"
+    )]
+    DeletionRejected {
         source_name: String,
         source_id: String,
         item_id: String,
@@ -190,7 +232,8 @@ impl Rinnsal {
         }
     }
 
-    /// Runs one initial sync over all configured mailboxes.
+    /// Runs one sync over all configured mailboxes, comparing each mailbox
+    /// with the pond's item list and delivering only new or changed items.
     pub async fn sync_once(&self, state: &RinnsalState) -> Result<SyncReport, RinnsalError> {
         let mut mailboxes = Vec::with_capacity(self.config.mailboxes.len());
         for mailbox in &self.config.mailboxes {
@@ -200,12 +243,8 @@ impl Rinnsal {
                     state_file: self.config.state_file.clone(),
                 }
             })?;
-            let messages = self.sync_mailbox(mailbox, stored).await?;
-            mailboxes.push(MailboxSyncReport {
-                mailbox: mailbox.name.clone(),
-                source_id: stored.id.clone(),
-                messages,
-            });
+            let report = self.sync_mailbox(mailbox, stored).await?;
+            mailboxes.push(report);
         }
         Ok(SyncReport { mailboxes })
     }
@@ -214,7 +253,7 @@ impl Rinnsal {
         &self,
         mailbox: &MailboxConfig,
         stored: &StoredSource,
-    ) -> Result<usize, RinnsalError> {
+    ) -> Result<MailboxSyncReport, RinnsalError> {
         let imap = ImapClient::from_config(mailbox);
         let mut session = imap.connect().await.map_err(|source| RinnsalError::Imap {
             mailbox: mailbox.name.clone(),
@@ -230,7 +269,7 @@ impl Rinnsal {
         mailbox: &MailboxConfig,
         stored: &StoredSource,
         session: &mut ImapSession,
-    ) -> Result<usize, RinnsalError> {
+    ) -> Result<MailboxSyncReport, RinnsalError> {
         let folders = if mailbox.folders.is_empty() {
             session
                 .list_folders()
@@ -242,7 +281,10 @@ impl Rinnsal {
         } else {
             mailbox.folders.clone()
         };
-        let mut delivered = 0;
+
+        // Build the complete snapshot across all configured folders before
+        // reconciling, so a move between folders keeps one stable item.
+        let mut snapshot: BTreeMap<String, ParsedMessage> = BTreeMap::new();
         for folder in folders {
             session
                 .examine(&folder)
@@ -277,38 +319,138 @@ impl Rinnsal {
                         source,
                     },
                 )?;
-                let response = self
-                    .client
-                    .put_item(&stored.id, &parsed.item_id, &stored.token, &parsed.payload)
-                    .await
-                    .map_err(|source| RinnsalError::DeliveryClient {
-                        source_name: stored.name.clone(),
-                        source_id: stored.id.clone(),
-                        item_id: parsed.item_id.clone(),
-                        source: Box::new(source),
-                    })?;
-                match response.status {
-                    200 | 201 => delivered += 1,
-                    401 | 403 => {
-                        return Err(RinnsalError::SourceTokenRejected {
-                            source_name: stored.name.clone(),
-                            source_id: stored.id.clone(),
-                            status: response.status,
-                            body: response.text(),
-                        })
+                let replace = match snapshot.get(&parsed.item_id) {
+                    None => true,
+                    Some(existing) => {
+                        (existing.folder.as_str(), existing.payload.version.as_str())
+                            > (parsed.folder.as_str(), parsed.payload.version.as_str())
                     }
-                    status => {
-                        return Err(RinnsalError::DeliveryRejected {
-                            source_name: stored.name.clone(),
-                            source_id: stored.id.clone(),
-                            item_id: parsed.item_id,
-                            status,
-                            body: response.text(),
-                        })
-                    }
+                };
+                if replace {
+                    snapshot.insert(parsed.item_id.clone(), parsed);
                 }
             }
         }
-        Ok(delivered)
+
+        let pond_items =
+            self.client
+                .list_all_items(&stored.id)
+                .await
+                .map_err(|source| match source {
+                    ClientError::UnexpectedStatus { status, body }
+                        if matches!(status, 401 | 403) =>
+                    {
+                        RinnsalError::SourceTokenRejected {
+                            source_name: stored.name.clone(),
+                            source_id: stored.id.clone(),
+                            status,
+                            body,
+                        }
+                    }
+                    ClientError::UnexpectedStatus { status, body } => {
+                        RinnsalError::ListingRejected {
+                            source_name: stored.name.clone(),
+                            source_id: stored.id.clone(),
+                            status,
+                            body,
+                        }
+                    }
+                    other => RinnsalError::ListingClient {
+                        source_name: stored.name.clone(),
+                        source_id: stored.id.clone(),
+                        source: Box::new(other),
+                    },
+                })?;
+        let pond_versions: BTreeMap<String, String> = pond_items
+            .into_iter()
+            .map(|item| (item.id, item.version))
+            .collect();
+
+        let mut delivered = 0;
+        let mut unchanged = 0;
+        for parsed in snapshot.values() {
+            if pond_versions.get(&parsed.item_id).map(String::as_str)
+                == Some(parsed.payload.version.as_str())
+            {
+                unchanged += 1;
+                continue;
+            }
+            let response = self
+                .client
+                .put_item(&stored.id, &parsed.item_id, &stored.token, &parsed.payload)
+                .await
+                .map_err(|source| RinnsalError::DeliveryClient {
+                    source_name: stored.name.clone(),
+                    source_id: stored.id.clone(),
+                    item_id: parsed.item_id.clone(),
+                    source: Box::new(source),
+                })?;
+            match response.status {
+                200 | 201 => delivered += 1,
+                401 | 403 => {
+                    return Err(RinnsalError::SourceTokenRejected {
+                        source_name: stored.name.clone(),
+                        source_id: stored.id.clone(),
+                        status: response.status,
+                        body: response.text(),
+                    })
+                }
+                status => {
+                    return Err(RinnsalError::DeliveryRejected {
+                        source_name: stored.name.clone(),
+                        source_id: stored.id.clone(),
+                        item_id: parsed.item_id.clone(),
+                        status,
+                        body: response.text(),
+                    })
+                }
+            }
+        }
+
+        let mut deleted = 0;
+        for item_id in pond_versions
+            .keys()
+            .filter(|item_id| !snapshot.contains_key(*item_id))
+        {
+            let response = self
+                .client
+                .delete_item(&stored.id, item_id, &stored.token)
+                .await
+                .map_err(|source| RinnsalError::DeletionClient {
+                    source_name: stored.name.clone(),
+                    source_id: stored.id.clone(),
+                    item_id: item_id.clone(),
+                    source: Box::new(source),
+                })?;
+            match response.status {
+                204 => deleted += 1,
+                401 | 403 => {
+                    return Err(RinnsalError::SourceTokenRejected {
+                        source_name: stored.name.clone(),
+                        source_id: stored.id.clone(),
+                        status: response.status,
+                        body: response.text(),
+                    })
+                }
+                status => {
+                    return Err(RinnsalError::DeletionRejected {
+                        source_name: stored.name.clone(),
+                        source_id: stored.id.clone(),
+                        item_id: item_id.clone(),
+                        status,
+                        body: response.text(),
+                    })
+                }
+            }
+        }
+
+        Ok(MailboxSyncReport {
+            mailbox: mailbox.name.clone(),
+            source_id: stored.id.clone(),
+            messages: snapshot.len(),
+            delivered,
+            deleted,
+            unchanged,
+        })
     }
 }

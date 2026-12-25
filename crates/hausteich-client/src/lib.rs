@@ -103,6 +103,18 @@ pub struct ItemPayload {
     pub fields: serde_json::Map<String, serde_json::Value>,
 }
 
+/// One entry from `GET /v1/sources/{source}/items`: an external id and version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemSummary {
+    pub id: String,
+    pub version: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ItemListResponse {
+    items: Vec<ItemSummary>,
+}
+
 /// Raw HTTP response returned by [`PinnedClient::send`].
 #[derive(Debug, Clone)]
 pub struct ClientResponse {
@@ -272,6 +284,68 @@ impl PinnedClient {
             Some(&body),
         )
         .await
+    }
+
+    /// Deletes one item from a source using that source's token.
+    pub async fn delete_item(
+        &self,
+        source_id: &str,
+        item_id: &str,
+        token: &str,
+    ) -> Result<ClientResponse, ClientError> {
+        let path = format!(
+            "/v1/sources/{}/items/{}",
+            encode_path_segment(source_id),
+            encode_path_segment(item_id)
+        );
+        self.send("DELETE", &path, Some(token), None, None).await
+    }
+
+    /// Lists one page of a source's items in id order, starting after `after`.
+    pub async fn list_items(
+        &self,
+        source_id: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ItemSummary>, ClientError> {
+        let mut path = format!(
+            "/v1/sources/{}/items?limit={limit}",
+            encode_path_segment(source_id)
+        );
+        if let Some(after) = after {
+            path.push_str("&after=");
+            path.push_str(&encode_path_segment(after));
+        }
+        let response = self.send("GET", &path, None, None, None).await?;
+        if response.status != 200 {
+            return Err(ClientError::UnexpectedStatus {
+                status: response.status,
+                body: response.text(),
+            });
+        }
+        let body: ItemListResponse = response.json()?;
+        Ok(body.items)
+    }
+
+    /// Lists all of a source's items by paging through the item list.
+    pub async fn list_all_items(&self, source_id: &str) -> Result<Vec<ItemSummary>, ClientError> {
+        const PAGE_LIMIT: usize = 100;
+        let mut items = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = self
+                .list_items(source_id, after.as_deref(), PAGE_LIMIT)
+                .await?;
+            let page_len = page.len();
+            if let Some(last) = page.last() {
+                after = Some(last.id.clone());
+            }
+            items.extend(page);
+            if page_len < PAGE_LIMIT {
+                break;
+            }
+        }
+        Ok(items)
     }
 
     /// Registers a Rinnsal with its name and proposed sources.

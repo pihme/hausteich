@@ -49,7 +49,7 @@ impl MockMailbox {
 
 struct MockState {
     mailbox_list: Vec<(String, bool)>,
-    mailboxes: BTreeMap<String, Vec<MockMessage>>,
+    mailboxes: Mutex<BTreeMap<String, Vec<MockMessage>>>,
     commands: Mutex<Vec<String>>,
     username: String,
     password: String,
@@ -85,7 +85,7 @@ impl MockImapServer {
             .collect();
         let state = Arc::new(MockState {
             mailbox_list,
-            mailboxes,
+            mailboxes: Mutex::new(mailboxes),
             commands: Mutex::new(Vec::new()),
             username: username.to_string(),
             password: password.to_string(),
@@ -112,6 +112,19 @@ impl MockImapServer {
 
     pub fn commands(&self) -> Vec<String> {
         self.state.commands.lock().expect("commands lock").clone()
+    }
+
+    /// Replaces the messages in an existing mock mailbox between sync runs.
+    pub fn set_messages(&self, folder: &str, messages: Vec<MockMessage>) {
+        let mut mailboxes = self.state.mailboxes.lock().expect("mailboxes lock");
+        assert!(
+            self.state
+                .mailbox_list
+                .iter()
+                .any(|(name, _)| name == folder),
+            "folders must be present when the mock server starts: {folder}"
+        );
+        mailboxes.insert(folder.to_string(), messages);
     }
 }
 
@@ -199,14 +212,20 @@ async fn serve_connection(stream: TcpStream, state: Arc<MockState>) -> std::io::
             "UID" => {
                 let uppercase = args.to_ascii_uppercase();
                 if uppercase.starts_with("SEARCH ALL") {
-                    let messages = selected
-                        .as_ref()
-                        .and_then(|folder| state.mailboxes.get(folder));
-                    if let Some(messages) = messages {
-                        let uids: Vec<String> = messages
-                            .iter()
-                            .map(|message| message.uid.to_string())
-                            .collect();
+                    let uids: Vec<String> = {
+                        let mailboxes = state.mailboxes.lock().expect("mailboxes lock");
+                        selected
+                            .as_ref()
+                            .and_then(|folder| mailboxes.get(folder))
+                            .map(|messages| {
+                                messages
+                                    .iter()
+                                    .map(|message| message.uid.to_string())
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    if !uids.is_empty() {
                         write_half
                             .write_all(format!("* SEARCH {}\r\n", uids.join(" ")).as_bytes())
                             .await?;
@@ -220,10 +239,14 @@ async fn serve_connection(stream: TcpStream, state: Arc<MockState>) -> std::io::
                         .nth(1)
                         .and_then(|value| value.parse::<u64>().ok())
                         .unwrap_or(0);
-                    let message = selected
-                        .as_ref()
-                        .and_then(|folder| state.mailboxes.get(folder))
-                        .and_then(|messages| messages.iter().find(|message| message.uid == uid));
+                    let message = {
+                        let mailboxes = state.mailboxes.lock().expect("mailboxes lock");
+                        selected
+                            .as_ref()
+                            .and_then(|folder| mailboxes.get(folder))
+                            .and_then(|messages| messages.iter().find(|message| message.uid == uid))
+                            .cloned()
+                    };
                     if let Some(message) = message {
                         write_half
                             .write_all(
