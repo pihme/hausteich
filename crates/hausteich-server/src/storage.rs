@@ -224,7 +224,7 @@ impl Storage {
     /// that same connection.
     pub fn open(data_dir: &Path, search: Arc<dyn SearchCore>) -> Result<Self, StorageError> {
         std::fs::create_dir_all(data_dir)?;
-        let conn = Connection::open(data_dir.join(DB_FILE))?;
+        let mut conn = Connection::open(data_dir.join(DB_FILE))?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -239,7 +239,11 @@ impl Storage {
                 "search core returned an invalid model descriptor".to_string(),
             )));
         }
-        search.initialize(&conn)?;
+        {
+            let tx = conn.transaction()?;
+            search.initialize(&tx)?;
+            tx.commit()?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             search,

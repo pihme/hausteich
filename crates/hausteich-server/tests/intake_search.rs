@@ -272,6 +272,18 @@ async fn tc_64_six_filters_narrow_candidates_before_ranking() {
     )
     .await;
     assert_eq!(invalid_date.status, 422);
+
+    // Filter values are bound SQL parameters, never interpolated.
+    assert!(hit_ids(
+        &ts,
+        json!({
+            "query": "sharedkeyword",
+            "filters": {"author": "Alice' OR '1'='1"},
+            "limit": 10
+        })
+    )
+    .await
+    .is_empty());
 }
 
 // TC-65: grouped search returns one hit per item, up to three best passages
@@ -334,12 +346,24 @@ async fn tc_65_grouped_hits_passages_scores_and_metadata() {
     assert_eq!(response.status, 200, "body: {}", response.text());
     let result: Value = response.json().expect("search JSON");
     let hits = result["hits"].as_array().expect("hits array");
-    assert_eq!(hits.len(), 2, "one hit per item, not grouped by thread");
-
-    let hit = hits
+    let child_pos = hits
         .iter()
-        .find(|hit| hit["id"] == "child-1")
+        .position(|hit| hit["id"] == "child-1")
         .expect("child hit present");
+    let other_pos = hits
+        .iter()
+        .position(|hit| hit["id"] == "other-1")
+        .expect("same-thread other item is a separate hit");
+    assert_ne!(
+        child_pos, other_pos,
+        "one hit per item, not grouped by thread"
+    );
+    assert!(
+        hits.iter().filter(|hit| hit["id"] == "child-1").count() == 1,
+        "each item appears once"
+    );
+
+    let hit = &hits[child_pos];
     let passages = hit["passages"].as_array().expect("passages array");
     assert_eq!(passages.len(), 3, "at most three passages");
     let scores: Vec<f64> = passages
@@ -381,7 +405,9 @@ async fn tc_65_grouped_hits_passages_scores_and_metadata() {
 
 // TC-66, TC-67, TC-93: search and item reads need no application token and no
 // language model; English, German, Spanish and Portuguese text is searchable
-// including accents, case differences and multi-token queries.
+// with the built-in potion-multilingual-128M model. Paraphrase and
+// cross-language queries share no exact token with the target document, so
+// ranking relies on the real model's semantic embeddings, not folded tokens.
 #[tokio::test]
 async fn tc_66_tc_67_tc_93_multilingual_search_without_auth_or_llm() {
     let ts = TestServer::start().await;
@@ -390,75 +416,111 @@ async fn tc_66_tc_67_tc_93_multilingual_search_without_auth_or_llm() {
     let items = [
         (
             "en",
-            json!({
-                "version": "v1",
-                "format": "text/plain",
-                "title": "Boiler maintenance",
-                "text": "The heat pump maintenance schedule for the house."
-            }),
+            "Our furnace technician visits every autumn to inspect the radiator system and clean the pipes.",
         ),
         (
             "de",
-            json!({
-                "version": "v1",
-                "format": "text/plain",
-                "title": "Angebot",
-                "text": "Ein Angebot für die Wärmepumpe mit Zubehör."
-            }),
+            "Der Gärtner pflanzt im Frühling Tomaten, Gurken und Kräuter im Garten.",
         ),
         (
             "es",
-            json!({
-                "version": "v1",
-                "format": "text/plain",
-                "title": "Presupuesto",
-                "text": "Presupuesto para la bomba de calor con instalación."
-            }),
+            "La receta lleva albahaca fresca, tomates maduros y aceite de oliva.",
         ),
         (
             "pt",
-            json!({
-                "version": "v1",
-                "format": "text/plain",
-                "title": "Orçamento",
-                "text": "Orçamento para a bomba de calor com manutenção."
-            }),
+            "O avião para Lisboa parte amanhã de manhã do aeroporto.",
         ),
     ];
-    for (id, body) in &items {
-        assert_eq!(put_item(&ts, &source, id, body).await.status, 201);
+    for (id, text) in items {
+        let body = json!({
+            "version": "v1",
+            "format": "text/plain",
+            "text": text
+        });
+        assert_eq!(put_item(&ts, &source, id, &body).await.status, 201);
     }
 
-    async fn ids_without_token(ts: &TestServer, query: &str) -> Vec<String> {
+    fn tokens(text: &str) -> Vec<String> {
+        text.split(|ch: char| !ch.is_alphanumeric())
+            .filter(|token| !token.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    }
+
+    fn assert_no_shared_token(query: &str, document: &str) {
+        let query_tokens = tokens(query);
+        let document_tokens = tokens(document);
+        assert!(
+            !query_tokens
+                .iter()
+                .any(|token| document_tokens.contains(token)),
+            "query {query:?} shares an exact token with {document:?}"
+        );
+    }
+
+    async fn first_id_without_token(ts: &TestServer, query: &str) -> Option<String> {
         let response = search(ts, &json!({"query": query, "limit": 10})).await;
         assert_eq!(response.status, 200, "query {query} failed");
         let result: Value = response.json().expect("search JSON");
-        let mut ids: Vec<String> = result["hits"]
+        result["hits"]
             .as_array()
             .unwrap()
-            .iter()
-            .map(|hit| hit["id"].as_str().unwrap().to_string())
-            .collect();
-        ids.sort();
-        ids
+            .first()
+            .map(|hit| hit["id"].as_str().expect("hit id").to_string())
     }
 
-    assert_eq!(ids_without_token(&ts, "maintenance").await, vec!["en"]);
-    assert_eq!(ids_without_token(&ts, "wärmepumpe").await, vec!["de"]);
-    assert_eq!(ids_without_token(&ts, "WARMEPUMPE").await, vec!["de"]);
-    assert_eq!(ids_without_token(&ts, "instalación").await, vec!["es"]);
-    assert_eq!(ids_without_token(&ts, "INSTALACION").await, vec!["es"]);
-    assert_eq!(ids_without_token(&ts, "orçamento").await, vec!["pt"]);
-    assert_eq!(ids_without_token(&ts, "ORCAMENTO").await, vec!["pt"]);
+    let document_text = |id: &str| {
+        items
+            .iter()
+            .find(|(item_id, _)| *item_id == id)
+            .map(|(_, text)| *text)
+            .expect("known document")
+    };
+
+    // Same-language paraphrases with no exact token overlap, one per language.
+    for (query, expected_id) in [
+        ("heating repair appointment in fall", "en"),
+        ("Pflanzenpflege Gewächshaus", "de"),
+        ("ingredientes para cocinar salsa", "es"),
+        ("bilhete aéreo viagem", "pt"),
+    ] {
+        assert_no_shared_token(query, document_text(expected_id));
+        assert_eq!(
+            first_id_without_token(&ts, query).await.as_deref(),
+            Some(expected_id),
+            "paraphrase query {query:?}"
+        );
+    }
+
+    // Cross-language queries exercise the multilingual embedding space. These
+    // queries have no tokens in common with the German, Spanish or Portuguese
+    // target documents; the full-text ranking contributes nothing for them.
+    for (query, expected_id) in [
+        ("gardening growing vegetables in the garden", "de"),
+        ("fresh tomatoes olive oil cooking", "es"),
+        ("plane trip to the airport", "pt"),
+    ] {
+        assert_no_shared_token(query, document_text(expected_id));
+        assert_eq!(
+            first_id_without_token(&ts, query).await.as_deref(),
+            Some(expected_id),
+            "cross-language query {query:?}"
+        );
+    }
+
+    // Literal accented and case-folded queries also rank the right document.
     assert_eq!(
-        ids_without_token(&ts, "bomba de calor").await,
-        vec!["es", "pt"]
+        first_id_without_token(&ts, "GÄRTNER").await.as_deref(),
+        Some("de")
     );
-    assert_eq!(ids_without_token(&ts, "zubehör").await, vec!["de"]);
+    assert_eq!(
+        first_id_without_token(&ts, "AVIÃO").await.as_deref(),
+        Some("pt")
+    );
 
     let item = get_item(&ts, &source, "de").await;
     assert_eq!(item.status, 200);
-    assert_eq!(item.json::<Value>().unwrap()["text"], items[1].1["text"]);
+    assert_eq!(item.json::<Value>().unwrap()["text"], document_text("de"));
 }
 
 // TC-16, TC-59, TC-60: all four accepted formats are cut into chunks and
@@ -551,10 +613,39 @@ async fn tc_16_tc_59_tc_60_all_formats_and_title_context() {
         }
     }
 
-    // Script content is not part of the HTML text.
+    // Script content is not part of the HTML chunks or text. Semantic search
+    // may return the HTML item for any query, so inspect every returned passage
+    // and the stored RAGite chunks instead of expecting zero hits.
     let script = search(&ts, &json!({"query": "ignoreme", "limit": 10})).await;
+    assert_eq!(script.status, 200);
     let script: Value = script.json().expect("search JSON");
-    assert_eq!(script["hits"].as_array().unwrap().len(), 0);
+    for hit in script["hits"].as_array().unwrap() {
+        for passage in hit["passages"].as_array().unwrap() {
+            let text = passage["text"].as_str().unwrap();
+            assert!(!text.contains("ignoreme"), "script text leaked: {text:?}");
+            assert!(!text.contains("<script"), "script tag leaked: {text:?}");
+        }
+    }
+    {
+        let conn = rusqlite::Connection::open(ts.data_dir.join("hausteich.sqlite3"))
+            .expect("open database");
+        let html_chunks: Vec<String> = conn
+            .prepare(
+                "SELECT c.text FROM hausteich_chunk_rows c
+                 JOIN hausteich_documents d ON d.doc_id = c.doc_id
+                 JOIN items i ON i.doc_id = d.doc_id
+                 WHERE i.external_id = 'html'",
+            )
+            .expect("html chunk query")
+            .query_map([], |row| row.get(0))
+            .expect("query html chunks")
+            .collect::<Result<_, _>>()
+            .expect("html chunk texts");
+        assert!(!html_chunks.is_empty());
+        assert!(html_chunks
+            .iter()
+            .all(|chunk| !chunk.contains("ignoreme") && !chunk.contains("script")));
+    }
 
     // A query matching only the title finds a body chunk whose text and
     // offsets do not include the title.
@@ -576,6 +667,36 @@ async fn tc_16_tc_59_tc_60_all_formats_and_title_context() {
     }
     assert_eq!(hit["text"], hit["passages"][0]["text"]);
 
+    // The item title is the outermost heading-path entry above the Docling
+    // document's own heading path, and stays out of the chunk text.
+    {
+        let conn = rusqlite::Connection::open(ts.data_dir.join("hausteich.sqlite3"))
+            .expect("open database");
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.heading_path, c.text FROM hausteich_chunk_rows c
+                 JOIN hausteich_documents d ON d.doc_id = c.doc_id
+                 JOIN items i ON i.doc_id = d.doc_id
+                 WHERE i.external_id = 'docling'",
+            )
+            .expect("docling chunk query");
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query docling chunks")
+            .collect::<Result<_, _>>()
+            .expect("docling chunk rows");
+        let body = rows
+            .iter()
+            .find(|(_, text)| text.contains("doclingbodykeyword"))
+            .expect("docling body chunk");
+        let heading_path: Vec<String> = serde_json::from_str(&body.0).expect("heading path JSON");
+        assert_eq!(heading_path[0], "DoclingTitleWord");
+        assert_eq!(heading_path[1], "Docling Body Title");
+        assert_eq!(heading_path[2], "Overview");
+        assert!(!body.1.contains("DoclingTitleWord"));
+        assert!(!body.1.contains("Docling Body Title"));
+    }
+
     // Invalid Docling JSON is refused and stores nothing.
     let invalid_docling = json!({
         "version": "v1",
@@ -591,8 +712,9 @@ async fn tc_16_tc_59_tc_60_all_formats_and_title_context() {
     assert_eq!(get_item(&ts, &source, "bad-docling").await.status, 404);
 }
 
-// TC-61, TC-63: Hausteich records the model descriptor and embeddings in its
-// own SQLite database, and search persists across a server restart.
+// TC-61, TC-63: Hausteich records the real built-in RAGite model descriptor in
+// the RAGite table meta and stores real model embeddings in the RAGite tables
+// in Hausteich's own SQLite database; search persists across a server restart.
 #[tokio::test]
 async fn tc_61_model_descriptor_and_sqlite_persistence() {
     let ts = TestServer::start().await;
@@ -613,40 +735,83 @@ async fn tc_61_model_descriptor_and_sqlite_persistence() {
             .expect("journal mode");
         assert_eq!(journal_mode.to_lowercase(), "wal");
 
+        let builtin = ragite_models::default_model().expect("built-in RAGite model");
         let (model_id, dimension, cutoff): (String, i64, f64) = conn
             .query_row(
-                "SELECT model_id, dimension, cosine_cutoff FROM search_meta WHERE id = 1",
+                "SELECT model_id, dimension, cosine_cutoff FROM hausteich_meta",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
-            .expect("model descriptor row");
-        assert!(
-            model_id.starts_with("potion-multilingual-128M@"),
-            "unexpected model id {model_id:?}"
+            .expect("RAGite table meta row");
+        assert_eq!(
+            model_id,
+            ragite_models::potion_multilingual_128m::TECHNICAL_ID
         );
+        assert_eq!(model_id, builtin.id());
+        assert_eq!(dimension, builtin.dimension() as i64);
         assert_eq!(dimension, 256);
-        assert!((cutoff - 1.0).abs() < f64::EPSILON);
+        assert!((cutoff - builtin.cosine_cutoff()).abs() < f64::EPSILON);
+        assert_eq!(cutoff, 1.0);
+
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .expect("tables");
+        let tables: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .expect("query tables")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("table names");
+        for expected in [
+            "hausteich_documents",
+            "hausteich_chunk_rows",
+            "hausteich_meta",
+            "hausteich_vec",
+            "hausteich_fts",
+        ] {
+            assert!(
+                tables.iter().any(|name| name == expected),
+                "missing RAGite table {expected}"
+            );
+        }
+        for old in ["search_meta", "search_documents", "search_chunks"] {
+            assert!(
+                !tables.iter().any(|name| name == old),
+                "old local table {old} must not exist"
+            );
+        }
 
         let doc_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM search_documents", [], |row| {
+            .query_row("SELECT COUNT(*) FROM hausteich_documents", [], |row| {
                 row.get(0)
             })
             .expect("documents count");
         assert_eq!(doc_count, 1);
-        let embedding_len: i64 = conn
+        let chunk_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM hausteich_chunk_rows", [], |row| {
+                row.get(0)
+            })
+            .expect("chunk count");
+        assert!(chunk_count >= 1);
+        let vec_sql: String = conn
             .query_row(
-                "SELECT length(embedding) FROM search_chunks LIMIT 1",
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'hausteich_vec'",
                 [],
                 |row| row.get(0),
             )
-            .expect("embedding length");
-        assert_eq!(embedding_len, 256 * 4);
+            .expect("RAGite vector table schema");
+        assert!(
+            vec_sql.contains("float[256]") && vec_sql.contains("distance_metric=cosine"),
+            "unexpected RAGite vector table schema: {vec_sql}"
+        );
     }
 
     let ts = ts.restart().await;
     let response = search(&ts, &json!({"query": "persistencekeyword", "limit": 10})).await;
+    assert_eq!(response.status, 200);
     let result: Value = response.json().expect("search JSON");
-    assert_eq!(result["hits"].as_array().unwrap().len(), 1);
+    let hits = result["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["id"], "msg-1");
 }
 
 // TC-12, TC-17: same version is a 200 no-op; a new version replaces text, all
@@ -690,7 +855,15 @@ async fn tc_12_tc_17_same_version_noop_and_new_version_replaces_item() {
     assert_eq!(old_hits["hits"].as_array().unwrap().len(), 1);
     let ignored_search = search(&ts, &json!({"query": "should not replace", "limit": 10})).await;
     let ignored_hits: Value = ignored_search.json().expect("search JSON");
-    assert_eq!(ignored_hits["hits"].as_array().unwrap().len(), 0);
+    for hit in ignored_hits["hits"].as_array().unwrap() {
+        for passage in hit["passages"].as_array().unwrap() {
+            let text = passage["text"].as_str().unwrap();
+            assert!(
+                !text.contains("should not replace"),
+                "same-version body must not be indexed: {text:?}"
+            );
+        }
+    }
 
     // New version with the same id replaces the whole item.
     let v2 = json!({
@@ -728,7 +901,15 @@ async fn tc_12_tc_17_same_version_noop_and_new_version_replaces_item() {
 
     let stale = search(&ts, &json!({"query": "oldword", "limit": 10})).await;
     let stale: Value = stale.json().expect("search JSON");
-    assert_eq!(stale["hits"].as_array().unwrap().len(), 0);
+    for hit in stale["hits"].as_array().unwrap() {
+        for passage in hit["passages"].as_array().unwrap() {
+            let text = passage["text"].as_str().unwrap();
+            assert!(
+                !text.contains("oldword"),
+                "replaced old text must no longer be indexed: {text:?}"
+            );
+        }
+    }
     let fresh = search(&ts, &json!({"query": "newword", "limit": 10})).await;
     let fresh: Value = fresh.json().expect("search JSON");
     let hits = fresh["hits"].as_array().unwrap();

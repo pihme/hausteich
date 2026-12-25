@@ -18,6 +18,15 @@ jobs:
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
+      - name: Cache RAGite model weights
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/hausteich/potion-multilingual-128M
+          key: ragite-potion-multilingual-128M-73908c3438cf03b6a01bcb9611d62b23d0726f08
+      - name: Fetch Cargo dependencies
+        run: nix develop ./nix/reference-env -c cargo fetch --locked
+      - name: Hydrate RAGite model weights
+        run: nix develop ./nix/reference-env -c ./scripts/fetch-ragite-model.sh
       - name: Format check
         run: nix develop ./nix/reference-env -c cargo fmt --all -- --check
       - name: Clippy
@@ -40,6 +49,15 @@ jobs:
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
+      - name: Cache RAGite model weights
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/hausteich/potion-multilingual-128M
+          key: ragite-potion-multilingual-128M-73908c3438cf03b6a01bcb9611d62b23d0726f08
+      - name: Fetch Cargo dependencies
+        run: nix develop ./nix/reference-env -c cargo fetch --locked
+      - name: Hydrate RAGite model weights
+        run: nix develop ./nix/reference-env -c ./scripts/fetch-ragite-model.sh
       - name: Cut release
         run: python3 .github/scripts/release.py
         env:
