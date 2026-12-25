@@ -21,23 +21,24 @@ Assumptions about how Hausteich is built. Each line says where it comes from: **
 | The search and index core sits behind an internal boundary and can be replaced without changing the intake, query or MCP interfaces. | decided |
 | [RAGite](https://github.com/pihme/ragite) is the first implementation: SQLite as the store, embeddings on the CPU, hybrid search (vector plus full text), a link from every hit back to its document and position. | decided |
 | One SQLite file holds everything. No other database. | assumed |
-| Embeddings are computed locally, by the model built into the RAGite build. | decided |
+| Embeddings are computed locally on the CPU by the built-in `potion-multilingual-128M` model from the `ragite-models` crate, enabled as a Cargo feature. | decided |
+| Hausteich bundles SQLite and owns the connection and transaction; RAGite uses that context and never opens or commits. | decided |
 | Chunking belongs to Hausteich. RAGite's built-in cutters are reused where they suffice; a small chunker change can be made in RAGite, a large change or a new cutter in Hausteich. RAGite's built-in chunk length, overlap and heading rules are not binding for Hausteich. | decided |
 | The item title is the outermost heading-path entry of every chunk, embedded and indexed with the chunk but not part of the returned chunk text. | decided |
 
 ### What RAGite has to change for this
 
-The derived requirements are in [RAGITE.md](RAGITE.md). Existing RAGite issues, including #117, #108, #154, #155, #156, #157 and #158, are informative; all RAGite requirements may be reopened when the derived spec is consolidated there.
+The derived requirements are in [RAGITE.md](RAGITE.md) and are consolidated in RAGite's [SPEC.md](https://github.com/pihme/ragite/blob/main/SPEC.md) as `REQ-106` through `REQ-144`. RAGite issues #108, #117, #156, #157 and #158 are closed; open issues are #154, #155, #168, #182 and #201.
 
 ### Consequences and risks
 
 | Point | Status |
 | --- | --- |
-| Hausteich's server is written in Rust. RAGite has to be usable as a Rust library inside that process. | decided |
-| The first-cut embedding model is potion-multilingual-128M (MIT, 101 languages), covering English, German, Spanish and Portuguese. Its maximum cosine distance is stored per model in the build, initially 1.0 until calibrated privately. | decided |
+| Hausteich's server is written in Rust. Hausteich bundles SQLite and owns the connection and transaction; RAGite has to be usable as a Rust library with that context. | decided |
+| The first cut enables the `ragite-models` feature `potion-multilingual-128M` (MIT, 101 languages), covering English, German, Spanish and Portuguese. The table's model descriptor stores its id, dimension and cutoff; the built-in default cutoff is 1.0 until calibrated privately. | decided |
 | Vector search in RAGite goes through sqlite-vec, which as far as known compares against every stored vector. With 10 GB of mail that may be one to three million chunks. There is no performance target and no measurement commitment in the spec; the owner tests on his machine. If RAGite is not good enough, it is replaced. | accepted risk |
 | Hausteich is RAGite's reference user. What it needs is collected in [RAGITE.md](RAGITE.md). | decided |
-| Until a Rust embedding layer with caller-supplied chunkers exists, Hausteich uses RAGite's built-in cutters through the formats it already sends, and moves chunking when that layer is there. | assumed |
+| Hausteich uses the RAGite Rust library and the `ragite-chunking` registry with the host-owned SQLite connection and transaction. | decided |
 
 ## Language model
 

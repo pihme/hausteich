@@ -207,11 +207,11 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 
 **REQ-60** The title is context for every chunk of the item: it is the outermost heading-path entry of every chunk, embedded and full-text indexed together with the chunk, but not part of the returned chunk text. An item without a title adds no entry. For a Docling document, the item title sits above the document's own heading path.
 
-**REQ-61** Embeddings are computed locally on the CPU. The first-cut embedding model is potion-multilingual-128M and supports English, German, Spanish and Portuguese. Its maximum cosine distance is stored per model in the build, initially 1.0 until calibrated privately.
+**REQ-61** Embeddings are computed locally on the CPU by the built-in RAGite model. The first cut enables the `ragite-models` feature `potion-multilingual-128M`, which supports English, German, Spanish and Portuguese. The table's model descriptor stores its id, dimension and maximum cosine distance; the built-in default cutoff is 1.0 until calibrated privately.
 
 **REQ-62** Source, author, date and container are usable as filters. Custom fields are stored and returned with the item.
 
-**REQ-63** The search and index core sits behind an internal boundary in Hausteich. RAGite is the first implementation; it can be replaced without changing the intake interface, the query interface or the MCP adapter.
+**REQ-63** The search and index core sits behind an internal boundary in Hausteich. RAGite is the first implementation; it can be replaced without changing the intake interface, the query interface or the MCP adapter. Hausteich bundles SQLite and owns the connection and transaction; RAGite uses that context and never opens or commits.
 
 How this maps onto RAGite, and what RAGite has to change, is in [RAGITE.md](RAGITE.md) and [STACK.md](STACK.md).
 
@@ -237,7 +237,7 @@ How an AI uses the pond:
 
 **REQ-64** `POST /v1/search` takes a query, filters and a limit. The filters are `sources`, `kinds`, `author`, `after`, `before` and `container`. All six narrow candidates before ranking. `sources`, `kinds`, `author` and `container` use equality or `IN`; `after` is inclusive and `before` exclusive, both ISO-8601 UTC dates.
 
-**REQ-65** The answer is a list of hits, best first. A search returns one hit per item, with up to three best passages ordered by score; the item score is its best chunk score. Thread grouping is not done in the first cut. Each hit has the chunk text, a score, and the item it belongs to with all its metadata fields, common and custom: source, id, version, format, title, author, date, container, tags, privacy, role, parent, locator and custom fields.
+**REQ-65** The answer is a list of hits, best first. A search returns one hit per item, with up to three best passages ordered by score; the item score is its best chunk score. Thread grouping is not done in the first cut. Hausteich uses RAGite's grouped document-level search surface for this answer. Each hit has the chunk text, a score, and the item it belongs to with all its metadata fields, common and custom: source, id, version, format, title, author, date, container, tags, privacy, role, parent, locator and custom fields.
 
 **REQ-66** A search needs no language model.
 
