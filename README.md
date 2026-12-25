@@ -2,7 +2,7 @@
 
 Working title. A private store for one household's own data, the small counterpart of a data lake: the pond by the house. Part of [Doce Lar](https://github.com/pihme/doce-lar).
 
-Status: the tracer bullet is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, item intake with chunking/indexing, versioned replacement, deletion with parent cascade, paged item listing, item reads, search and SQLite storage. Originals, revocation, the IMAP Rinnsal and the MCP adapter follow in later issues.
+Status: the tracer bullet is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, item intake with chunking/indexing, versioned replacement, deletion with parent cascade, paged item listing, item reads, search and SQLite storage. The IMAP Rinnsal registers one or more mailboxes as sources and performs the initial sync of message bodies and metadata (attachments are listed in `fields.attachments` only). Originals, revocation, incremental IMAP sync with moves and deletions, attachment conversion, the folder and paperless-ngx Rinnsale and the MCP adapter follow in later issues.
 
 ## What it is
 
@@ -29,9 +29,10 @@ The server and Rinnsale are Rust. The toolchain and build/test environment is th
 The workspace under `crates/` has:
 
 - `crates/hausteich-server` — the HTTPS server, admin UI and SQLite storage.
-- `crates/hausteich-client` — the pinned HTTPS client used by Rinnsale and tests (SHA-256 certificate pinning, registration polling).
+- `crates/hausteich-client` — the pinned HTTPS client used by Rinnsale and tests (SHA-256 certificate pinning, registration polling, item delivery).
+- `crates/hausteich-rinnsal-imap` — the long-running IMAP Rinnsal binary. It proposes its mailboxes as sources, polls for approval, stores source tokens locally, reads configured IMAP folders read-only and delivers message bodies and metadata to Hausteich.
 
-Later crates for the IMAP Rinnsal and the MCP adapter are added under `crates/` as separate binaries/crates.
+Later crates for the folder and paperless-ngx Rinnsale and the MCP adapter are added under `crates/` as separate binaries/crates.
 
 ## Getting started
 
@@ -49,6 +50,50 @@ nix develop ./nix/reference-env -c cargo run -p hausteich-server -- \
 ```
 
 On first start the server generates a self-signed certificate and prints its URL and SHA-256 fingerprint. The admin UI is served at `https://<host>:8443/`; the browser accepts the self-signed warning once. Rinnsale are configured with the server URL and the certificate fingerprint and pin it.
+
+### Run the IMAP Rinnsal
+
+Write a JSON config file with the Hausteich URL and certificate fingerprint, the state file and one or more IMAP mailboxes. Each mailbox entry is proposed as its own source with kind `mail`:
+
+```json
+{
+  "server_url": "https://hausteich.local:8443",
+  "fingerprint": "00:11:22:...",
+  "rinnsal_name": "imap-home",
+  "state_file": "./hausteich-rinnsal-imap/state.json",
+  "poll_interval_ms": 500,
+  "sync_interval_secs": 300,
+  "mailboxes": [
+    {
+      "name": "Personal mailbox",
+      "host": "imap.example.test",
+      "port": 993,
+      "tls": true,
+      "username": "owner@example.test",
+      "password": "app-password",
+      "folders": ["INBOX", "Archive"]
+    }
+  ]
+}
+```
+
+`folders` may be omitted or empty to enumerate all selectable folders with `LIST`. `tls` defaults to `true` and `port` to `993`. The config file contains IMAP credentials, so keep it readable only by its owner.
+
+```bash
+nix develop ./nix/reference-env -c cargo run -p hausteich-rinnsal-imap -- \
+  --config ./rinnsal-imap.json
+```
+
+On first start the process calls `POST /v1/registrations` and polls with the registration secret until the owner approves or denies it in the admin UI. On approval it stores each approved source id, name, kind and token in `state_file` (newly created state directories use mode `0700`, the state file uses mode `0600`; tokens are never logged). On denial it exits cleanly and does not retry. With an existing state file it skips registration.
+
+The first sync reads configured folders with `EXAMINE` and fetches messages with `BODY.PEEK[]` (plus `LIST` when no folders are configured); it never sends commands that change, move or delete messages. Messages are delivered to `PUT /v1/sources/{source}/items/{id}` with:
+- `id` derived from the Message-ID (stable across folder moves), or a deterministic hash of the raw message when there is no Message-ID;
+- `version` changing with folder, flags and message content;
+- HTML as `text/html` when present, otherwise plain text as `text/plain`, with quoted replies and signatures unchanged;
+- subject as `title`, From as `author`, Date as ISO-8601 UTC `date`, folder as `container`, Message-ID as `locator`, IMAP flags as `tags`;
+- `fields.recipients`, `fields.thread` (from `References`/`In-Reply-To`) and `fields.attachments` (`name`, `media_type`, `size`). Attachments are listed in the manifest only in this cut.
+
+The process stays running and repeats the sync on `sync_interval_secs`; pass `--once` to run one sync pass and exit. CLI options can override the config: `--server-url`, `--fingerprint`, `--name`, `--state-file`, `--poll-interval-ms`, `--sync-interval-secs` and `--once`. Failed IMAP logins and rejected/revoked source tokens fail with clear errors without printing passwords or tokens.
 
 Implemented HTTPS endpoints:
 

@@ -1,0 +1,106 @@
+use hausteich_rinnsal_imap::cli::{load_config, parse_args};
+
+// TC-4, TC-10: CLI accepts the config file and overrides server URL, pinned
+// fingerprint, state file and intervals.
+#[test]
+fn cli_parses_config_overrides_and_help() {
+    let args = [
+        "--config",
+        "rinnsal.json",
+        "--server-url",
+        "https://hausteich.example.test:8443",
+        "--fingerprint",
+        "abcd",
+        "--name",
+        "imap-home",
+        "--state-file",
+        "/tmp/opencode/state.json",
+        "--poll-interval-ms",
+        "25",
+        "--sync-interval-secs",
+        "60",
+        "--once",
+    ]
+    .into_iter()
+    .map(str::to_string);
+    let cli = parse_args(args).expect("parses").expect("not help");
+    assert_eq!(cli.config_path, std::path::PathBuf::from("rinnsal.json"));
+    assert_eq!(
+        cli.server_url.as_deref(),
+        Some("https://hausteich.example.test:8443")
+    );
+    assert_eq!(cli.fingerprint.as_deref(), Some("abcd"));
+    assert_eq!(cli.name.as_deref(), Some("imap-home"));
+    assert_eq!(
+        cli.state_file,
+        Some(std::path::PathBuf::from("/tmp/opencode/state.json"))
+    );
+    assert_eq!(cli.poll_interval_ms, Some(25));
+    assert_eq!(cli.sync_interval_secs, Some(60));
+    assert!(cli.once);
+
+    assert!(parse_args(["--help".to_string()].into_iter())
+        .unwrap()
+        .is_none());
+    assert!(parse_args(std::iter::empty()).is_err());
+    assert!(parse_args(["--config".to_string()].into_iter()).is_err());
+    assert!(parse_args(
+        [
+            "--config".to_string(),
+            "x".to_string(),
+            "--bogus".to_string()
+        ]
+        .into_iter()
+    )
+    .is_err());
+}
+
+#[test]
+fn cli_load_config_applies_overrides() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_path = dir.path().join("rinnsal.json");
+    std::fs::write(
+        &config_path,
+        r#"{
+            "server_url": "https://old.example.test:8443",
+            "fingerprint": "old",
+            "rinnsal_name": "old-name",
+            "state_file": "old-state.json",
+            "mailboxes": [{
+                "name": "Personal",
+                "host": "127.0.0.1",
+                "port": 143,
+                "tls": false,
+                "username": "alice",
+                "password": "synthetic",
+                "folders": ["INBOX"]
+            }]
+        }"#,
+    )
+    .expect("write config");
+    let cli = parse_args(
+        [
+            "--config",
+            config_path.to_str().unwrap(),
+            "--server-url",
+            "https://new.example.test:8443",
+            "--fingerprint",
+            "new-fingerprint",
+            "--state-file",
+            "new-state.json",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    )
+    .expect("parses")
+    .expect("not help");
+    let config = load_config(&cli).expect("config loads");
+    assert_eq!(config.server_url, "https://new.example.test:8443");
+    assert_eq!(config.fingerprint, "new-fingerprint");
+    assert_eq!(config.rinnsal_name, "old-name");
+    assert_eq!(
+        config.state_file,
+        std::path::PathBuf::from("new-state.json")
+    );
+    assert_eq!(config.mailboxes[0].folders, vec!["INBOX"]);
+}

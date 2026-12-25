@@ -75,6 +75,34 @@ pub enum RegistrationState {
     Denied,
 }
 
+/// An item delivered through `PUT /v1/sources/{source}/items/{id}`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ItemPayload {
+    pub version: String,
+    pub format: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub privacy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locator: Option<String>,
+    #[serde(default)]
+    pub fields: serde_json::Map<String, serde_json::Value>,
+}
+
 /// Raw HTTP response returned by [`PinnedClient::send`].
 #[derive(Debug, Clone)]
 pub struct ClientResponse {
@@ -222,6 +250,30 @@ impl PinnedClient {
         .await
     }
 
+    /// Delivers one item to a source using that source's token.
+    pub async fn put_item(
+        &self,
+        source_id: &str,
+        item_id: &str,
+        token: &str,
+        item: &ItemPayload,
+    ) -> Result<ClientResponse, ClientError> {
+        let path = format!(
+            "/v1/sources/{}/items/{}",
+            encode_path_segment(source_id),
+            encode_path_segment(item_id)
+        );
+        let body = serde_json::to_vec(item)?;
+        self.send(
+            "PUT",
+            &path,
+            Some(token),
+            Some("application/json"),
+            Some(&body),
+        )
+        .await
+    }
+
     /// Registers a Rinnsal with its name and proposed sources.
     pub async fn register(
         &self,
@@ -292,6 +344,18 @@ impl fmt::Debug for PinnedClient {
 #[allow(deprecated)] // ring is the only crypto provider compiled into the client
 fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn encode_path_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 fn parse_fingerprint(fingerprint: &str) -> Result<[u8; 32], ClientError> {

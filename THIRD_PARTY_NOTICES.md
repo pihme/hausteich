@@ -23,6 +23,7 @@ This file is generated from dependency metadata. Update it with every dependency
 | bytes | 1.12.2 | MIT |
 | cc | 1.16.0 | MIT OR Apache-2.0 |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 |
+| core_detect | 1.0.0 | MIT/Apache-2.0 |
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 |
 | crypto-common | 0.1.7 | MIT OR Apache-2.0 |
 | data-encoding | 2.11.1 | MIT |
@@ -30,6 +31,8 @@ This file is generated from dependency metadata. Update it with every dependency
 | deranged | 0.5.9 | MIT OR Apache-2.0 |
 | digest | 0.10.7 | MIT OR Apache-2.0 |
 | displaydoc | 0.2.7 | MIT OR Apache-2.0 |
+| encoding_rs | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause |
+| equivalent | 1.0.3 | Apache-2.0 OR MIT |
 | errno | 0.3.15 | MIT OR Apache-2.0 |
 | fallible-iterator | 0.3.0 | MIT/Apache-2.0 |
 | fallible-streaming-iterator | 0.1.9 | MIT/Apache-2.0 |
@@ -43,6 +46,8 @@ This file is generated from dependency metadata. Update it with every dependency
 | getrandom | 0.2.17 | MIT OR Apache-2.0 |
 | getrandom | 0.3.4 | MIT OR Apache-2.0 |
 | getrandom | 0.4.4 | MIT OR Apache-2.0 |
+| hashbrown | 0.17.2 | MIT OR Apache-2.0 |
+| hashify | 0.2.9 | Apache-2.0 OR MIT |
 | http | 1.6.0 | MIT OR Apache-2.0 |
 | http-body | 1.1.0 | MIT |
 | http-body-util | 0.1.5 | MIT |
@@ -50,16 +55,19 @@ This file is generated from dependency metadata. Update it with every dependency
 | httpdate | 1.0.4 | MIT OR Apache-2.0 |
 | hyper | 1.13.1 | MIT |
 | hyper-util | 0.1.22 | MIT |
+| indexmap | 2.15.0 | Apache-2.0 OR MIT |
 | itoa | 1.0.19 | MIT OR Apache-2.0 |
 | lazy_static | 1.5.1 | MIT OR Apache-2.0 |
 | libc | 0.2.192 | MIT OR Apache-2.0 |
 | libsqlite3-sys | 0.41.0 | MIT |
 | linux-raw-sys | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| mail-parser | 0.11.9 | Apache-2.0 OR MIT |
 | matchit | 0.8.4 | MIT AND BSD-3-Clause |
 | memchr | 2.8.4 | Unlicense OR MIT |
 | mime | 0.3.18 | MIT OR Apache-2.0 |
 | minimal-lexical | 0.2.1 | MIT/Apache-2.0 |
 | mio | 1.2.6 | MIT |
+| multiversion_no_op | 1.0.0 | Apache-2.0 OR MIT |
 | nom | 7.1.3 | MIT |
 | num-bigint | 0.4.8 | MIT OR Apache-2.0 |
 | num-conv | 0.2.2 | MIT OR Apache-2.0 |
@@ -85,7 +93,9 @@ This file is generated from dependency metadata. Update it with every dependency
 | rustls-pemfile | 2.2.0 | Apache-2.0 OR ISC OR MIT |
 | rustls-pki-types | 1.16.0 | MIT OR Apache-2.0 |
 | rustls-webpki | 0.103.17 | ISC |
+| rustversion | 1.0.23 | MIT OR Apache-2.0 |
 | ryu | 1.0.23 | Apache-2.0 OR BSL-1.0 |
+| scopeguard | 1.2.0 | MIT OR Apache-2.0 |
 | serde | 1.0.230 | MIT OR Apache-2.0 |
 | serde_core | 1.0.230 | MIT OR Apache-2.0 |
 | serde_derive | 1.0.230 | MIT OR Apache-2.0 |
@@ -95,6 +105,7 @@ This file is generated from dependency metadata. Update it with every dependency
 | sha2 | 0.10.9 | MIT OR Apache-2.0 |
 | shlex | 2.0.1 | MIT OR Apache-2.0 |
 | signal-hook-registry | 1.4.9 | MIT OR Apache-2.0 |
+| simdutf8 | 0.1.5 | MIT OR Apache-2.0 |
 | slab | 0.4.12 | MIT |
 | smallvec | 1.16.7 | MIT OR Apache-2.0 |
 | socket2 | 0.6.7 | MIT OR Apache-2.0 |
@@ -124,6 +135,7 @@ This file is generated from dependency metadata. Update it with every dependency
 | want | 0.3.2 | MIT |
 | wasi | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | wasip2 | 1.0.4+wasi-0.2.12 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| webpki-roots | 1.0.12 | CDLA-Permissive-2.0 |
 | windows-link | 0.101.0 | MIT OR Apache-2.0 |
 | windows-link | 0.2.1 | MIT OR Apache-2.0 |
 | windows-sys | 0.101.0 | MIT OR Apache-2.0 |
@@ -152,4 +164,4 @@ This file is generated from dependency metadata. Update it with every dependency
 
 ## Included license texts
 
-The full license texts of the crates are distributed in the corresponding crate packages on crates.io and in the Cargo registry cache used for the build. The principal license families in the dependency set are MIT, Apache-2.0, ISC, BSD-3-Clause, Unicode-3.0, Unlicense and BSL-1.0, as listed per crate above.
+The full license texts of the crates are distributed in the corresponding crate packages on crates.io and in the Cargo registry cache used for the build. The principal license families in the dependency set are MIT, Apache-2.0, ISC, BSD-3-Clause, Unicode-3.0, Unlicense, BSL-1.0 and CDLA-Permissive-2.0, as listed per crate above.
