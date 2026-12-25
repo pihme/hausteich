@@ -19,7 +19,7 @@ RAGite can be used as a Rust library inside a process that owns one SQLite datab
 Done when: a Rust test program opens a SQLite database, creates a RAGite table, inserts, updates, deletes and searches, with no extension loading.
 
 **RAGITE-2: One SQLite file and caller-owned tables**
-Documents, chunks, vectors and full-text index live in the same SQLite file as Hausteich's own tables. Hausteich can keep item fields (source, kind, author, date, container, thread and so on) in its own tables and join them to RAGite document and chunk ids.
+Documents, chunks, vectors and full-text index live in the same SQLite file as Hausteich's own tables. Hausteich can keep item fields (source, kind, author, date, container and the Rinnsal's custom fields) in its own tables and join them to RAGite document and chunk ids.
 Done when: a test stores item fields in a caller table, joins them to RAGite hits, and gets both the fields and the chunk position.
 
 **RAGITE-3: Stable document and chunk linkage**
@@ -118,6 +118,6 @@ Done when: tests insert the formats and fields those Rinnsale will use.
 | SPEC.md 3, 5 | RAGITE-2, 3, 15 |
 | SPEC.md 5; STACK.md Chunking | RAGITE-4, 5, 6, 7, 8 |
 | SPEC.md 5; STACK.md multilingual model | RAGITE-9, 10, 11 |
-| SPEC.md 3.6, 7 | RAGITE-15, 16 |
-| SPEC.md 3.2, 4, 5; STACK.md extraction | RAGITE-17, 18, 19 |
+| SPEC.md 3.6, 8 | RAGITE-15, 16 |
+| SPEC.md 3.2, 4, 5; STACK.md Docling conversion | RAGITE-17, 18, 19 |
 | STACK.md consequences | RAGITE-1, 9, 10, non-requirements |

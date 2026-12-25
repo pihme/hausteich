@@ -6,11 +6,11 @@ Status: just started. Nothing is built yet.
 
 ## What it is
 
-Hausteich is passive and has no user interface. It takes in what it is handed, indexes it, and answers search queries. It does not read mailboxes, document archives or folders itself.
+Hausteich is passive. It has an owner-facing admin web UI for approving Rinnsale and watching the pond, but no search UI. It takes in what it is handed, indexes it, and answers search queries. It does not read mailboxes, document archives or folders itself.
 
 - **Sources** are where the data lives: a mailbox, a document archive, a folder on a computer.
-- A **Rinnsal** (German for trickle; plural Rinnsale) is a small helper that draws from one source and fills the pond. Rinnsale live in this repository, one directory each.
-- **Applications** ask the pond. Search happens in the application, not in Hausteich.
+- A **Rinnsal** (German for trickle; plural Rinnsale) is a long-running helper process that draws from one or more sources and fills the pond. Rinnsale live in this repository, one directory each.
+- **Applications** ask the pond. The search interface lives in the application, not in Hausteich.
 
 ## First goal
 

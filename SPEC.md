@@ -28,21 +28,29 @@ paperless-ngx   ──> Rinnsal for paperless ─┘
 | Locator | A URL or path a Rinnsal stores with an item, to find the original again later. Hausteich stores it and never follows it. |
 | Original | The item as it is at the source: the message, the file, the archived document. Hausteich holds only the text it was handed. |
 | Chunk | A passage of an item, the unit that is embedded, indexed and returned as a hit. |
-| Rinnsal | A helper that draws from one source and fills the pond. |
-| Privacy level | A label on a source. Stored and returned; nothing acts on it yet. |
+| Rinnsal | A long-running helper process that draws from one or more sources and fills the pond. |
+| Privacy level | A label on an item. Stored and returned; nothing acts on it yet. |
+| Custom fields | Fields specific to a Rinnsal kind, sent in the item's `fields` object. Hausteich stores and returns them; it does not interpret them. |
 
 ## 3. Intake: Rinnsal to Hausteich
 
-REST over HTTP, JSON bodies, paths under `/v1`.
+REST over HTTPS (TLS), JSON bodies, paths under `/v1`.
 
-### 3.1 Sources and tokens
+### 3.1 Rinnsale, sources and tokens
 
-- A source is created on the server by the owner, with a name, a kind (`mail`, `file`, `document`) and a privacy level.
-- Each source has one token. A Rinnsal sends it as `Authorization: Bearer …` and can write only to its own source. Tokens live in files on the server.
+- A Rinnsal is a long-running process. On first start it registers with Hausteich, proposing its own name and one or more sources. Each source has a proposed name and a kind (`mail`, `file`, `document`). One Rinnsal process may register several sources; for example, the IMAP Rinnsal may propose several mailboxes as several sources.
+- `POST /v1/registrations` takes the proposed Rinnsal name and sources. Hausteich stores the registration as pending and returns a registration id and a secret.
+- The Rinnsal polls `GET /v1/registrations/{registration}` with `Authorization: Bearer <secret>`. The answer is `pending`, `approved` or `denied`.
+- The owner uses the admin UI (section 7) to review a pending registration, edit the proposed source names and kinds, and approve or deny the Rinnsal.
+- On approval, Hausteich creates the sources and returns them, each with its own token, in the registration answer. A Rinnsal sends a source's token as `Authorization: Bearer …` and can write only to that source. The Rinnsal stores its tokens locally.
+- If the owner denies the registration, the Rinnsal stops trying and exits. If the owner revokes a Rinnsal, all sources and items it registered are deleted and its tokens stop working; the Rinnsal may register again.
+- All HTTP traffic, including registration, intake, query, original fetches and the admin UI, uses TLS.
 
 ### 3.2 Deliver an item
 
 `PUT /v1/sources/{source}/items/{id}`
+
+Every Rinnsal sends the same common fields. Fields specific to one Rinnsal kind go in `fields`.
 
 ```json
 {
@@ -51,43 +59,49 @@ REST over HTTP, JSON bodies, paths under `/v1`.
   "text": "the body",
   "title": "the subject, or the file name",
   "author": "who wrote it",
-  "recipients": ["…"],
   "date": "2026-03-14T09:26:53Z",
   "container": "the folder or mailbox path",
-  "thread": "an id shared by items that belong together",
   "tags": ["labels the source has for the item"],
+  "privacy": "a label for this item",
   "role": "attachment",
   "parent": "the external id of the item this one belongs to: for an attachment, the mail it came with",
   "locator": "a URL or path that lets this Rinnsal find the original again",
-  "attachments": [{"name": "offer.pdf", "media_type": "application/pdf", "size": 48211}]
+  "fields": {
+    "recipients": ["…"],
+    "thread": "an id shared by items that belong together",
+    "attachments": [{"name": "offer.pdf", "media_type": "application/pdf", "size": 48211}]
+  }
 }
 ```
 
 - `id` is the external id. The Rinnsal makes it up, and it stays the same for the life of the item, so that a later delivery of the same item replaces the earlier one. For mail it has to survive a move between folders.
 - `version`, `format` and `text` are required. Everything else is optional, with one exception: an item that is a mail attachment carries `"role": "attachment"` and must carry `parent`. Hausteich refuses an attachment without `parent`, or with a `parent` it does not hold, with `422`. A Rinnsal therefore delivers the message before its attachments.
+- `parent` is stored on the child item. The children of an item are the items whose `parent` is its external id; no separate `children` field is sent or stored.
+- `fields` is an object of custom fields for the Rinnsal kind. Its keys and values are defined by that Rinnsal; Hausteich stores and returns them and does not interpret them. For the IMAP Rinnsal, `fields` holds `recipients`, `thread` and `attachments`.
 - `format` is one Hausteich can cut: `text/plain`, `text/markdown`, `text/html`, and `application/vnd.docling.document+json` for documents converted with Docling.
-- This one call is the update mechanism. Same `version` as stored: nothing happens, answer `200`. New external id: `201`. Known external id with a new `version`: the stored text, fields and chunks are replaced as a whole, `200`. When and how often a Rinnsal looks for changes is its own business.
+- This one call is the update mechanism. Same `version` as stored: nothing happens, answer `200`. New external id: `201`. Known external id with a new `version`: the stored text, all item fields (common and custom) and chunks are replaced as a whole, `200`. When and how often a Rinnsal looks for changes is its own business.
 - The call returns when the item is searchable. There is no queue in the first cut.
+- `privacy` is an opaque label on the item. Hausteich stores it and returns it with the item and in search hits. It does not interpret it.
 - Knowledge about the source stays in the Rinnsal: it decodes MIME, reads a file, asks the archive, and decides what the text is. Hausteich cuts and indexes what it gets, and never sees a PDF or an office file.
-- Attachments are listed, not stored or indexed, in the first cut. Pictures with text are the exception that follows first (4.5).
+- The IMAP Rinnsal lists all attachments in its custom `fields.attachments`. A supported attachment is also delivered as a child item when it passes the relevance rules in 4.1; skipped and unsupported attachments stay in the manifest only.
 - No picture data goes into the pond (4.5).
 
 ### 3.3 Remove an item
 
-`DELETE /v1/sources/{source}/items/{id}` removes the item and its chunks. Removing an unknown id answers `204` as well. Removing a message removes the attachments that name it as `parent`.
+`DELETE /v1/sources/{source}/items/{id}` removes the item and its chunks. Removing an unknown id answers `204` as well. Removing an item removes the items that name it as `parent`.
 
 ### 3.4 What does the pond have?
 
-`GET /v1/sources/{source}/items?after={id}&limit={n}` lists ids and versions in id order, page by page. A Rinnsal compares this with its source to find what is new, changed or gone, so it needs no state of its own.
+`GET /v1/sources/{source}/items?after={id}&limit={n}` lists ids and versions in id order, page by page. A Rinnsal compares this with each of its sources to find what is new, changed or gone, so it needs no state of its own.
 
 ### 3.5 Hand out an original
 
-Hausteich never opens a connection, not to a source and not to a Rinnsal. A Rinnsal that can hand out originals stays connected instead and waits to be asked:
+Hausteich never opens a connection, not to a source and not to a Rinnsal. A Rinnsal is a long-running process and stays connected while it runs, waiting to be asked:
 
-- `GET /v1/sources/{source}/fetches` waits until an application asks for an original from this source, and then answers with a fetch id, the external id and the locator the Rinnsal stored. A Rinnsal that holds this call open counts as online.
+- `GET /v1/sources/{source}/fetches` waits until an application asks for an original from this source, and then answers with a fetch id, the external id and the locator the Rinnsal stored. A Rinnsal holds this call open for each of its sources. While the call is open, that source is online; when it ends, the source is offline. The admin UI shows this status.
 - `PUT /v1/sources/{source}/fetches/{fetch}` delivers the original, with its media type, or says that it is gone.
-- A Rinnsal hands out only items of its own source, and it checks every request against its own limits: the folders it was given, its mailbox, its archive. It does not trust a locator just because Hausteich sent it.
-- Handing out originals is optional. A Rinnsal that never calls `fetches` is simply always offline for this purpose.
+- A Rinnsal hands out only items of its own sources, and it checks every request against its own limits: the folders it was given, its mailbox, its archive. It does not trust a locator just because Hausteich sent it.
+- A Rinnsal is expected to be online while its process runs. If the process stops, its computer is off or it cannot reach Hausteich, it is offline: the dashboard shows that, and fetches for its sources report the original unavailable while the stored text remains searchable.
 
 ### 3.6 Writes and searches at the same time
 
@@ -96,18 +110,20 @@ Hausteich never opens a connection, not to a source and not to a Rinnsal. A Rinn
 
 ## 4. The Rinnsale
 
-Every Rinnsal runs on a timer or on demand, compares its source with the pond's list (3.4), delivers what is new or changed and removes what is gone. While it runs it can also hand out originals (3.5): the raw message, the file, the archived document. It holds the credentials for its source; Hausteich never does. A Rinnsal may be offline, for example on a laptop that is switched off.
+Every Rinnsal is a long-running process. It compares each of its sources with the pond's list (3.4), delivers what is new or changed and removes what is gone, and stays connected to hand out originals (3.5): the raw message, the file, the archived document. It holds the credentials for its sources; Hausteich never does. A Rinnsal is expected to be online while its process runs. It is offline when its process stops, its computer is off or it cannot reach Hausteich, for example on a laptop that is switched off; then only the stored text is available.
 
 Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts: they record what the first implementation must leave room for, without fixing every detail.
 
 ### 4.1 IMAP
 
-- One source per mailbox. Reads only; it never changes, moves or deletes a message.
+- One source per mailbox. A single IMAP Rinnsal process may register several mailboxes as several sources. Reads only; it never changes, moves or deletes a message.
 - Item id: stable across folder moves. Version: changes when the message's flags or folder change.
-- Text: the body, as plain text or HTML. Title: the subject. Author and recipients from the headers, container: the folder, thread: from the reference headers, locator: the message id, tags: the flags.
-- Attachments are listed with name, type and size.
-- Pictures that come with a message, attached or embedded, go through 4.5. A picture the message only links to is never loaded.
-- Every attachment that becomes an item, a picture or anything else, names its message as `parent` (3.2).
+- Text: the body, as plain text or HTML. Title: the subject. Author: from the headers, date: from the headers, container: the folder, locator: the message id, tags: the flags. Custom fields: `recipients` from the headers, `thread` from the reference headers, `attachments` with name, type and size.
+- Every attachment is listed in `fields.attachments`. Once the Docling conversion process and OCR process are in place (4.4, 4.5), supported attachments are also delivered as items of their own by default; each carries `role: "attachment"` and names the message as `parent` (3.2).
+  - A PDF or office file is delivered when Docling conversion succeeds (4.4); a text file is delivered as it is.
+  - A picture, attached or embedded, is delivered only when OCR recognises at least 15 words of text (4.5).
+  - Any other attachment stays in `fields.attachments` only. It may become supported later.
+- A picture the message only links to is never loaded.
 
 ### 4.2 Folders on a computer (later cut, outline)
 
@@ -115,7 +131,7 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 - It reads only the folders the owner lists. It never takes a whole home directory, and it skips hidden files and files that look like keys or credentials.
 - Item id: the path below the listed folder. Version: from size and modification time, or a hash. A moved file is a removed item and a new one.
 - Text: plain text, Markdown and HTML files as they are. Title: the file name, container: the directory, locator: computer and path.
-- PDF and office files go through the extraction service (4.4) and are delivered as Docling documents.
+- PDF and office files go through the Docling conversion process (4.4) and are delivered as Docling documents.
 - Picture files go through 4.5.
 
 ### 4.3 paperless-ngx (later cut, outline)
@@ -124,27 +140,27 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 - Item id: the archive's document id. Version: the document's modification time.
 - Text: the text the archive already extracted. Title: the document title, author: the correspondent, date: the document date, tags: the archive's tags, locator: the document's address in the archive.
 
-### 4.4 Extraction service (later cut, outline)
+### 4.4 Docling conversion process (later cut, outline)
 
-- Not a Rinnsal and not part of Hausteich: a service on the home server that takes a document and returns it as a Docling document. Candidate: docling-serve (STACK.md).
-- A Rinnsal that meets a PDF, an office file or a picture sends it there and delivers the result with the format `application/vnd.docling.document+json`. The Rinnsal for folders needs it; the Rinnsal for IMAP needs it for pictures and can use it for other attachments later.
-- The service also reads text in pictures (OCR): scanned pages, pictures inside a document, and picture files.
-- If the service is not reachable, the Rinnsal skips those files and delivers them on a later run.
+- **Docling conversion is a separate process**, not part of a Rinnsal or Hausteich: it runs on the home server, takes a document and returns a Docling document. Candidate: docling-serve (STACK.md).
+- A Rinnsal sends a PDF or office file there and delivers the result with the format `application/vnd.docling.document+json`. Text files are delivered as they are. Pictures go to the OCR process (4.5).
+- If the process is not reachable, the Rinnsal skips those files and delivers them on a later run.
 - The archive's documents do not need it: paperless-ngx has their text already.
 
 ### 4.5 Pictures (later cut, outline)
 
-- **No picture data in the pond.** A Docling document can carry its pictures as embedded data. A Rinnsal removes them before it delivers the document, or asks the service to leave them out. The pond holds text only.
-- **Text in a picture inside a document** is read by the extraction service and is part of that document's text. The original of the document, with its pictures, is fetched through the Rinnsal as for any item (3.5).
-- **A picture by itself** is a picture file in a folder, or a picture attached to or embedded in a mail. The Rinnsal sends it to the extraction service. If it contains text, it becomes an item of its own: its text is what was read, its `parent` is the mail it came with (required for every mail attachment, 3.2), and its original is the picture, which the Rinnsal hands out like any other original. A picture without text is not delivered.
+- **No picture data in the pond.** A Docling document can carry its pictures as embedded data. A Rinnsal removes them before it delivers the document. The Docling conversion process may also drop pictures it finds in a PDF. The pond holds text only.
+- **OCR is a separate process**, not part of a Rinnsal or Hausteich. A Rinnsal sends pictures to it and receives the recognised text. The Docling conversion process uses it for scanned pages and pictures inside documents.
+- **Text in a picture inside a document** is read by OCR and is part of that document's text. The original of the document, with its pictures, is fetched through the Rinnsal as for any item (3.5).
+- **A picture by itself** is a picture file in a folder, or a picture attached to or embedded in a mail. The Rinnsal sends it to the OCR process. If OCR recognises at least 15 words of text, it becomes an item of its own: its text is what was read, its `parent` is the mail it came with (required for every mail attachment, 3.2), and its original is the picture, which the Rinnsal hands out like any other original. A picture below that threshold is not delivered.
 - **Only what is there.** A Rinnsal uses the pictures a message or file contains. It never loads a picture from an address a mail links to.
 
 ## 5. Cutting and indexing
 
 - Hausteich cuts an item into chunks by its format. Chunking belongs to Hausteich; it uses RAGite's built-in cutters where they suffice. A small change to a built-in cutter is made in RAGite; a large change or a new cutter is made in Hausteich. RAGite's built-in chunk length, overlap and heading rules are not binding for Hausteich.
-- The title is context for every chunk of the item: a passage of a mail is found together with its subject. How that context is represented is open (section 9).
+- The title is context for every chunk of the item: a passage of a mail is found together with its subject. How that context is represented is open (section 10).
 - Embeddings are computed locally on the CPU. For the first cut the embedding model supports English, German, Spanish and Portuguese.
-- Author, recipients, date, container, thread and source are stored per item and usable as filters.
+- Source, author, date and container are usable as filters. Custom fields are stored and returned with the item.
 - The search and index core sits behind an internal boundary in Hausteich. RAGite is the first implementation; it can be replaced without changing the intake interface, the query interface or the MCP adapter.
 - How this maps onto RAGite, and what RAGite has to change, is in RAGITE.md and STACK.md.
 
@@ -168,7 +184,7 @@ How an AI uses the pond:
 }
 ```
 
-Answer: a list of hits, best first. Each hit has the chunk text, a score, and the item it belongs to: source, id, title, author, date, container, thread, parent, locator and privacy level. Several chunks of one item are returned as one hit with its best passages.
+Answer: a list of hits, best first. Each hit has the chunk text, a score, and the item it belongs to with all its metadata fields, common and custom: source, id, version, format, title, author, date, container, tags, privacy, role, parent, locator and custom fields. Whether several chunks of one item are returned as one hit with its best passages, how many passages, and how they are ordered is open (section 10).
 
 - A search needs no language model.
 - An application has its own token, for reading only.
@@ -193,18 +209,33 @@ A small separate process offers three tools and adds nothing of its own:
 - `get_item` calls 6.2 and returns the stored text.
 - `get_original` calls 6.3. When the original is not available it returns the stored text and says that it is not the original.
 
-## 7. Rules
+## 7. Admin UI and dashboard
+
+- Hausteich serves an owner-facing web UI on the local network. In the first cut it has no login. It is not a search UI: applications still query through the interface in section 6.
+- The UI shows pending Rinnsal registrations and lets the owner approve or deny them and edit the proposed source names and kinds.
+- The dashboard lists registered Rinnsale and their sources with:
+  - online or offline status and last seen;
+  - number of items and chunks per source;
+  - last item change per source;
+  - total SQLite file size;
+  - search traffic: number of searches and their latency, without storing query text;
+  - failed authentication attempts.
+- The owner can revoke a Rinnsal. Revoking deletes all sources it registered, all their items and chunks, and invalidates their tokens. The Rinnsal may register again.
+
+## 8. Rules
 
 - Hausteich never opens a connection: not to a source and not to a Rinnsal. Rinnsale and applications come to it.
-- A Rinnsal reads its source and never changes it. It hands out only what belongs to its own source.
+- A Rinnsal reads its sources and never changes them. It hands out only what belongs to one of its own sources.
 - Nothing in Hausteich or the MCP adapter sends data anywhere. An AI that uses the pond can read and has no tool that sends.
 - Embeddings are computed on the server.
 - Searches see committed data only and do not fail because a write is in progress (3.6).
 - The search and index core can be replaced without changing the HTTP interfaces (section 5).
+- All HTTP traffic uses TLS.
+- A Rinnsal is a long-running process. It registers, waits for approval, and exits if denied.
 
-## 8. Done when
+## 9. Done when
 
-The first cut is reached with the Rinnsal for IMAP alone, with message bodies; the other two follow on the same interface without changing it. For the first cut:
+The first cut is reached with the Rinnsal for IMAP alone, with message bodies; the other two follow on the same interface without changing it. Attachments are part of the IMAP Rinnsal design (4.1), but their delivery waits for the Docling conversion and OCR processes and is not part of the first-cut acceptance. For the first cut:
 
 - Everything from the mailbox is in the pond, and a second run delivers only what changed.
 - An item deleted or moved in the mailbox is gone or moved in the pond after the next run.
@@ -213,31 +244,38 @@ The first cut is reached with the Rinnsal for IMAP alone, with message bodies; t
 - Text in English, German, Spanish and Portuguese is searchable.
 - With the Rinnsal running, the original of a hit can be fetched; with the Rinnsal stopped, the same request says so and the stored text is still there.
 - Searches keep working while one or more Rinnsale write, and never show a half-updated item.
+- A new Rinnsal registers, appears as pending in the admin UI, is approved, receives its tokens and can deliver items. A denied Rinnsal exits. A revoked Rinnsal's sources and items are gone and its tokens stop working.
+- The dashboard shows online and offline Rinnsale, item counts, last changes and search traffic.
 
-For each later Rinnsal, the same points apply in the order of section 4. Once the extraction service is in place:
+For each later Rinnsal, the same points apply in the order of section 4. Once the Docling conversion process and OCR process are in place:
 
 - A PDF or office file in a listed folder is found by its content, and no picture data is in the pond.
-- A picture with text on it, in a folder or in a mail, is found by words that are on it, and the picture comes back as the original.
+- A picture with at least 15 words of recognised text, in a folder or in a mail, is found by words that are on it, and the picture comes back as the original.
 
-## 9. Open questions
+## 10. Open questions
 
 Decisions deferred from the first refinement pass:
 
 - Title context: how a chunk carries its item's title (for example as an outer heading path), what happens when an item has no title, and how it combines with a Docling document's own heading path.
 - Filters: which of `sources`, `kinds`, `author`, `after`, `before` and `container` must narrow before ranking, and their matching rules (equality, ranges, date format, time zone).
 - Results: how many passages of one item are returned as one hit, how they are ordered, how the item score is formed, and whether items are grouped by thread.
-- Docling: which docling-serve release and Docling schema version are pinned, whether RAGite rejects, accepts or warns on an unsupported version, and which side removes pictures.
+- Docling: which docling-serve release and Docling schema version are pinned, and whether RAGite rejects, accepts or warns on an unsupported version.
 - Chunking split: which RAGite built-in cutters Hausteich reuses and which it implements itself.
 - Model: which multilingual model is chosen, and how the vector distance cutoff is set for it.
 
 Existing open questions:
 
-- Transport inside the home network: plain HTTP with tokens, or TLS.
+- TLS certificate issuance and trust inside the home network.
+- Whether the admin UI gets a login later, and how.
+- How application tokens are created, stored and revoked.
+- Whether a single source can be revoked without revoking the whole Rinnsal.
+- What values an item's privacy level takes and how it later selects a language-model endpoint.
 - Whether the Rinnsal for IMAP sends HTML bodies as HTML or as extracted text, and what it does with quoted replies and signatures.
-- Whether the extraction service is docling-serve as it comes, and how long it takes per document on the home server.
-- Mail attachments other than pictures: when they are sent through the extraction service and become items of their own.
-- Pictures: how much recognised text makes a picture one "with text", the smallest picture worth sending (logos, icons and tracking pixels should be skipped), and which languages the text recognition is set up for.
-- How long text recognition takes on the home server when a mailbox holds many pictures.
+- Whether the Docling conversion process is docling-serve as it comes, and how long it takes per document on the home server.
+- Which attachment types beyond PDF, office, text and pictures become supported later.
+- Whether a more sophisticated relevance classifier replaces the 15-word picture rule later.
+- Pictures: which languages the OCR process is set up for.
+- How long OCR takes on the home server when a mailbox holds many pictures.
 - How long Hausteich waits for a Rinnsal before it reports an original as not available, and the largest original it passes on.
 - What the MCP adapter does with an original that is not text, such as a PDF.
 - How the Rinnsal for folders recognises files it must not deliver, beyond hidden files.
