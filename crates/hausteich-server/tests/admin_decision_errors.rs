@@ -30,9 +30,15 @@ async fn decision_error_renders_the_dashboard_with_context() {
         )
         .await
         .expect("request completes");
-    assert_eq!(missing.status, 200, "decision errors render the dashboard page");
+    assert_eq!(
+        missing.status, 200,
+        "decision errors render the dashboard page"
+    );
     let html = missing.text();
-    assert!(html.contains("<h1>Hausteich Admin</h1>"), "dashboard is rendered");
+    assert!(
+        html.contains("<h1>Hausteich Admin</h1>"),
+        "dashboard is rendered"
+    );
     assert!(
         html.contains("registration not found"),
         "error message is shown in place"
@@ -72,9 +78,15 @@ async fn decision_error_renders_the_dashboard_with_context() {
         )
         .await
         .expect("request completes");
-    assert_eq!(approve_again.status, 200, "decision errors render the dashboard page");
+    assert_eq!(
+        approve_again.status, 200,
+        "decision errors render the dashboard page"
+    );
     let html = approve_again.text();
-    assert!(html.contains("<h1>Hausteich Admin</h1>"), "dashboard is rendered");
+    assert!(
+        html.contains("<h1>Hausteich Admin</h1>"),
+        "dashboard is rendered"
+    );
     assert!(
         html.contains("registration is not pending"),
         "error message is shown in place"
