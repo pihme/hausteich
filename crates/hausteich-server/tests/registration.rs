@@ -461,7 +461,14 @@ async fn tc_09_tc_87_denied_rinnsal_exits_and_cannot_be_approved_later() {
         )
         .await
         .expect("request completes");
-    assert_eq!(approve_later.status, 409);
+    assert_eq!(
+        approve_later.status, 200,
+        "decision errors render the dashboard"
+    );
+    assert!(
+        approve_later.text().contains("registration is not pending"),
+        "error message is shown in place"
+    );
 }
 
 // TC-6: polling requires the registration secret; wrong or missing secrets get 401.

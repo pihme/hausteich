@@ -16,6 +16,10 @@ use crate::AppState;
 const KINDS: [&str; 3] = ["mail", "file", "document"];
 
 pub(super) async fn index(State(state): State<AppState>) -> Response {
+    render_admin_page(&state, None).await
+}
+
+async fn render_admin_page(state: &AppState, error: Option<&str>) -> Response {
     let storage = state.storage.clone();
     let result = tokio::task::spawn_blocking(move || {
         let pending = storage.pending_registrations()?;
@@ -25,7 +29,7 @@ pub(super) async fn index(State(state): State<AppState>) -> Response {
     .await;
     match result {
         Ok(Ok((pending, dashboard))) => {
-            Html(render_page(&pending, &dashboard, &state.fingerprint)).into_response()
+            Html(render_page(&pending, &dashboard, &state.fingerprint, error)).into_response()
         }
         Ok(Err(err)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -100,12 +104,14 @@ pub(super) async fn decide(
             }
             Redirect::to("/").into_response()
         }
-        Ok(Err(err)) => storage_error_response(err),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("could not update registration: {err}"),
-        )
-            .into_response(),
+        Ok(Err(err)) => {
+            let message = storage_error_message(&err);
+            render_admin_page(&state, Some(message.as_str())).await
+        }
+        Err(err) => {
+            let message = format!("could not update registration: {err}");
+            render_admin_page(&state, Some(message.as_str())).await
+        }
     }
 }
 
@@ -185,26 +191,29 @@ fn parse_edits(fields: &BTreeMap<String, String>) -> Result<Vec<SourceEdit>, Str
     Ok(edits)
 }
 
-fn storage_error_response(err: StorageError) -> Response {
+fn storage_error_message(err: &StorageError) -> String {
     match err {
-        StorageError::NotFound => (StatusCode::NOT_FOUND, "registration not found").into_response(),
-        StorageError::Conflict => {
-            (StatusCode::CONFLICT, "registration is not pending").into_response()
-        }
-        StorageError::Validation(message) => {
-            (StatusCode::UNPROCESSABLE_ENTITY, message).into_response()
-        }
+        StorageError::NotFound => "registration not found".to_string(),
+        StorageError::Conflict => "registration is not pending".to_string(),
+        StorageError::Validation(message) => message.clone(),
+        StorageError::Busy => "database is busy; retry later".to_string(),
+        other => format!("could not update registration: {other}"),
+    }
+}
+
+fn storage_error_response(err: StorageError) -> Response {
+    let message = storage_error_message(&err);
+    match err {
+        StorageError::NotFound => (StatusCode::NOT_FOUND, message).into_response(),
+        StorageError::Conflict => (StatusCode::CONFLICT, message).into_response(),
+        StorageError::Validation(_) => (StatusCode::UNPROCESSABLE_ENTITY, message).into_response(),
         StorageError::Busy => (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, "1")],
-            "database is busy; retry later",
+            message,
         )
             .into_response(),
-        other => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("could not update registration: {other}"),
-        )
-            .into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
     }
 }
 
@@ -212,11 +221,21 @@ fn render_page(
     pending: &[PendingRegistration],
     dashboard: &DashboardData,
     fingerprint: &str,
+    error: Option<&str>,
 ) -> String {
     let mut html = String::new();
     html.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     html.push_str("<title>Hausteich Admin</title>\n</head>\n<body>\n");
     html.push_str("<h1>Hausteich Admin</h1>\n");
+    if let Some(message) = error {
+        html.push_str("<section id=\"decision-error\" class=\"error\">\n");
+        html.push_str("<h2>Action could not be completed</h2>\n");
+        html.push_str("<p><strong>");
+        html.push_str(&escape_html(message));
+        html.push_str("</strong></p>\n");
+        html.push_str("<p><a href=\"/\">Back to the dashboard</a></p>\n");
+        html.push_str("</section>\n");
+    }
     html.push_str("<section id=\"certificate\">\n<h2>Certificate fingerprint (SHA-256)</h2>\n");
     html.push_str("<p><code>");
     html.push_str(&escape_html(&colon_fingerprint(fingerprint)));
