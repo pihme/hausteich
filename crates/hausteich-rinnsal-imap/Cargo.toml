@@ -19,4 +19,5 @@ webpki-roots.workspace = true
 
 [dev-dependencies]
 hausteich-server = { path = "../hausteich-server" }
+rusqlite.workspace = true
 tempfile = "3"

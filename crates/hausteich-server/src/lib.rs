@@ -4,7 +4,9 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post, put};
 use axum::Router;
 use tokio::net::{TcpListener, TcpStream};
@@ -16,12 +18,36 @@ use tokio_rustls::TlsAcceptor;
 mod admin;
 mod api;
 mod date;
+mod fetch;
 mod search;
 mod storage;
 mod tls;
 
+use fetch::FetchBroker;
 use search::RagiteSearchCore;
 use storage::Storage;
+
+/// Default time an application waits for the Rinnsal to deliver an original.
+pub const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default maximum original size passed through by the server.
+pub const DEFAULT_MAX_ORIGINAL_BYTES: usize = 50 * 1024 * 1024;
+
+/// Fetch path limits, configurable for tests while defaulting to 10 seconds
+/// and 50 MB.
+#[derive(Debug, Clone)]
+pub struct FetchConfig {
+    pub timeout: Duration,
+    pub max_original_bytes: usize,
+}
+
+impl Default for FetchConfig {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_FETCH_TIMEOUT,
+            max_original_bytes: DEFAULT_MAX_ORIGINAL_BYTES,
+        }
+    }
+}
 
 /// Configuration for starting the Hausteich server.
 #[derive(Debug, Clone)]
@@ -34,6 +60,7 @@ pub struct ServerConfig {
 #[derive(Clone)]
 pub struct AppState {
     storage: Arc<Storage>,
+    fetches: Arc<FetchBroker>,
     fingerprint: String,
 }
 
@@ -95,15 +122,29 @@ pub enum ServerError {
     Io(#[from] io::Error),
 }
 
-/// Starts the HTTPS server and returns a handle to its address, fingerprint and shutdown.
+/// Starts the HTTPS server with the default fetch timeout and size limit.
 pub async fn start_server(config: ServerConfig) -> Result<RunningServer, ServerError> {
+    start_server_with_fetch_config(config, FetchConfig::default()).await
+}
+
+/// Starts the HTTPS server with explicit fetch path limits.
+pub async fn start_server_with_fetch_config(
+    config: ServerConfig,
+    fetch_config: FetchConfig,
+) -> Result<RunningServer, ServerError> {
     let identity = tls::TlsIdentity::load_or_generate(&config.data_dir)?;
     let search: Arc<dyn search::SearchCore> =
         Arc::new(RagiteSearchCore::new().map_err(storage::StorageError::from)?);
     let storage = Arc::new(Storage::open(&config.data_dir, search)?);
+    let fetches = Arc::new(FetchBroker::new(
+        Arc::clone(&storage),
+        fetch_config.timeout,
+        fetch_config.max_original_bytes,
+    ));
     let fingerprint = identity.fingerprint.clone();
     let state = AppState {
         storage,
+        fetches,
         fingerprint: fingerprint.clone(),
     };
     let app = router(state);
@@ -149,6 +190,15 @@ fn router(state: AppState) -> Router {
             put(api::put_item)
                 .get(api::get_item)
                 .delete(api::delete_item),
+        )
+        .route(
+            "/v1/sources/{source}/items/{id}/original",
+            get(api::get_original),
+        )
+        .route("/v1/sources/{source}/fetches", get(api::get_fetches))
+        .route(
+            "/v1/sources/{source}/fetches/{fetch}",
+            put(api::put_fetch).layer(DefaultBodyLimit::disable()),
         )
         .route("/v1/search", post(api::search))
         .with_state(state)

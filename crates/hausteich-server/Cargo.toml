@@ -9,6 +9,7 @@ publish.workspace = true
 axum.workspace = true
 base64.workspace = true
 form_urlencoded.workspace = true
+futures-util.workspace = true
 getrandom.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

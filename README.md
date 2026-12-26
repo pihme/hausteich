@@ -2,7 +2,7 @@
 
 Working title. A private store for one household's own data, the small counterpart of a data lake: the pond by the house. Part of [Doce Lar](https://github.com/pihme/doce-lar).
 
-Status: the tracer bullet is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, item intake with chunking/indexing, versioned replacement, deletion with parent cascade, paged item listing, item reads, search and SQLite storage. The IMAP Rinnsal registers one or more mailboxes as sources and performs incremental sync of message bodies and metadata (attachments are listed in `fields.attachments` only): it compares each mailbox with the pond's paged item list, delivers only new or changed messages, updates moved messages in place and removes messages that disappeared. Originals, revocation, attachment conversion, the folder and paperless-ngx Rinnsale and the MCP adapter follow in later issues.
+Status: the tracer bullet is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, item intake with chunking/indexing, versioned replacement, deletion with parent cascade, paged item listing, item reads, search, SQLite storage and the original fetch path. The IMAP Rinnsal registers one or more mailboxes as sources, performs incremental sync of message bodies and metadata (attachments are listed in `fields.attachments` only), and while it runs holds a fetch long-poll open for each source so it can return the raw message read-only. It compares each mailbox with the pond's paged item list, delivers only new or changed messages, updates moved messages in place and removes messages that disappeared. Revocation, attachment conversion, the folder and paperless-ngx Rinnsale and the MCP adapter follow in later issues.
 
 ## What it is
 
@@ -29,8 +29,8 @@ The server and Rinnsale are Rust. The toolchain and build/test environment is th
 The workspace under `crates/` has:
 
 - `crates/hausteich-server` — the HTTPS server, admin UI and SQLite storage.
-- `crates/hausteich-client` — the pinned HTTPS client used by Rinnsale and tests (SHA-256 certificate pinning, registration polling, item delivery, paged item listing and deletion).
-- `crates/hausteich-rinnsal-imap` — the long-running IMAP Rinnsal binary. It proposes its mailboxes as sources, polls for approval, stores source tokens locally, reads configured IMAP folders read-only and delivers message bodies and metadata to Hausteich.
+- `crates/hausteich-client` — the pinned HTTPS client used by Rinnsale and tests (SHA-256 certificate pinning, registration polling, item delivery, paged item listing, deletion and original fetch long-poll/delivery/error protocol).
+- `crates/hausteich-rinnsal-imap` — the long-running IMAP Rinnsal binary. It proposes its mailboxes as sources, polls for approval, stores source tokens locally, reads configured IMAP folders read-only, delivers message bodies and metadata to Hausteich, and holds the per-source fetch long-poll while running to hand out raw messages as `message/rfc822`.
 
 Later crates for the folder and paperless-ngx Rinnsale and the MCP adapter are added under `crates/` as separate binaries/crates.
 
@@ -95,7 +95,7 @@ Every sync reads configured folders with `EXAMINE` and fetches messages with `BO
 - subject as `title`, From as `author`, Date as ISO-8601 UTC `date`, folder as `container`, Message-ID as `locator`, IMAP flags as `tags`;
 - `fields.recipients`, `fields.thread` (from `References`/`In-Reply-To`) and `fields.attachments` (`name`, `media_type`, `size`). Attachments are listed in the manifest only in this cut.
 
-The process stays running and repeats the incremental sync on `sync_interval_secs`; pass `--once` to run one sync pass and exit. CLI options can override the config: `--server-url`, `--fingerprint`, `--name`, `--state-file`, `--poll-interval-ms`, `--sync-interval-secs` and `--once`. Failed IMAP logins and rejected/revoked source tokens fail with clear errors without printing passwords or tokens.
+The process stays running, repeats the incremental sync on `sync_interval_secs` and concurrently holds `GET /v1/sources/{source}/fetches` open for every approved source. When a fetch task arrives it scans only its own configured mailbox and folders read-only (`EXAMINE` and `BODY.PEEK[]`), matches the item by recomputing its external id from the message rather than following the locator, and delivers the exact raw message as `message/rfc822`. Missing messages are reported gone; messages above the 50 MB limit are reported too large. If the connection drops it retries while the process runs; stopping the process closes the call and makes the source offline. Pass `--once` to run one sync pass and exit (no fetch service). CLI options can override the config: `--server-url`, `--fingerprint`, `--name`, `--state-file`, `--poll-interval-ms`, `--sync-interval-secs` and `--once`. Failed IMAP logins and rejected/revoked source tokens fail with clear errors without printing passwords or tokens.
 
 Implemented HTTPS endpoints:
 
@@ -103,12 +103,26 @@ Implemented HTTPS endpoints:
 - `GET /v1/registrations/{registration}` with `Authorization: Bearer <secret>` — answers `pending`, `approved` (with sources and source tokens) or `denied`.
 - `PUT /v1/sources/{source}/items/{id}` with `Authorization: Bearer <source token>` — deliver an item with common fields and custom `fields` (201 for a new id, 200 for the same version or a replacement). A new version replaces the stored text, all common and custom fields and chunks as a whole, keeping the same doc id. Attachments require a held `parent`.
 - `GET /v1/sources/{source}/items/{id}` — read the stored text and all fields of one item.
+- `GET /v1/sources/{source}/items/{id}/original` — read-open original fetch (no token). With the source's Rinnsal online, waits for its answer (default 10 seconds) and returns `200` with the raw original bytes and the delivered media type; originals up to 50 MB pass through and larger ones return `413` with a clear error. Offline or no answer within the timeout returns `503 Service Unavailable` with `Retry-After: 30` and no content; a reported gone original returns `410 Gone` with no content. It never falls back to stored text and Hausteich never stores or caches originals.
+- `GET /v1/sources/{source}/fetches` with `Authorization: Bearer <source token>` — long-poll held open by the source's Rinnsal. While open the source is online; when it ends or the connection drops the source is offline (persisted with last seen for the dashboard). When an application asks for an original the call answers `200 application/json` with `{"fetch_id": "...", "id": "<external id>", "locator": "<stored locator or null>"}` and ends.
+- `PUT /v1/sources/{source}/fetches/{fetch}` with `Authorization: Bearer <source token>` — answers one fetch from that same source. The fetch id must belong to the path source; another source's token or fetch id is rejected (`403`/`404`). See the wire format below; answers `204` on success.
 - `DELETE /v1/sources/{source}/items/{id}` with `Authorization: Bearer <source token>` — remove the item, its chunks and the items that name it as `parent` (descendants); answers `204`, also for an unknown id.
 - `GET /v1/sources/{source}/items?after={id}&limit={n}` — paged item list in id order; answers `{"items": [{"id": "...", "version": "..."}]}`. `after` is exclusive by id; `limit` is 1 to 1000 and defaults to 100. Invalid limits answer `422`, an unknown source `404`.
 - `POST /v1/search` — search with `query`, `filters` (`sources`, `kinds`, `author`, `after`, `before`, `container`) and `limit`; answers `{"hits": [...]}` with one grouped hit per item, up to three best passages, item score equal to best chunk score and all item metadata fields.
 - `GET /v1/tls-fingerprint` — the certificate SHA-256 fingerprint (also shown in the admin UI).
 - `GET /` — admin UI: pending registrations, edit proposed source names and kinds, save, approve or deny.
 - `POST /admin/registrations/{registration}` — admin form action endpoint (`action=save|approve|deny`).
+
+### Original fetch wire format
+
+`GET /v1/sources/{source}/fetches` is held open with the source token. It answers JSON with the fetch id, the item's external id and the stored locator (which may be `null`), then ends so the Rinnsal reconnects with a new long-poll after handling the task.
+
+For `PUT /v1/sources/{source}/fetches/{fetch}`:
+
+- **Original bytes:** send the raw bytes as the request body with the original's media type in `Content-Type` (for IMAP messages, `message/rfc822`). The media type is returned unchanged on the original GET.
+- **Gone / too large result:** send `Content-Type: application/vnd.hausteich.fetch-result+json` and a JSON body `{"status":"gone"}` or `{"status":"too_large","size":<bytes>}`. The server answers `410` or `413` to the waiting application; `PUT` itself still answers `204`.
+
+The server also refuses original bodies above its configured limit with `413` and resolves the waiting original request with `413`. It never writes original bytes to SQLite. The library defaults are 10 seconds and 50 MB (`DEFAULT_FETCH_TIMEOUT`, `DEFAULT_MAX_ORIGINAL_BYTES`); tests can configure them with `FetchConfig` and `start_server_with_fetch_config`.
 
 The search and index core sits behind Hausteich's internal boundary in `crates/hausteich-server/src/search`. Its RAGite adapter (`search/ragite.rs`) uses the RAGite Rust library, pinned to RAGite commit `eb49842e94b70413cdccb981973172065fec1fb6`: RAGite's built-in cutters cut the four accepted formats, `ragite::Context::prepare` adds the item title as the outermost heading-path entry, and the built-in `potion-multilingual-128M` model from `ragite-models` computes embeddings locally on the CPU. The RAGite table stores the model descriptor (technical id, dimension 256 and cosine cutoff 1.0) in SQLite, and grouped hybrid search uses RAGite's candidate filter for the six Hausteich pre-filters. Hausteich owns SQLite and its transactions; RAGite never opens a database or commits.
 
