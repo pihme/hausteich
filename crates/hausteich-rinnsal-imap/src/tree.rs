@@ -68,13 +68,6 @@ impl AddressTree {
         self.by_item.is_empty()
     }
 
-    /// Iterates over every item id and its address.
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &ItemAddress)> {
-        self.by_item
-            .iter()
-            .map(|(item_id, address)| (item_id.as_str(), address))
-    }
-
     /// Replaces the whole tree with one snapshot: every item's address plus the
     /// examined folders and their UIDVALIDITY values.
     pub fn replace_all<I>(&mut self, items: I, folders: HashMap<String, Option<String>>)

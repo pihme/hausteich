@@ -21,6 +21,10 @@ pub const MAX_ORIGINAL_BYTES: usize = 50 * 1024 * 1024;
 /// holds content only; the address tree stays ID-only.
 pub const CONTENT_CACHE_CAPACITY: usize = 64;
 
+/// Bound on the total bytes the content cache holds, so memory stays bounded
+/// regardless of how large individual bodies are.
+pub const CONTENT_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
 /// Outcome of ensuring the Rinnsal is registered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistrationDecision {
@@ -220,7 +224,10 @@ impl Rinnsal {
             config,
             client,
             tree: Arc::new(Mutex::new(AddressTree::new())),
-            cache: Arc::new(Mutex::new(ContentCache::new(CONTENT_CACHE_CAPACITY))),
+            cache: Arc::new(Mutex::new(ContentCache::new(
+                CONTENT_CACHE_CAPACITY,
+                CONTENT_CACHE_MAX_BYTES,
+            ))),
         })
     }
 
@@ -431,25 +438,63 @@ impl Rinnsal {
         }
     }
 
-    /// Serves one original: from the LRU cache when present, otherwise from the
-    /// mailbox, caching the freshly read body. Content lives only in the cache;
-    /// the address tree stays ID-only.
+    /// Serves one original: from the LRU cache when the address tree still
+    /// points at the same (folder, uid), otherwise from the mailbox, caching
+    /// the freshly read body. Content lives only in the cache; the address tree
+    /// stays ID-only.
     async fn original_for(
         &self,
         mailbox: &MailboxConfig,
         item_id: &str,
         locator: Option<&str>,
     ) -> Result<Option<Arc<Vec<u8>>>, RinnsalError> {
-        if let Some(cached) = self.cache.lock().expect("content cache lock").get(item_id) {
-            return Ok(Some(cached));
+        // The address tree is the cache's validity token: a cached body is
+        // served only while the item is still at the same address. If the item
+        // left the tree or moved, the stale cache entry is dropped and the O(1)
+        // fetch (with its UIDVALIDITY check and Message-ID fallback) runs.
+        let address = self
+            .tree
+            .lock()
+            .expect("address tree lock")
+            .get(item_id)
+            .cloned();
+        {
+            let mut cache = self.cache.lock().expect("content cache lock");
+            let cached = cache.cached_address(item_id);
+            let cache_valid = match (&address, &cached) {
+                (Some(addr), Some((folder, uid))) => addr.folder == *folder && addr.uid == *uid,
+                _ => false,
+            };
+            if cache_valid {
+                if let Some(body) = cache.get(item_id) {
+                    return Ok(Some(body));
+                }
+            } else if cached.is_some() {
+                cache.invalidate(item_id);
+            }
         }
+
         let fetched = self.locate_original(mailbox, item_id, locator).await?;
         Ok(fetched.map(|bytes| {
             let shared = Arc::new(bytes);
-            self.cache
-                .lock()
-                .expect("content cache lock")
-                .insert(item_id.to_string(), Arc::clone(&shared));
+            // Only bodies that are actually served (within the size limit) are
+            // cached, so an oversized original is never retained.
+            if shared.len() <= MAX_ORIGINAL_BYTES {
+                if let Some(address) = self
+                    .tree
+                    .lock()
+                    .expect("address tree lock")
+                    .get(item_id)
+                    .cloned()
+                {
+                    self.cache.lock().expect("content cache lock").insert(
+                        item_id.to_string(),
+                        address.folder,
+                        address.uid,
+                        Arc::clone(&shared),
+                    );
+                }
+            }
             shared
         }))
     }
@@ -704,14 +749,8 @@ impl Rinnsal {
         }
 
         // Record addresses only (no content) for the O(1) original fetch path.
-        // A cached body is valid only while its tree node is unchanged, so any
-        // node that moved or vanished invalidates the cache entry for that item.
-        let previous: Vec<(String, ItemAddress)> = {
-            let tree = self.tree.lock().expect("address tree lock");
-            tree.iter()
-                .map(|(item_id, address)| (item_id.to_string(), address.clone()))
-                .collect()
-        };
+        // Cached bodies are validated against this tree at fetch time, so no
+        // cache invalidation is needed here.
         {
             let items = snapshot.iter().map(|(item_id, parsed)| {
                 let uid = uid_by_item
@@ -730,19 +769,6 @@ impl Rinnsal {
                 .lock()
                 .expect("address tree lock")
                 .replace_all(items, folder_uidvalidity);
-        }
-        {
-            let tree = self.tree.lock().expect("address tree lock");
-            let mut cache = self.cache.lock().expect("content cache lock");
-            for (item_id, previous_address) in previous {
-                let stale = match tree.get(&item_id) {
-                    None => true,
-                    Some(current) => current != &previous_address,
-                };
-                if stale {
-                    cache.invalidate(&item_id);
-                }
-            }
         }
 
         let pond_items =

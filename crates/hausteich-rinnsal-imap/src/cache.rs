@@ -1,28 +1,42 @@
 //! Bounded LRU cache of original message bodies, keyed by item id.
 //!
 //! The address tree stores only where items live; message content lives here,
-//! in a small LRU cache bounded by entry count. A repeated fetch of the same
-//! original is served from this cache without re-reading the mailbox.
+//! in a small LRU cache bounded by both entry count and total bytes. A repeated
+//! fetch of the same original is served from this cache without re-reading the
+//! mailbox. Each entry records the (folder, uid) it was stored under, so the
+//! caller can validate it against the address tree before serving it.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
+/// One cached body plus the address it was fetched from.
+#[derive(Debug, Clone)]
+struct CacheEntry {
+    folder: String,
+    uid: u64,
+    body: Arc<Vec<u8>>,
+}
+
 /// A bounded LRU cache of original bodies keyed by item id.
 #[derive(Debug, Clone)]
 pub struct ContentCache {
-    entries: HashMap<String, Arc<Vec<u8>>>,
+    entries: HashMap<String, CacheEntry>,
     order: VecDeque<String>,
-    capacity: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
 }
 
 impl ContentCache {
     /// An empty cache that evicts the least-recently-used entry beyond
-    /// `capacity` entries.
-    pub fn new(capacity: usize) -> Self {
+    /// `max_entries` entries or `max_bytes` bytes in total.
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
-            capacity,
+            max_entries,
+            max_bytes,
+            total_bytes: 0,
         }
     }
 
@@ -35,28 +49,60 @@ impl ContentCache {
             self.order.remove(position);
         }
         self.order.push_back(key.to_string());
-        self.entries.get(key).cloned()
+        self.entries.get(key).map(|entry| Arc::clone(&entry.body))
     }
 
-    /// Inserts a body, evicting the least-recently-used entry when full.
-    pub fn insert(&mut self, key: String, value: Arc<Vec<u8>>) {
-        if self.capacity == 0 {
+    /// The (folder, uid) a cached body was stored under, or `None` if the key
+    /// is not cached. Does not touch recency.
+    pub fn cached_address(&self, key: &str) -> Option<(String, u64)> {
+        self.entries
+            .get(key)
+            .map(|entry| (entry.folder.clone(), entry.uid))
+    }
+
+    /// Inserts a body under its address, evicting least-recently-used entries
+    /// until it fits within both bounds. A body larger than the byte bound on
+    /// its own is never cached.
+    pub fn insert(&mut self, key: String, folder: String, uid: u64, body: Arc<Vec<u8>>) {
+        if self.max_entries == 0 || body.len() > self.max_bytes {
             return;
         }
-        if self.entries.contains_key(&key) {
-            self.entries.insert(key.clone(), value);
+        if let Some(existing) = self.entries.get(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(existing.body.len());
+            self.entries.insert(
+                key.clone(),
+                CacheEntry {
+                    folder,
+                    uid,
+                    body: Arc::clone(&body),
+                },
+            );
+            self.total_bytes += body.len();
             if let Some(position) = self.order.iter().position(|entry| *entry == key) {
                 self.order.remove(position);
             }
             self.order.push_back(key);
             return;
         }
-        if self.entries.len() >= self.capacity {
-            if let Some(evicted) = self.order.pop_front() {
-                self.entries.remove(&evicted);
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes + body.len() > self.max_bytes
+        {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&evicted) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.body.len());
             }
         }
-        self.entries.insert(key.clone(), value);
+        self.entries.insert(
+            key.clone(),
+            CacheEntry {
+                folder,
+                uid,
+                body: Arc::clone(&body),
+            },
+        );
+        self.total_bytes += body.len();
         self.order.push_back(key);
     }
 
@@ -65,9 +111,21 @@ impl ContentCache {
         self.entries.len()
     }
 
+    /// Whether the cache holds no bodies.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Total bytes of cached bodies.
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
     /// Drops a cached body, if present.
     pub fn invalidate(&mut self, key: &str) {
-        self.entries.remove(key);
+        if let Some(entry) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.body.len());
+        }
         if let Some(position) = self.order.iter().position(|entry| entry == key) {
             self.order.remove(position);
         }
@@ -84,16 +142,16 @@ mod tests {
 
     #[test]
     fn get_returns_most_recently_used_and_marks_recency() {
-        let mut cache = ContentCache::new(2);
-        cache.insert("a".to_string(), cached("one"));
-        cache.insert("b".to_string(), cached("two"));
+        let mut cache = ContentCache::new(2, 1024);
+        cache.insert("a".to_string(), "INBOX".to_string(), 1, cached("one"));
+        cache.insert("b".to_string(), "INBOX".to_string(), 2, cached("two"));
 
         // Touching "a" makes "b" the least-recently-used.
         assert_eq!(
             cache.get("a").as_deref().map(Vec::as_slice),
             Some(b"one".as_slice())
         );
-        cache.insert("c".to_string(), cached("three"));
+        cache.insert("c".to_string(), "INBOX".to_string(), 3, cached("three"));
 
         assert_eq!(
             cache.get("a").as_deref().map(Vec::as_slice),
@@ -108,10 +166,22 @@ mod tests {
     }
 
     #[test]
+    fn cached_address_records_the_address_without_touching_recency() {
+        let mut cache = ContentCache::new(2, 1024);
+        cache.insert("a".to_string(), "INBOX".to_string(), 1, cached("one"));
+        cache.insert("b".to_string(), "Archive".to_string(), 9, cached("two"));
+
+        assert_eq!(cache.cached_address("a"), Some(("INBOX".to_string(), 1)));
+        assert_eq!(cache.cached_address("b"), Some(("Archive".to_string(), 9)));
+        assert_eq!(cache.cached_address("missing"), None);
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
     fn reinserting_an_existing_key_does_not_grow_the_cache() {
-        let mut cache = ContentCache::new(1);
-        cache.insert("a".to_string(), cached("one"));
-        cache.insert("a".to_string(), cached("two"));
+        let mut cache = ContentCache::new(1, 1024);
+        cache.insert("a".to_string(), "INBOX".to_string(), 1, cached("one"));
+        cache.insert("a".to_string(), "INBOX".to_string(), 1, cached("two"));
         assert_eq!(cache.len(), 1);
         assert_eq!(
             cache.get("a").as_deref().map(Vec::as_slice),
@@ -120,10 +190,46 @@ mod tests {
     }
 
     #[test]
-    fn zero_capacity_caches_nothing() {
-        let mut cache = ContentCache::new(0);
-        cache.insert("a".to_string(), cached("one"));
+    fn byte_bound_evicts_entries_even_when_the_count_bound_is_not_reached() {
+        // Two entries whose bodies together exceed the byte bound: the first
+        // inserted entry is evicted when the second arrives.
+        let mut cache = ContentCache::new(10, 8);
+        cache.insert("a".to_string(), "INBOX".to_string(), 1, cached("12345"));
+        cache.insert("b".to_string(), "INBOX".to_string(), 2, cached("67890"));
+
+        assert_eq!(cache.len(), 1);
+        assert!(cache.total_bytes() <= 8, "byte bound is respected");
+        assert_eq!(cache.get("a"), None, "least-recently-used entry is evicted");
+        assert_eq!(
+            cache.get("b").as_deref().map(Vec::as_slice),
+            Some(b"67890".as_slice())
+        );
+    }
+
+    #[test]
+    fn a_body_larger_than_the_byte_bound_is_never_cached() {
+        let mut cache = ContentCache::new(10, 4);
+        cache.insert("a".to_string(), "INBOX".to_string(), 1, cached("12345"));
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.get("a"), None);
+    }
+
+    #[test]
+    fn zero_capacity_caches_nothing() {
+        let mut cache = ContentCache::new(0, 1024);
+        cache.insert("a".to_string(), "INBOX".to_string(), 1, cached("one"));
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
+        assert_eq!(cache.get("a"), None);
+    }
+
+    #[test]
+    fn invalidate_releases_bytes() {
+        let mut cache = ContentCache::new(10, 1024);
+        cache.insert("a".to_string(), "INBOX".to_string(), 1, cached("one"));
+        assert_eq!(cache.total_bytes(), 3);
+        cache.invalidate("a");
+        assert_eq!(cache.total_bytes(), 0);
+        assert!(cache.is_empty());
     }
 }

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -52,6 +53,7 @@ struct MockState {
     mailboxes: Mutex<BTreeMap<String, Vec<MockMessage>>>,
     uidvalidity: Mutex<BTreeMap<String, u32>>,
     commands: Mutex<Vec<String>>,
+    active_connections: AtomicUsize,
     username: String,
     password: String,
 }
@@ -93,6 +95,7 @@ impl MockImapServer {
             mailboxes: Mutex::new(mailboxes),
             uidvalidity: Mutex::new(uidvalidity),
             commands: Mutex::new(Vec::new()),
+            active_connections: AtomicUsize::new(0),
             username: username.to_string(),
             password: password.to_string(),
         });
@@ -100,8 +103,10 @@ impl MockImapServer {
         let handle = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let state = Arc::clone(&state_for_task);
+                state.active_connections.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
-                    let _ = serve_connection(stream, state).await;
+                    let _ = serve_connection(stream, Arc::clone(&state)).await;
+                    state.active_connections.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
@@ -118,6 +123,15 @@ impl MockImapServer {
 
     pub fn commands(&self) -> Vec<String> {
         self.state.commands.lock().expect("commands lock").clone()
+    }
+
+    /// Waits until every accepted connection has finished serving, so all of
+    /// its commands are recorded. Use this before snapshotting `commands()` to
+    /// avoid racing the asynchronous command recording.
+    pub async fn wait_idle(&self) {
+        while self.state.active_connections.load(Ordering::SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     /// Replaces the messages in an existing mock mailbox between sync runs.

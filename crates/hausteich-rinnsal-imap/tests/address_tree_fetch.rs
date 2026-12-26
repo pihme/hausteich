@@ -184,6 +184,7 @@ async fn original_fetch_is_o1_and_does_not_rescan_the_folder() {
     });
     wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
 
+    imap.wait_idle().await;
     let before = imap.commands().len();
     let response = ts
         .client
@@ -192,6 +193,7 @@ async fn original_fetch_is_o1_and_does_not_rescan_the_folder() {
         .expect("original request completes");
     assert_eq!(response.status, 200, "body: {}", response.text());
     assert_eq!(response.body, second, "exact raw message bytes");
+    imap.wait_idle().await;
 
     let delta: Vec<String> = commands_since(&imap, before)
         .into_iter()
@@ -254,6 +256,7 @@ async fn repeated_original_is_served_from_cache_without_refetch() {
     assert_eq!(first.status, 200);
     assert_eq!(first.body, raw);
     wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    imap.wait_idle().await;
     let fetches_after_first = imap
         .commands()
         .iter()
@@ -267,6 +270,7 @@ async fn repeated_original_is_served_from_cache_without_refetch() {
         .expect("second fetch");
     assert_eq!(second.status, 200);
     assert_eq!(second.body, raw);
+    imap.wait_idle().await;
 
     let fetches_after_second = imap
         .commands()
@@ -319,6 +323,7 @@ async fn stale_tree_entry_uses_message_id_fallback_not_a_full_rescan() {
     });
     wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
 
+    imap.wait_idle().await;
     let before = imap.commands().len();
     let response = ts
         .client
@@ -326,6 +331,7 @@ async fn stale_tree_entry_uses_message_id_fallback_not_a_full_rescan() {
         .await
         .expect("stale fetch completes");
     assert_eq!(response.status, 410, "body: {}", response.text());
+    imap.wait_idle().await;
 
     let delta: Vec<String> = commands_since(&imap, before)
         .into_iter()
@@ -374,6 +380,7 @@ async fn uidvalidity_change_rebuilds_the_folder_subtree_and_still_serves() {
     });
     wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
 
+    imap.wait_idle().await;
     let before = imap.commands().len();
     let response = ts
         .client
@@ -382,6 +389,7 @@ async fn uidvalidity_change_rebuilds_the_folder_subtree_and_still_serves() {
         .expect("renumbered fetch completes");
     assert_eq!(response.status, 200, "body: {}", response.text());
     assert_eq!(response.body, raw);
+    imap.wait_idle().await;
 
     let delta: Vec<String> = commands_since(&imap, before)
         .into_iter()
@@ -402,6 +410,88 @@ async fn uidvalidity_change_rebuilds_the_folder_subtree_and_still_serves() {
             .iter()
             .any(|line| line.contains("UID FETCH 1 (BODY.PEEK[])")),
         "the stale UID is not fetched: {delta:?}"
+    );
+
+    service.abort();
+}
+
+// A cached body is invalidated when the item's address changes: after a
+// UIDVALIDITY rebuild moves the item to a new UID, the next fetch serves the
+// fresh body instead of the stale cached one.
+#[tokio::test]
+async fn cached_body_is_invalidated_when_the_address_changes() {
+    let ts = TestHausteich::start().await;
+    let x_v1 = raw_message("X", "x@example.test", "v1 body");
+    let x_v2 = raw_message("X", "x@example.test", "v2 body");
+    let y = raw_message("Y", "y@example.test", "y body");
+    let mut mail = BTreeMap::new();
+    mail.insert(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![
+            MockMessage::new(1, &[], x_v1.clone()),
+            MockMessage::new(2, &[], y.clone()),
+        ]),
+    );
+    let imap = MockImapServer::start(mail).await;
+    let source = approved_source(&ts, "Personal").await;
+    let state = state_for(source.clone());
+    let rinnsal = Rinnsal::new(config(
+        &ts,
+        ts.dir.path().join("state.json"),
+        vec![mailbox("Personal", imap.port(), &["INBOX"])],
+    ))
+    .expect("rinnsal");
+    rinnsal.sync_once(&state).await.expect("initial sync");
+    let x_id = list_item_id(&ts, &source.id, "x@example.test").await;
+    let y_id = list_item_id(&ts, &source.id, "y@example.test").await;
+
+    let service = tokio::spawn({
+        let rinnsal = rinnsal.clone();
+        let state = state.clone();
+        async move { rinnsal.serve_fetches(&state).await }
+    });
+    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+
+    // The first fetch of X caches its v1 body.
+    let first = ts
+        .client
+        .get_original(&source.id, &x_id)
+        .await
+        .expect("first x fetch");
+    assert_eq!(first.status, 200);
+    assert_eq!(first.body, x_v1);
+    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+
+    // The folder is renumbered and both messages move to new UIDs; X changes.
+    imap.set_uidvalidity("INBOX", 2);
+    imap.set_messages(
+        "INBOX",
+        vec![
+            MockMessage::new(100, &[], x_v2.clone()),
+            MockMessage::new(200, &[], y),
+        ],
+    );
+
+    // Fetching Y triggers the UIDVALIDITY rebuild, which updates X's tree node
+    // to the new UID while X's cache entry still points at the old one.
+    let y_fetch = ts
+        .client
+        .get_original(&source.id, &y_id)
+        .await
+        .expect("y fetch");
+    assert_eq!(y_fetch.status, 200);
+    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+
+    // Fetching X again must not serve the stale cached v1 body.
+    let second = ts
+        .client
+        .get_original(&source.id, &x_id)
+        .await
+        .expect("second x fetch");
+    assert_eq!(second.status, 200, "body: {}", second.text());
+    assert_eq!(
+        second.body, x_v2,
+        "the fresh body is served, not the stale cached body"
     );
 
     service.abort();
