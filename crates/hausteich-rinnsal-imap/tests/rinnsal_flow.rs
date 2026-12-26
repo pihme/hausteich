@@ -6,7 +6,8 @@ use std::time::Duration;
 use common::{MockImapServer, MockMailbox, MockMessage, TestHausteich};
 use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
 use hausteich_rinnsal_imap::rinnsal::{RegistrationDecision, Rinnsal};
-use serde_json::Value;
+use hausteich_rinnsal_imap::state::StoredSource;
+use serde_json::{json, Value};
 
 fn raw_message(subject: &str, message_id: &str, body: &str) -> Vec<u8> {
     format!(
@@ -518,4 +519,580 @@ async fn tc_04_tc_33_tc_87_binary_approve_and_sync_once() {
         .expect("item JSON");
     assert_eq!(item["title"], "Binary sync");
     assert_eq!(item["container"], "INBOX");
+}
+
+async fn approved_source(ts: &TestHausteich, mailbox_name: &str) -> StoredSource {
+    let registration = ts
+        .client
+        .register(
+            "imap-home",
+            &[hausteich_client::ProposedSource {
+                name: mailbox_name.to_string(),
+                kind: "mail".to_string(),
+            }],
+        )
+        .await
+        .expect("register");
+    ts.decide_registration(
+        &registration.registration_id,
+        "approve",
+        &[(mailbox_name, "mail")],
+    )
+    .await;
+    let sources = match ts
+        .client
+        .poll_registration(&registration.registration_id, &registration.secret)
+        .await
+        .expect("poll")
+    {
+        hausteich_client::RegistrationState::Approved { sources } => sources,
+        other => panic!("expected approved, got {other:?}"),
+    };
+    let source = sources.into_iter().next().expect("one source");
+    StoredSource {
+        mailbox: mailbox_name.to_string(),
+        id: source.id,
+        name: source.name,
+        kind: source.kind,
+        token: source.token,
+    }
+}
+
+fn single_mailbox_state(source: StoredSource) -> hausteich_rinnsal_imap::state::RinnsalState {
+    hausteich_rinnsal_imap::state::RinnsalState {
+        rinnsal_name: "imap-home".to_string(),
+        sources: vec![source],
+    }
+}
+
+// TC-89: a second run compares the mailbox with the pond's item list and
+// delivers only messages that are new or changed; a changed flag produces a
+// new version while unchanged messages are skipped.
+#[tokio::test]
+async fn tc_89_second_run_delivers_only_changed_messages() {
+    let ts = TestHausteich::start().await;
+    let mut mail = BTreeMap::new();
+    mail.insert(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![
+            MockMessage::new(
+                1,
+                &["\\Seen"],
+                raw_message("First", "first@example.test", "first incremental body"),
+            ),
+            MockMessage::new(
+                2,
+                &[],
+                raw_message("Second", "second@example.test", "second unchanged body"),
+            ),
+        ]),
+    );
+    let imap = MockImapServer::start(mail).await;
+    let source = approved_source(&ts, "Personal").await;
+    let state = single_mailbox_state(source.clone());
+    let config = config(
+        &ts,
+        ts.dir.path().join("state.json"),
+        vec![mailbox("Personal", imap.port(), &["INBOX"])],
+    );
+    let rinnsal = Rinnsal::new(config).expect("rinnsal");
+
+    let first = rinnsal.sync_once(&state).await.expect("initial sync");
+    assert_eq!(first.mailboxes[0].messages, 2);
+    assert_eq!(first.mailboxes[0].delivered, 2);
+    assert_eq!(first.mailboxes[0].deleted, 0);
+    assert_eq!(first.mailboxes[0].unchanged, 0);
+    let before: Value = ts
+        .client
+        .get(&format!("/v1/sources/{}/items", source.id))
+        .await
+        .expect("list")
+        .json()
+        .expect("list JSON");
+    let before_items = before["items"].as_array().expect("items").clone();
+    assert_eq!(before_items.len(), 2);
+
+    let second = rinnsal.sync_once(&state).await.expect("second sync");
+    assert_eq!(second.mailboxes[0].messages, 2);
+    assert_eq!(second.mailboxes[0].delivered, 0, "no unchanged delivery");
+    assert_eq!(second.mailboxes[0].deleted, 0);
+    assert_eq!(second.mailboxes[0].unchanged, 2);
+    let after: Value = ts
+        .client
+        .get(&format!("/v1/sources/{}/items", source.id))
+        .await
+        .expect("list")
+        .json()
+        .expect("list JSON");
+    assert_eq!(after["items"], before["items"], "versions stay unchanged");
+
+    // Change only one message's flags. The next run delivers exactly one item.
+    imap.set_messages(
+        "INBOX",
+        vec![
+            MockMessage::new(
+                1,
+                &["\\Seen", "\\Flagged"],
+                raw_message("First", "first@example.test", "first incremental body"),
+            ),
+            MockMessage::new(
+                2,
+                &[],
+                raw_message("Second", "second@example.test", "second unchanged body"),
+            ),
+        ],
+    );
+    let third = rinnsal.sync_once(&state).await.expect("third sync");
+    assert_eq!(third.mailboxes[0].delivered, 1);
+    assert_eq!(third.mailboxes[0].deleted, 0);
+    assert_eq!(third.mailboxes[0].unchanged, 1);
+    let changed: Value = ts
+        .client
+        .get(&format!("/v1/sources/{}/items", source.id))
+        .await
+        .expect("list")
+        .json()
+        .expect("list JSON");
+    let changed_items = changed["items"].as_array().expect("items");
+    assert_eq!(changed_items.len(), 2);
+    let changed_versions = changed_items
+        .iter()
+        .filter(|item| {
+            let id = item["id"].as_str().expect("id");
+            let old = before_items
+                .iter()
+                .find(|old| old["id"].as_str() == Some(id))
+                .expect("old item");
+            item["version"] != old["version"]
+        })
+        .count();
+    assert_eq!(changed_versions, 1, "only the flagged item changes version");
+}
+
+// TC-89, TC-92: a changed message with the same external id is replaced, its
+// new text becomes searchable and its old text disappears after the next run.
+#[tokio::test]
+async fn tc_89_tc_92_changed_message_replaces_text_and_search_finds_only_new_text() {
+    let ts = TestHausteich::start().await;
+    let mut mail = BTreeMap::new();
+    mail.insert(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![MockMessage::new(
+            10,
+            &["\\Seen"],
+            raw_message(
+                "Changing subject",
+                "change-1@example.test",
+                "obsoletealpha old body",
+            ),
+        )]),
+    );
+    let imap = MockImapServer::start(mail).await;
+    let source = approved_source(&ts, "Personal").await;
+    let state = single_mailbox_state(source.clone());
+    let config = config(
+        &ts,
+        ts.dir.path().join("state.json"),
+        vec![mailbox("Personal", imap.port(), &["INBOX"])],
+    );
+    let rinnsal = Rinnsal::new(config).expect("rinnsal");
+
+    let first = rinnsal.sync_once(&state).await.expect("initial sync");
+    assert_eq!(first.mailboxes[0].delivered, 1);
+    let before: Value = ts
+        .client
+        .get(&format!("/v1/sources/{}/items", source.id))
+        .await
+        .expect("list")
+        .json()
+        .expect("list JSON");
+    let before_item = &before["items"][0];
+    let item_id = before_item["id"].as_str().expect("id").to_string();
+    let old_version = before_item["version"]
+        .as_str()
+        .expect("version")
+        .to_string();
+
+    let old_search: Value = ts
+        .client
+        .post_json(
+            "/v1/search",
+            &json!({"query": "obsoletealpha", "limit": 10}),
+        )
+        .await
+        .expect("search")
+        .json()
+        .expect("search JSON");
+    assert_eq!(old_search["hits"].as_array().unwrap().len(), 1);
+
+    imap.set_messages(
+        "INBOX",
+        vec![MockMessage::new(
+            10,
+            &["\\Seen", "\\Answered"],
+            raw_message(
+                "Changing subject",
+                "change-1@example.test",
+                "replacementbeta new body",
+            ),
+        )],
+    );
+    let second = rinnsal.sync_once(&state).await.expect("update sync");
+    assert_eq!(second.mailboxes[0].messages, 1);
+    assert_eq!(second.mailboxes[0].delivered, 1);
+    assert_eq!(second.mailboxes[0].deleted, 0);
+    assert_eq!(second.mailboxes[0].unchanged, 0);
+
+    let after: Value = ts
+        .client
+        .get(&format!("/v1/sources/{}/items", source.id))
+        .await
+        .expect("list")
+        .json()
+        .expect("list JSON");
+    assert_eq!(after["items"].as_array().unwrap().len(), 1);
+    assert_eq!(after["items"][0]["id"], item_id);
+    assert_ne!(after["items"][0]["version"], old_version);
+
+    let item: Value = ts
+        .client
+        .get(&format!("/v1/sources/{}/items/{item_id}", source.id))
+        .await
+        .expect("get")
+        .json()
+        .expect("item JSON");
+    assert_eq!(item["text"], "replacementbeta new body\r\n");
+    assert!(item["tags"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("\\Answered")));
+
+    let old_hits: Value = ts
+        .client
+        .post_json(
+            "/v1/search",
+            &json!({"query": "obsoletealpha", "limit": 10}),
+        )
+        .await
+        .expect("search")
+        .json()
+        .expect("search JSON");
+    for hit in old_hits["hits"].as_array().unwrap() {
+        for passage in hit["passages"].as_array().unwrap() {
+            let text = passage["text"].as_str().unwrap();
+            assert!(
+                !text.contains("obsoletealpha"),
+                "old text disappears from search: {old_hits}"
+            );
+        }
+    }
+    let new_hits: Value = ts
+        .client
+        .post_json(
+            "/v1/search",
+            &json!({"query": "replacementbeta", "limit": 10}),
+        )
+        .await
+        .expect("search")
+        .json()
+        .expect("search JSON");
+    let new_hits = new_hits["hits"].as_array().unwrap();
+    let hit = new_hits
+        .iter()
+        .find(|hit| hit["id"] == item_id)
+        .expect("replaced item is searchable");
+    assert!(hit["passages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|passage| passage["text"]
+            .as_str()
+            .unwrap()
+            .contains("replacementbeta")));
+
+    let third = rinnsal.sync_once(&state).await.expect("noop sync");
+    assert_eq!(third.mailboxes[0].delivered, 0);
+    assert_eq!(third.mailboxes[0].unchanged, 1);
+}
+
+// TC-34, TC-90: a message moved between folders keeps its stable external id,
+// updates its container and version, and is not deleted and re-created. The
+// full sync reconciles across all configured folders.
+#[tokio::test]
+async fn tc_34_tc_90_moved_message_keeps_id_and_updates_container_and_version() {
+    let ts = TestHausteich::start().await;
+    let raw = raw_message(
+        "Moved message",
+        "move-1@example.test",
+        "movedbody unique text",
+    );
+    let mut mail = BTreeMap::new();
+    mail.insert(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![MockMessage::new(5, &["\\Seen"], raw.clone())]),
+    );
+    mail.insert("Archive".to_string(), MockMailbox::new(Vec::new()));
+    let imap = MockImapServer::start(mail).await;
+    let source = approved_source(&ts, "Personal").await;
+    let state = single_mailbox_state(source.clone());
+    let config = config(
+        &ts,
+        ts.dir.path().join("state.json"),
+        vec![mailbox("Personal", imap.port(), &["INBOX", "Archive"])],
+    );
+    let rinnsal = Rinnsal::new(config).expect("rinnsal");
+
+    let first = rinnsal.sync_once(&state).await.expect("initial sync");
+    assert_eq!(first.mailboxes[0].messages, 1);
+    assert_eq!(first.mailboxes[0].delivered, 1);
+    let before: Value = ts
+        .client
+        .get(&format!("/v1/sources/{}/items", source.id))
+        .await
+        .expect("list")
+        .json()
+        .expect("list JSON");
+    let item_id = before["items"][0]["id"].as_str().expect("id").to_string();
+    let old_version = before["items"][0]["version"]
+        .as_str()
+        .expect("version")
+        .to_string();
+    let old_item: Value = ts
+        .client
+        .get(&format!("/v1/sources/{}/items/{item_id}", source.id))
+        .await
+        .expect("get")
+        .json()
+        .expect("item JSON");
+    assert_eq!(old_item["container"], "INBOX");
+
+    // Move: remove from INBOX and insert into Archive with a new UID.
+    imap.set_messages("INBOX", Vec::new());
+    imap.set_messages("Archive", vec![MockMessage::new(77, &["\\Seen"], raw)]);
+    let second = rinnsal.sync_once(&state).await.expect("move sync");
+    assert_eq!(second.mailboxes[0].messages, 1);
+    assert_eq!(second.mailboxes[0].delivered, 1);
+    assert_eq!(second.mailboxes[0].deleted, 0, "move is not delete+create");
+    assert_eq!(second.mailboxes[0].unchanged, 0);
+
+    let after: Value = ts
+        .client
+        .get(&format!("/v1/sources/{}/items", source.id))
+        .await
+        .expect("list")
+        .json()
+        .expect("list JSON");
+    assert_eq!(after["items"].as_array().unwrap().len(), 1);
+    assert_eq!(after["items"][0]["id"], item_id);
+    assert_ne!(after["items"][0]["version"], old_version);
+
+    let moved: Value = ts
+        .client
+        .get(&format!("/v1/sources/{}/items/{item_id}", source.id))
+        .await
+        .expect("get")
+        .json()
+        .expect("item JSON");
+    assert_eq!(moved["container"], "Archive");
+    assert_eq!(moved["version"], after["items"][0]["version"]);
+
+    let hits: Value = ts
+        .client
+        .post_json("/v1/search", &json!({"query": "movedbody", "limit": 10}))
+        .await
+        .expect("search")
+        .json()
+        .expect("search JSON");
+    let hits = hits["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["id"], item_id);
+    assert_eq!(hits[0]["container"], "Archive");
+
+    let third = rinnsal.sync_once(&state).await.expect("noop sync");
+    assert_eq!(third.mailboxes[0].delivered, 0);
+    assert_eq!(third.mailboxes[0].unchanged, 1);
+}
+
+// TC-90: a message that disappeared from the mailbox is removed from the pond
+// after the next run, while remaining messages stay.
+#[tokio::test]
+async fn tc_90_deleted_message_is_removed_from_pond_after_next_run() {
+    let ts = TestHausteich::start().await;
+    let keep = MockMessage::new(
+        20,
+        &["\\Seen"],
+        raw_message("Kept", "keep-1@example.test", "keeptoken stays here"),
+    );
+    let gone = MockMessage::new(
+        21,
+        &[],
+        raw_message("Gone", "gone-1@example.test", "gonetoken vanishes here"),
+    );
+    let mut mail = BTreeMap::new();
+    mail.insert(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![keep.clone(), gone]),
+    );
+    let imap = MockImapServer::start(mail).await;
+    let source = approved_source(&ts, "Personal").await;
+    let state = single_mailbox_state(source.clone());
+    let config = config(
+        &ts,
+        ts.dir.path().join("state.json"),
+        vec![mailbox("Personal", imap.port(), &["INBOX"])],
+    );
+    let rinnsal = Rinnsal::new(config).expect("rinnsal");
+
+    let first = rinnsal.sync_once(&state).await.expect("initial sync");
+    assert_eq!(first.mailboxes[0].messages, 2);
+    assert_eq!(first.mailboxes[0].delivered, 2);
+
+    let gone_hits: Value = ts
+        .client
+        .post_json("/v1/search", &json!({"query": "gonetoken", "limit": 10}))
+        .await
+        .expect("search")
+        .json()
+        .expect("search JSON");
+    let gone_id = gone_hits["hits"][0]["id"].as_str().expect("id").to_string();
+    let keep_hits: Value = ts
+        .client
+        .post_json("/v1/search", &json!({"query": "keeptoken", "limit": 10}))
+        .await
+        .expect("search")
+        .json()
+        .expect("search JSON");
+    let keep_id = keep_hits["hits"][0]["id"].as_str().expect("id").to_string();
+
+    imap.set_messages("INBOX", vec![keep]);
+    let second = rinnsal.sync_once(&state).await.expect("delete sync");
+    assert_eq!(second.mailboxes[0].messages, 1);
+    assert_eq!(second.mailboxes[0].delivered, 0);
+    assert_eq!(second.mailboxes[0].deleted, 1);
+    assert_eq!(second.mailboxes[0].unchanged, 1);
+
+    let list: Value = ts
+        .client
+        .get(&format!("/v1/sources/{}/items", source.id))
+        .await
+        .expect("list")
+        .json()
+        .expect("list JSON");
+    let entries = list["items"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], keep_id);
+
+    let gone_item = ts
+        .client
+        .get(&format!("/v1/sources/{}/items/{gone_id}", source.id))
+        .await
+        .expect("get deleted");
+    assert_eq!(gone_item.status, 404);
+    let kept_item = ts
+        .client
+        .get(&format!("/v1/sources/{}/items/{keep_id}", source.id))
+        .await
+        .expect("get kept");
+    assert_eq!(kept_item.status, 200);
+
+    let gone_search: Value = ts
+        .client
+        .post_json("/v1/search", &json!({"query": "gonetoken", "limit": 10}))
+        .await
+        .expect("search")
+        .json()
+        .expect("search JSON");
+    for hit in gone_search["hits"].as_array().unwrap() {
+        for passage in hit["passages"].as_array().unwrap() {
+            let text = passage["text"].as_str().unwrap();
+            assert!(
+                !text.contains("gonetoken"),
+                "deleted text is no longer searchable: {gone_search}"
+            );
+        }
+    }
+    let keep_search: Value = ts
+        .client
+        .post_json("/v1/search", &json!({"query": "keeptoken", "limit": 10}))
+        .await
+        .expect("search")
+        .json()
+        .expect("search JSON");
+    assert!(keep_search["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|hit| hit["id"] == keep_id
+            && hit["passages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|passage| passage["text"].as_str().unwrap().contains("keeptoken"))));
+
+    let third = rinnsal.sync_once(&state).await.expect("noop sync");
+    assert_eq!(third.mailboxes[0].deleted, 0);
+    assert_eq!(third.mailboxes[0].delivered, 0);
+
+    imap.set_messages("INBOX", Vec::new());
+    let fourth = rinnsal.sync_once(&state).await.expect("delete all sync");
+    assert_eq!(fourth.mailboxes[0].messages, 0);
+    assert_eq!(fourth.mailboxes[0].deleted, 1);
+    let empty: Value = ts
+        .client
+        .get(&format!("/v1/sources/{}/items", source.id))
+        .await
+        .expect("list")
+        .json()
+        .expect("list JSON");
+    assert!(empty["items"].as_array().unwrap().is_empty());
+}
+
+// TC-24: the pinned client pages through the item list with after/limit to
+// completion in id order, so incremental sync sees every stored item.
+#[tokio::test]
+async fn tc_24_client_pages_item_list_to_completion_in_id_order() {
+    let ts = TestHausteich::start().await;
+    let source = approved_source(&ts, "Personal").await;
+    for index in 0..101 {
+        let id = format!("item-{index:03}");
+        let payload = hausteich_client::ItemPayload {
+            version: "v1".to_string(),
+            format: "text/plain".to_string(),
+            text: format!("body {index}"),
+            ..Default::default()
+        };
+        let response = ts
+            .client
+            .put_item(&source.id, &id, &source.token, &payload)
+            .await
+            .expect("put item");
+        assert_eq!(response.status, 201, "body: {}", response.text());
+    }
+
+    let page_one = ts
+        .client
+        .list_items(&source.id, None, 2)
+        .await
+        .expect("first page");
+    let page_one_ids: Vec<&str> = page_one.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(page_one_ids, vec!["item-000", "item-001"]);
+
+    let page_two = ts
+        .client
+        .list_items(&source.id, Some("item-001"), 2)
+        .await
+        .expect("second page");
+    let page_two_ids: Vec<&str> = page_two.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(page_two_ids, vec!["item-002", "item-003"]);
+
+    let all = ts
+        .client
+        .list_all_items(&source.id)
+        .await
+        .expect("all items across pages");
+    assert_eq!(all.len(), 101);
+    for (index, item) in all.iter().enumerate() {
+        assert_eq!(item.id, format!("item-{index:03}"));
+        assert_eq!(item.version, "v1");
+    }
 }
