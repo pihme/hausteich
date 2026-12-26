@@ -226,8 +226,9 @@ impl ImapSession {
         Ok(folders)
     }
 
-    /// Opens `folder` read-only with `EXAMINE`.
-    pub async fn examine(&mut self, folder: &str) -> Result<(), ImapError> {
+    /// Opens `folder` read-only with `EXAMINE` and returns its UIDVALIDITY
+    /// value when the server reports one.
+    pub async fn examine(&mut self, folder: &str) -> Result<Option<String>, ImapError> {
         if folder.contains(['\r', '\n']) {
             return Err(ImapError::Protocol(
                 "folder name must not contain line breaks".to_string(),
@@ -238,7 +239,7 @@ impl ImapSession {
         match result.status {
             CommandStatus::Ok => {
                 self.current_folder = Some(folder.to_string());
-                Ok(())
+                Ok(parse_uidvalidity(&result.untagged))
             }
             CommandStatus::No(reason) | CommandStatus::Bad(reason) => {
                 Err(ImapError::FolderRejected {
@@ -252,19 +253,34 @@ impl ImapSession {
     /// Returns all message UIDs in the currently examined folder.
     pub async fn uid_search_all(&mut self) -> Result<Vec<u64>, ImapError> {
         let untagged = self.command_ok("UID SEARCH ALL", "UID SEARCH ALL").await?;
-        let mut uids = Vec::new();
+        Ok(parse_search_uids(&untagged))
+    }
+
+    /// Returns the UIDs in the current folder whose `Message-ID` header equals
+    /// `message_id` (without the angle brackets).
+    pub async fn uid_search_message_id(&mut self, message_id: &str) -> Result<Vec<u64>, ImapError> {
+        let needle = format!("<{message_id}>");
+        let command = format!("UID SEARCH HEADER MESSAGE-ID {}", quote_string(&needle));
+        let untagged = self
+            .command_ok("UID SEARCH HEADER MESSAGE-ID", &command)
+            .await?;
+        Ok(parse_search_uids(&untagged))
+    }
+
+    /// Fetches one message body with `BODY.PEEK[]` only, for the O(1) original
+    /// fetch path.
+    pub async fn uid_fetch_body(&mut self, uid: u64) -> Result<Option<Vec<u8>>, ImapError> {
+        let command = format!("UID FETCH {uid} (BODY.PEEK[])");
+        let untagged = self.command_ok(&command, &command).await?;
         for response in untagged {
-            let text = response.text();
-            let upper = text.to_ascii_uppercase();
-            if upper.starts_with("* SEARCH") {
-                for token in text["* SEARCH".len()..].split_whitespace() {
-                    if let Ok(uid) = token.parse::<u64>() {
-                        uids.push(uid);
-                    }
-                }
+            if !response.text().to_ascii_uppercase().contains("FETCH") {
+                continue;
+            }
+            if let Some(literal) = response.literal() {
+                return Ok(Some(literal.to_vec()));
             }
         }
-        Ok(uids)
+        Ok(None)
     }
 
     /// Fetches one message body with `BODY.PEEK[]` and its flags.
@@ -553,6 +569,39 @@ fn parse_flags(text: &str) -> Vec<String> {
         return Vec::new();
     };
     rest[..end].split_whitespace().map(str::to_string).collect()
+}
+
+fn parse_search_uids(responses: &[LogicalResponse]) -> Vec<u64> {
+    let mut uids = Vec::new();
+    for response in responses {
+        let text = response.text();
+        let upper = text.to_ascii_uppercase();
+        if upper.starts_with("* SEARCH") {
+            for token in text["* SEARCH".len()..].split_whitespace() {
+                if let Ok(uid) = token.parse::<u64>() {
+                    uids.push(uid);
+                }
+            }
+        }
+    }
+    uids
+}
+
+fn parse_uidvalidity(responses: &[LogicalResponse]) -> Option<String> {
+    for response in responses {
+        let text = response.text();
+        let upper = text.to_ascii_uppercase();
+        let Some(position) = upper.find("[UIDVALIDITY") else {
+            continue;
+        };
+        let rest = text[position + "[UIDVALIDITY".len()..].trim_start();
+        let value = rest.split(|ch: char| !ch.is_ascii_digit()).next()?;
+        if value.is_empty() {
+            return None;
+        }
+        return Some(value.to_string());
+    }
+    None
 }
 
 fn quote_string(value: &str) -> String {

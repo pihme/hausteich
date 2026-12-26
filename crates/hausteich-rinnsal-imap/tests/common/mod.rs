@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -50,7 +51,9 @@ impl MockMailbox {
 struct MockState {
     mailbox_list: Vec<(String, bool)>,
     mailboxes: Mutex<BTreeMap<String, Vec<MockMessage>>>,
+    uidvalidity: Mutex<BTreeMap<String, u32>>,
     commands: Mutex<Vec<String>>,
+    active_connections: AtomicUsize,
     username: String,
     password: String,
 }
@@ -75,7 +78,7 @@ impl MockImapServer {
             .await
             .expect("bind mock IMAP");
         let addr = listener.local_addr().expect("mock IMAP addr");
-        let mailbox_list = mailboxes
+        let mailbox_list: Vec<(String, bool)> = mailboxes
             .iter()
             .map(|(name, mailbox)| (name.clone(), mailbox.noselect))
             .collect();
@@ -83,10 +86,16 @@ impl MockImapServer {
             .into_iter()
             .map(|(name, mailbox)| (name, mailbox.messages))
             .collect();
+        let uidvalidity = mailbox_list
+            .iter()
+            .map(|(name, _)| (name.clone(), 1u32))
+            .collect();
         let state = Arc::new(MockState {
             mailbox_list,
             mailboxes: Mutex::new(mailboxes),
+            uidvalidity: Mutex::new(uidvalidity),
             commands: Mutex::new(Vec::new()),
+            active_connections: AtomicUsize::new(0),
             username: username.to_string(),
             password: password.to_string(),
         });
@@ -94,8 +103,10 @@ impl MockImapServer {
         let handle = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let state = Arc::clone(&state_for_task);
+                state.active_connections.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
-                    let _ = serve_connection(stream, state).await;
+                    let _ = serve_connection(stream, Arc::clone(&state)).await;
+                    state.active_connections.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
@@ -114,6 +125,15 @@ impl MockImapServer {
         self.state.commands.lock().expect("commands lock").clone()
     }
 
+    /// Waits until every accepted connection has finished serving, so all of
+    /// its commands are recorded. Use this before snapshotting `commands()` to
+    /// avoid racing the asynchronous command recording.
+    pub async fn wait_idle(&self) {
+        while self.state.active_connections.load(Ordering::SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     /// Replaces the messages in an existing mock mailbox between sync runs.
     pub fn set_messages(&self, folder: &str, messages: Vec<MockMessage>) {
         let mut mailboxes = self.state.mailboxes.lock().expect("mailboxes lock");
@@ -125,6 +145,12 @@ impl MockImapServer {
             "folders must be present when the mock server starts: {folder}"
         );
         mailboxes.insert(folder.to_string(), messages);
+    }
+
+    /// Changes a folder's UIDVALIDITY, simulating a server-side renumbering.
+    pub fn set_uidvalidity(&self, folder: &str, value: u32) {
+        let mut uidvalidity = self.state.uidvalidity.lock().expect("uidvalidity lock");
+        uidvalidity.insert(folder.to_string(), value);
     }
 }
 
@@ -199,7 +225,22 @@ async fn serve_connection(stream: TcpStream, state: Arc<MockState>) -> std::io::
                 let tokens = parse_args_quoted(args);
                 let folder = tokens.first().cloned().unwrap_or_default();
                 if state.mailbox_list.iter().any(|(name, _)| name == &folder) {
-                    selected = Some(folder);
+                    selected = Some(folder.clone());
+                    let uidvalidity = state
+                        .uidvalidity
+                        .lock()
+                        .expect("uidvalidity lock")
+                        .get(&folder)
+                        .copied()
+                        .unwrap_or(1);
+                    write_half
+                        .write_all(
+                            format!(
+                                "* OK [UIDVALIDITY {uidvalidity}] UIDVALIDITY for \"{folder}\"\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .await?;
                     write_half
                         .write_all(format!("{tag} OK [READ-ONLY] EXAMINE completed\r\n").as_bytes())
                         .await?;
@@ -220,6 +261,39 @@ async fn serve_connection(stream: TcpStream, state: Arc<MockState>) -> std::io::
                             .map(|messages| {
                                 messages
                                     .iter()
+                                    .map(|message| message.uid.to_string())
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    if !uids.is_empty() {
+                        write_half
+                            .write_all(format!("* SEARCH {}\r\n", uids.join(" ")).as_bytes())
+                            .await?;
+                    }
+                    write_half
+                        .write_all(format!("{tag} OK SEARCH completed\r\n").as_bytes())
+                        .await?;
+                } else if uppercase.starts_with("SEARCH HEADER MESSAGE-ID") {
+                    let tokens = parse_args_quoted(args);
+                    let needle = tokens
+                        .get(3)
+                        .cloned()
+                        .unwrap_or_default()
+                        .trim_matches(|ch| ch == '<' || ch == '>')
+                        .to_string();
+                    let uids: Vec<String> = {
+                        let mailboxes = state.mailboxes.lock().expect("mailboxes lock");
+                        selected
+                            .as_ref()
+                            .and_then(|folder| mailboxes.get(folder))
+                            .map(|messages| {
+                                messages
+                                    .iter()
+                                    .filter(|message| {
+                                        raw_message_id(&message.raw).as_deref()
+                                            == Some(needle.as_str())
+                                    })
                                     .map(|message| message.uid.to_string())
                                     .collect()
                             })
@@ -297,6 +371,15 @@ async fn serve_connection(stream: TcpStream, state: Arc<MockState>) -> std::io::
 
 fn escape_quoted(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn raw_message_id(raw: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    let lower = text.to_ascii_lowercase();
+    let start = lower.find("message-id:")? + "message-id:".len();
+    let value = text[start..].trim_start().lines().next()?.trim();
+    let value = value.trim_start_matches('<').trim_end_matches('>').trim();
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 fn parse_args_quoted(args: &str) -> Vec<String> {

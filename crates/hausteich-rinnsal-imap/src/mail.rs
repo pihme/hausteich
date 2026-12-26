@@ -34,10 +34,7 @@ pub fn parse_message(
         .ok_or(MailError::Parse)?;
 
     let message_id = message_id(&message);
-    let item_id = match &message_id {
-        Some(id) => format!("msg-{}", sha256_hex(id.as_bytes())),
-        None => format!("raw-{}", sha256_hex(raw)),
-    };
+    let item_id = item_id_of_parsed(&message, raw);
     let version = version(folder, flags);
     let (format, text) = select_body(&message);
     let title = message
@@ -152,6 +149,21 @@ fn select_body(message: &Message<'_>) -> (&'static str, String) {
 
 fn message_id(message: &Message<'_>) -> Option<String> {
     message.message_id().and_then(normalize_message_id)
+}
+
+/// Derives the stable external id for one raw message, or `None` when the raw
+/// bytes do not parse as a mail. Used to verify that a fetched body really is
+/// the requested item.
+pub fn item_id_of(raw: &[u8]) -> Option<String> {
+    let message = MessageParser::default().parse(raw)?;
+    Some(item_id_of_parsed(&message, raw))
+}
+
+fn item_id_of_parsed(message: &Message<'_>, raw: &[u8]) -> String {
+    match message_id(message) {
+        Some(id) => format!("msg-{}", sha256_hex(id.as_bytes())),
+        None => format!("raw-{}", sha256_hex(raw)),
+    }
 }
 
 fn normalize_message_id(raw: &str) -> Option<String> {
