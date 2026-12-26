@@ -181,6 +181,20 @@ fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(admin::index))
         .route("/admin/registrations/{registration}", post(admin::decide))
+        .route(
+            "/admin/registrations/{registration}/revoke",
+            post(admin::revoke_registration),
+        )
+        .route(
+            "/admin/rinnsale/{registration}/revoke",
+            post(admin::revoke_registration),
+        )
+        .route(
+            "/admin/rinnsale/{registration}",
+            post(admin::revoke_registration),
+        )
+        .route("/admin/sources/{source}/revoke", post(admin::revoke_source))
+        .route("/admin/sources/{source}", post(admin::revoke_source))
         .route("/v1/registrations", post(api::register))
         .route("/v1/registrations/{registration}", get(api::poll))
         .route("/v1/tls-fingerprint", get(api::tls_fingerprint))

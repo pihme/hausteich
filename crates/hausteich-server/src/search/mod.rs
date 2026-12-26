@@ -4,6 +4,8 @@
 //! HTTP and intake types stay outside this module so the backend can be
 //! replaced without changing the API.
 
+use std::collections::HashMap;
+
 use rusqlite::Connection;
 
 mod ragite;
@@ -136,6 +138,12 @@ pub(crate) trait SearchCore: Send + Sync {
     ) -> Result<CoreDocId, SearchError>;
     /// Deletes one document's indexed state.
     fn delete(&self, conn: &Connection, doc_id: CoreDocId) -> Result<(), SearchError>;
+    /// Returns the current number of chunks per source without exposing the
+    /// backend's tables to callers.
+    fn chunk_counts(&self, conn: &Connection) -> Result<HashMap<String, u64>, SearchError>;
+    /// Deletes every indexed document and chunk belonging to one source in the
+    /// host transaction.
+    fn delete_source(&self, conn: &Connection, source: &str) -> Result<(), SearchError>;
     fn search(
         &self,
         conn: &Connection,

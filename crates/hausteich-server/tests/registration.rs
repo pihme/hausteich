@@ -201,8 +201,13 @@ async fn tc_06_tc_07_admin_edits_approves_and_denies_registrations() {
 
     let page = ts.client.get("/").await.expect("admin UI loads");
     let html = page.text();
+    let pending_section = html
+        .split("<section id=\"pending-registrations\">")
+        .nth(1)
+        .and_then(|rest| rest.split("</section>").next())
+        .expect("pending registrations section");
     assert!(
-        !html.contains("imap-home"),
+        !pending_section.contains("imap-home"),
         "approved registration leaves pending list"
     );
 

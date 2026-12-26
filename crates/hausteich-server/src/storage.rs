@@ -164,7 +164,8 @@ CREATE TABLE IF NOT EXISTS sources (
     token TEXT NOT NULL UNIQUE,
     created_at INTEGER NOT NULL,
     online INTEGER NOT NULL DEFAULT 0,
-    last_seen INTEGER
+    last_seen INTEGER,
+    last_item_change INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS items (
@@ -191,16 +192,50 @@ CREATE TABLE IF NOT EXISTS items (
 
 CREATE INDEX IF NOT EXISTS items_doc_id ON items(doc_id);
 CREATE INDEX IF NOT EXISTS items_parent ON items(source_id, parent);
+
+CREATE TABLE IF NOT EXISTS metrics (
+    name TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
 "#;
+
+/// Aggregate metric deltas not yet persisted to SQLite. Search and auth
+/// handlers add to this without blocking on an unrelated open write
+/// transaction; the dashboard and later events flush it.
+#[derive(Debug, Default, Clone, Copy)]
+struct PendingMetrics {
+    search_count: u64,
+    search_latency_micros: u64,
+    failed_auth_attempts: u64,
+}
+
+impl PendingMetrics {
+    fn is_empty(&self) -> bool {
+        self.search_count == 0 && self.search_latency_micros == 0 && self.failed_auth_attempts == 0
+    }
+
+    fn saturating_sub(&mut self, other: &Self) {
+        self.search_count = self.search_count.saturating_sub(other.search_count);
+        self.search_latency_micros = self
+            .search_latency_micros
+            .saturating_sub(other.search_latency_micros);
+        self.failed_auth_attempts = self
+            .failed_auth_attempts
+            .saturating_sub(other.failed_auth_attempts);
+    }
+}
 
 /// SQLite-backed storage. Hausteich owns the connection pools and all
 /// transactions; readers use read-only snapshots in WAL mode while writers use
 /// separate connections serialized by SQLite with busy retry.
 pub struct Storage {
+    db_path: PathBuf,
     read_pool: ConnectionPool,
     write_pool: ConnectionPool,
     retry: RetryConfig,
     search: Arc<dyn SearchCore>,
+    pending_metrics: Mutex<PendingMetrics>,
+    metric_flush_lock: Mutex<()>,
 }
 
 /// A source proposed in a registration.
@@ -326,6 +361,37 @@ pub struct PendingRegistration {
     pub sources: Vec<RegistrationSourceView>,
 }
 
+/// One registered source shown on the dashboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DashboardSource {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub online: bool,
+    pub last_seen: Option<i64>,
+    pub item_count: u64,
+    pub chunk_count: u64,
+    pub last_item_change_ms: Option<i64>,
+}
+
+/// One registered Rinnsal and its sources shown on the dashboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DashboardRinnsal {
+    pub registration_id: String,
+    pub name: String,
+    pub sources: Vec<DashboardSource>,
+}
+
+/// Dashboard data read from Hausteich-owned state and the search-core boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DashboardData {
+    pub rinnsale: Vec<DashboardRinnsal>,
+    pub database_size_bytes: u64,
+    pub search_count: u64,
+    pub search_total_latency_micros: u64,
+    pub failed_auth_attempts: u64,
+}
+
 /// Errors returned by the storage layer.
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
@@ -399,10 +465,13 @@ impl Storage {
             tx.commit()?;
         }
         Ok(Self {
+            db_path: db_path.clone(),
             read_pool: ConnectionPool::new(db_path.clone(), true, retry.busy_timeout),
             write_pool: ConnectionPool::new(db_path, false, retry.busy_timeout),
             retry,
             search,
+            pending_metrics: Mutex::new(PendingMetrics::default()),
+            metric_flush_lock: Mutex::new(()),
         })
     }
 
@@ -697,6 +766,72 @@ impl Storage {
         })
     }
 
+    /// Revokes one approved Rinnsal: deletes all its sources, their items,
+    /// indexed documents/chunks and tokens, and the registration itself, in one
+    /// host transaction. Returns the revoked source ids. The Rinnsal may
+    /// register again afterwards.
+    pub fn revoke_registration(&self, registration_id: &str) -> Result<Vec<String>, StorageError> {
+        self.with_write(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM registrations WHERE id = ?1",
+                    params![registration_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match status.as_deref() {
+                None => return Err(StorageError::NotFound),
+                Some("approved") => {}
+                Some(_) => return Err(StorageError::Conflict),
+            }
+
+            let source_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM sources WHERE registration_id = ?1 ORDER BY position, id",
+                )?;
+                let rows = stmt
+                    .query_map(params![registration_id], |row| row.get(0))?
+                    .collect::<Result<Vec<String>, _>>()?;
+                rows
+            };
+            for source_id in &source_ids {
+                self.search.delete_source(&tx, source_id)?;
+                tx.execute("DELETE FROM items WHERE source_id = ?1", params![source_id])?;
+                tx.execute("DELETE FROM sources WHERE id = ?1", params![source_id])?;
+            }
+            tx.execute(
+                "DELETE FROM registrations WHERE id = ?1",
+                params![registration_id],
+            )?;
+            tx.commit()?;
+            Ok(source_ids)
+        })
+    }
+
+    /// Revokes one source of an approved Rinnsal: deletes only that source's
+    /// items, indexed documents/chunks and token in one host transaction.
+    pub fn revoke_source(&self, source_id: &str) -> Result<(), StorageError> {
+        self.with_write(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM sources WHERE id = ?1",
+                    params![source_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(StorageError::SourceNotFound);
+            }
+            self.search.delete_source(&tx, source_id)?;
+            tx.execute("DELETE FROM items WHERE source_id = ?1", params![source_id])?;
+            tx.execute("DELETE FROM sources WHERE id = ?1", params![source_id])?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     /// Delivers an item for one source: creates a new item, replaces it on a
     /// new version, or does nothing when the stored version is unchanged.
     pub fn put_item(
@@ -774,6 +909,7 @@ impl Storage {
             let mut document = prepared;
             document.replace_doc_id = existing_doc_id.map(CoreDocId);
             let doc_id = self.search.store(&tx, &document)?;
+            let changed_at = unix_now_ms();
 
             if is_new {
                 tx.execute(
@@ -803,7 +939,7 @@ impl Storage {
                         input.locator,
                         fields_json,
                         doc_id.0,
-                        unix_now()
+                        unix_now(),
                     ],
                 )?;
             } else {
@@ -839,6 +975,10 @@ impl Storage {
                     return Err(StorageError::ItemNotFound);
                 }
             }
+            tx.execute(
+                "UPDATE sources SET last_item_change = ?2 WHERE id = ?1",
+                params![source_id, changed_at],
+            )?;
             tx.commit()?;
             Ok(if is_new {
                 Attempt::Created
@@ -968,6 +1108,12 @@ impl Storage {
                     params![source_id, doomed_id],
                 )?;
             }
+            if !doomed.is_empty() {
+                tx.execute(
+                    "UPDATE sources SET last_item_change = ?2 WHERE id = ?1",
+                    params![source_id, unix_now_ms()],
+                )?;
+            }
             tx.commit()?;
             Ok(())
         })
@@ -1010,6 +1156,223 @@ impl Storage {
             Ok(result)
         })
     }
+
+    /// Records one completed search without persisting query text. The write
+    /// uses a zero-wait attempt so a search never stalls behind an unrelated
+    /// write transaction; unsaved deltas are flushed by the dashboard or a
+    /// later write.
+    pub fn record_search(&self, latency: Duration) -> Result<(), StorageError> {
+        let micros = u64::try_from(latency.as_micros()).unwrap_or(u64::MAX);
+        {
+            let mut pending = self.pending_metrics.lock().expect("metrics mutex poisoned");
+            pending.search_count = pending.search_count.saturating_add(1);
+            pending.search_latency_micros = pending.search_latency_micros.saturating_add(micros);
+        }
+        self.try_flush_metrics()
+    }
+
+    /// Records one failed authentication attempt.
+    pub fn record_failed_auth(&self) -> Result<(), StorageError> {
+        {
+            let mut pending = self.pending_metrics.lock().expect("metrics mutex poisoned");
+            pending.failed_auth_attempts = pending.failed_auth_attempts.saturating_add(1);
+        }
+        self.try_flush_metrics()
+    }
+
+    fn pending_metrics_snapshot(&self) -> PendingMetrics {
+        *self.pending_metrics.lock().expect("metrics mutex poisoned")
+    }
+
+    fn subtract_pending_metrics(&self, snapshot: &PendingMetrics) {
+        let mut pending = self.pending_metrics.lock().expect("metrics mutex poisoned");
+        pending.saturating_sub(snapshot);
+    }
+
+    fn try_flush_metrics(&self) -> Result<(), StorageError> {
+        let Ok(_flush_guard) = self.metric_flush_lock.try_lock() else {
+            return Ok(());
+        };
+        let snapshot = self.pending_metrics_snapshot();
+        if snapshot.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.write_pool.checkout()?;
+        conn.busy_timeout(Duration::from_millis(1))?;
+        let result = (|| -> Result<(), StorageError> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            apply_metrics(&tx, &snapshot)?;
+            tx.commit()?;
+            Ok(())
+        })();
+        let restore = conn.busy_timeout(self.retry.busy_timeout);
+        if let Err(err) = restore {
+            return Err(err.into());
+        }
+        match result {
+            Ok(()) => {
+                self.subtract_pending_metrics(&snapshot);
+                Ok(())
+            }
+            Err(err) if is_busy_error(&err) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Persists any in-memory metric deltas before the dashboard reads SQLite.
+    fn flush_pending_metrics(&self) -> Result<(), StorageError> {
+        let _flush_guard = self
+            .metric_flush_lock
+            .lock()
+            .expect("metrics mutex poisoned");
+        let snapshot = self.pending_metrics_snapshot();
+        if snapshot.is_empty() {
+            return Ok(());
+        }
+        self.with_write(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            apply_metrics(&tx, &snapshot)?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        self.subtract_pending_metrics(&snapshot);
+        Ok(())
+    }
+
+    /// Reads the data shown on the admin dashboard: registered Rinnsale with
+    /// their sources, online/last-seen state, item/chunk counts, last item
+    /// change, aggregate metrics and the total SQLite size (main file plus WAL).
+    pub fn dashboard(&self) -> Result<DashboardData, StorageError> {
+        self.flush_pending_metrics()?;
+        let search = Arc::clone(&self.search);
+        let (rinnsale, search_count, search_total_latency_micros, failed_auth_attempts) =
+            self.with_read(|conn| {
+                let chunk_counts = search.chunk_counts(conn)?;
+                let mut registration_stmt = conn.prepare(
+                    "SELECT id, name FROM registrations
+                     WHERE status = 'approved' ORDER BY created_at, id",
+                )?;
+                let registrations: Vec<(String, String)> = registration_stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(registration_stmt);
+
+                let mut rinnsale = Vec::with_capacity(registrations.len());
+                for (registration_id, name) in registrations {
+                    let mut source_stmt = conn.prepare(
+                        "SELECT s.id, s.name, s.kind, s.online, s.last_seen,
+                                (SELECT COUNT(*) FROM items i WHERE i.source_id = s.id),
+                                COALESCE(
+                                    s.last_item_change,
+                                    (SELECT MAX(i.updated_at) * 1000 FROM items i WHERE i.source_id = s.id)
+                                )
+                         FROM sources s
+                         WHERE s.registration_id = ?1
+                         ORDER BY s.position, s.id",
+                    )?;
+                    let sources: Vec<DashboardSource> = source_stmt
+                        .query_map(params![registration_id], |row| {
+                            Ok(DashboardSource {
+                                id: row.get(0)?,
+                                name: row.get(1)?,
+                                kind: row.get(2)?,
+                                online: row.get::<_, i64>(3)? != 0,
+                                last_seen: row.get(4)?,
+                                item_count: row.get::<_, i64>(5)? as u64,
+                                chunk_count: 0,
+                                last_item_change_ms: row.get(6)?,
+                            })
+                        })?
+                        .map(|row| {
+                            let mut source = row?;
+                            source.chunk_count =
+                                chunk_counts.get(&source.id).copied().unwrap_or(0);
+                            Ok(source)
+                        })
+                        .collect::<Result<Vec<_>, rusqlite::Error>>()?;
+                    rinnsale.push(DashboardRinnsal {
+                        registration_id,
+                        name,
+                        sources,
+                    });
+                }
+
+                let metrics = load_metrics(conn)?;
+                Ok((
+                    rinnsale,
+                    metrics.search_count,
+                    metrics.search_latency_micros,
+                    metrics.failed_auth_attempts,
+                ))
+            })?;
+        let database_size_bytes = self.database_size_bytes()?;
+        Ok(DashboardData {
+            rinnsale,
+            database_size_bytes,
+            search_count,
+            search_total_latency_micros,
+            failed_auth_attempts,
+        })
+    }
+
+    fn database_size_bytes(&self) -> Result<u64, StorageError> {
+        let mut total = sqlite_file_size(&self.db_path)?;
+        let mut wal = self.db_path.as_os_str().to_os_string();
+        wal.push("-wal");
+        total = total.saturating_add(sqlite_file_size(Path::new(&wal))?);
+        Ok(total)
+    }
+}
+
+fn sqlite_file_size(path: &Path) -> Result<u64, StorageError> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.len()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn apply_metrics(conn: &Connection, snapshot: &PendingMetrics) -> Result<(), rusqlite::Error> {
+    add_metric(conn, "search_count", snapshot.search_count)?;
+    add_metric(
+        conn,
+        "search_latency_micros",
+        snapshot.search_latency_micros,
+    )?;
+    add_metric(conn, "failed_auth_attempts", snapshot.failed_auth_attempts)?;
+    Ok(())
+}
+
+fn add_metric(conn: &Connection, name: &str, value: u64) -> Result<(), rusqlite::Error> {
+    if value == 0 {
+        return Ok(());
+    }
+    let value = i64::try_from(value).unwrap_or(i64::MAX);
+    conn.execute(
+        "INSERT INTO metrics (name, value) VALUES (?1, ?2)
+         ON CONFLICT(name) DO UPDATE SET value = value + excluded.value",
+        params![name, value],
+    )?;
+    Ok(())
+}
+
+fn load_metrics(conn: &Connection) -> Result<PendingMetrics, StorageError> {
+    let mut metrics = PendingMetrics::default();
+    let mut stmt = conn.prepare("SELECT name, value FROM metrics")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    for row in rows {
+        let (name, value) = row?;
+        let value = u64::try_from(value).unwrap_or(0);
+        match name.as_str() {
+            "search_count" => metrics.search_count = value,
+            "search_latency_micros" => metrics.search_latency_micros = value,
+            "failed_auth_attempts" => metrics.failed_auth_attempts = value,
+            _ => {}
+        }
+    }
+    Ok(metrics)
 }
 
 fn ensure_source_status_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
@@ -1023,6 +1386,9 @@ fn ensure_source_status_columns(conn: &Connection) -> Result<(), rusqlite::Error
     }
     if !columns.iter().any(|column| column == "last_seen") {
         conn.execute_batch("ALTER TABLE sources ADD COLUMN last_seen INTEGER")?;
+    }
+    if !columns.iter().any(|column| column == "last_item_change") {
+        conn.execute_batch("ALTER TABLE sources ADD COLUMN last_item_change INTEGER")?;
     }
     Ok(())
 }
@@ -1225,6 +1591,13 @@ fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
 

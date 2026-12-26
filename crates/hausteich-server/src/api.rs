@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Instant;
 
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
@@ -81,14 +82,16 @@ pub(super) async fn poll(
     headers: HeaderMap,
 ) -> Response {
     let Some(secret) = bearer_token(&headers).map(str::to_string) else {
+        record_failed_auth(&state).await;
         return unauthorized();
     };
     let storage = state.storage.clone();
-    match run_storage(move || storage.poll(&registration_id, &secret)).await {
-        Ok(crate::storage::RegistrationAnswer::Pending) => {
+    let result = tokio::task::spawn_blocking(move || storage.poll(&registration_id, &secret)).await;
+    match result {
+        Ok(Ok(crate::storage::RegistrationAnswer::Pending)) => {
             (StatusCode::OK, Json(PendingResponse { status: "pending" })).into_response()
         }
-        Ok(crate::storage::RegistrationAnswer::Approved(sources)) => {
+        Ok(Ok(crate::storage::RegistrationAnswer::Approved(sources))) => {
             let sources: Vec<_> = sources
                 .into_iter()
                 .map(|source| {
@@ -106,10 +109,20 @@ pub(super) async fn poll(
             )
                 .into_response()
         }
-        Ok(crate::storage::RegistrationAnswer::Denied) => {
+        Ok(Ok(crate::storage::RegistrationAnswer::Denied)) => {
             (StatusCode::OK, Json(json!({"status": "denied"}))).into_response()
         }
-        Err(response) => response,
+        Ok(Err(err)) => {
+            if matches!(err, StorageError::Unauthorized) {
+                record_failed_auth(&state).await;
+            }
+            storage_error_response(err)
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": format!("storage task failed: {err}")})),
+        )
+            .into_response(),
     }
 }
 
@@ -123,13 +136,8 @@ pub(super) async fn put_item(
     headers: HeaderMap,
     payload: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let Some(token) = bearer_token(&headers).map(str::to_string) else {
-        return unauthorized_with("missing or invalid source token");
-    };
-    let storage = state.storage.clone();
-    let auth_source = source_id.clone();
-    if let Err(response) = run_storage(move || storage.authorize_source(&auth_source, &token)).await
-    {
+    let token = bearer_token(&headers).map(str::to_string);
+    if let Err(response) = authorize_source_or_record(&state, &source_id, token).await {
         return response;
     }
     let payload = match payload {
@@ -218,13 +226,8 @@ pub(super) async fn get_fetches(
     Path(source_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(token) = bearer_token(&headers).map(str::to_string) else {
-        return unauthorized_with("missing or invalid source token");
-    };
-    let storage = state.storage.clone();
-    let auth_source = source_id.clone();
-    if let Err(response) = run_storage(move || storage.authorize_source(&auth_source, &token)).await
-    {
+    let token = bearer_token(&headers).map(str::to_string);
+    if let Err(response) = authorize_source_or_record(&state, &source_id, token).await {
         return response;
     }
     let fetches = state.fetches.clone();
@@ -261,13 +264,8 @@ pub(super) async fn put_fetch(
 ) -> Response {
     let (parts, body) = request.into_parts();
     let headers = parts.headers;
-    let Some(token) = bearer_token(&headers).map(str::to_string) else {
-        return unauthorized_with("missing or invalid source token");
-    };
-    let storage = state.storage.clone();
-    let auth_source = source_id.clone();
-    if let Err(response) = run_storage(move || storage.authorize_source(&auth_source, &token)).await
-    {
+    let token = bearer_token(&headers).map(str::to_string);
+    if let Err(response) = authorize_source_or_record(&state, &source_id, token).await {
         return response;
     }
 
@@ -511,13 +509,8 @@ pub(super) async fn delete_item(
     Path((source_id, item_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(token) = bearer_token(&headers).map(str::to_string) else {
-        return unauthorized_with("missing or invalid source token");
-    };
-    let storage = state.storage.clone();
-    let auth_source = source_id.clone();
-    if let Err(response) = run_storage(move || storage.authorize_source(&auth_source, &token)).await
-    {
+    let token = bearer_token(&headers).map(str::to_string);
+    if let Err(response) = authorize_source_or_record(&state, &source_id, token).await {
         return response;
     }
     let storage = state.storage.clone();
@@ -589,13 +582,52 @@ pub(super) async fn search(
         },
         limit: body.limit.unwrap_or(10),
     };
+    let started = Instant::now();
     let storage = state.storage.clone();
-    match run_storage(move || storage.search(&request)).await {
+    let response = match run_storage(move || storage.search(&request)).await {
         Ok(hits) => {
             let hits: Vec<Value> = hits.iter().map(hit_json).collect();
             (StatusCode::OK, Json(json!({ "hits": hits }))).into_response()
         }
         Err(response) => response,
+    };
+    let latency = started.elapsed();
+    let metrics_storage = state.storage.clone();
+    let _ = tokio::task::spawn_blocking(move || metrics_storage.record_search(latency)).await;
+    response
+}
+
+async fn record_failed_auth(state: &AppState) {
+    let storage = state.storage.clone();
+    let _ = tokio::task::spawn_blocking(move || storage.record_failed_auth()).await;
+}
+
+async fn authorize_source_or_record(
+    state: &AppState,
+    source_id: &str,
+    token: Option<String>,
+) -> Result<(), Response> {
+    let Some(token) = token else {
+        record_failed_auth(state).await;
+        return Err(unauthorized_with("missing or invalid source token"));
+    };
+    let storage = state.storage.clone();
+    let auth_source = source_id.to_string();
+    match tokio::task::spawn_blocking(move || storage.authorize_source(&auth_source, &token)).await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => {
+            let failed = matches!(err, StorageError::Unauthorized | StorageError::Forbidden);
+            if failed {
+                record_failed_auth(state).await;
+            }
+            Err(storage_error_response(err))
+        }
+        Err(err) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": format!("storage task failed: {err}")})),
+        )
+            .into_response()),
     }
 }
 

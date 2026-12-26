@@ -8,9 +8,10 @@
 //! and embeddings come from the built-in `potion-multilingual-128M` model in
 //! `ragite-models`.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 
 use super::{
     CoreDocId, DocumentHit, IndexDocument, ModelDescriptor, Passage, PreparedChunk,
@@ -228,6 +229,49 @@ impl SearchCore for RagiteSearchCore {
         let table = self.open_table(conn)?;
         self.ensure_vec0(&connection, &table)?;
         ragite::delete_document(&connection, &table, doc_id.0).map_err(map_ragite_error)
+    }
+
+    fn chunk_counts(&self, conn: &Connection) -> Result<HashMap<String, u64>, SearchError> {
+        let table = self.open_table(conn)?;
+        let sql = format!(
+            "SELECT d.source, COUNT(c.chunk_id)
+             FROM {} d
+             LEFT JOIN {} c ON c.doc_id = d.doc_id
+             GROUP BY d.source",
+            table.documents_table(),
+            table.chunk_rows_table()
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+            })?
+            .collect::<Result<HashMap<_, _>, _>>()?;
+        Ok(rows)
+    }
+
+    fn delete_source(&self, conn: &Connection, source: &str) -> Result<(), SearchError> {
+        let connection = Self::host_connection(conn);
+        let table = self.open_table(conn)?;
+        let document_ids: Vec<i64> = {
+            let sql = format!(
+                "SELECT doc_id FROM {} WHERE source = ?1 ORDER BY doc_id",
+                table.documents_table()
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![source], |row| row.get(0))?
+                .collect::<Result<Vec<i64>, _>>()?;
+            rows
+        };
+        if document_ids.is_empty() {
+            return Ok(());
+        }
+        self.ensure_vec0(&connection, &table)?;
+        for doc_id in document_ids {
+            ragite::delete_document(&connection, &table, doc_id).map_err(map_ragite_error)?;
+        }
+        Ok(())
     }
 
     fn search(

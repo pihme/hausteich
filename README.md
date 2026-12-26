@@ -2,7 +2,7 @@
 
 Working title. A private store for one household's own data, the small counterpart of a data lake: the pond by the house. Part of [Doce Lar](https://github.com/pihme/doce-lar).
 
-Status: the tracer bullet is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, item intake with chunking/indexing, versioned replacement, deletion with parent cascade, paged item listing, item reads, search, WAL-mode SQLite storage with concurrent searches and writer connections, and the original fetch path. The IMAP Rinnsal registers one or more mailboxes as sources, performs incremental sync of message bodies and metadata (attachments are listed in `fields.attachments` only), and while it runs holds a fetch long-poll open for each source so it can return the raw message read-only. It compares each mailbox with the pond's paged item list, delivers only new or changed messages, updates moved messages in place and removes messages that disappeared. Revocation, attachment conversion, the folder and paperless-ngx Rinnsale and the MCP adapter follow in later issues.
+Status: the tracer bullet is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, the owner dashboard and original-fetch status, item intake with chunking/indexing, versioned replacement, deletion with parent cascade, paged item listing, item reads, search, WAL-mode SQLite storage with concurrent searches and writer connections, the original fetch path, and atomic Rinnsal and source revocation. The IMAP Rinnsal registers one or more mailboxes as sources, performs incremental sync of message bodies and metadata (attachments are listed in `fields.attachments` only), and while it runs holds a fetch long-poll open for each source so it can return the raw message read-only. It compares each mailbox with the pond's paged item list, delivers only new or changed messages, updates moved messages in place and removes messages that disappeared. Attachment conversion, the folder and paperless-ngx Rinnsale and the MCP adapter follow in later issues.
 
 ## What it is
 
@@ -110,8 +110,18 @@ Implemented HTTPS endpoints:
 - `GET /v1/sources/{source}/items?after={id}&limit={n}` — paged item list in id order; answers `{"items": [{"id": "...", "version": "..."}]}`. `after` is exclusive by id; `limit` is 1 to 1000 and defaults to 100. Invalid limits answer `422`, an unknown source `404`.
 - `POST /v1/search` — search with `query`, `filters` (`sources`, `kinds`, `author`, `after`, `before`, `container`) and `limit`; answers `{"hits": [...]}` with one grouped hit per item, up to three best passages, item score equal to best chunk score and all item metadata fields.
 - `GET /v1/tls-fingerprint` — the certificate SHA-256 fingerprint (also shown in the admin UI).
-- `GET /` — admin UI: pending registrations, edit proposed source names and kinds, save, approve or deny.
-- `POST /admin/registrations/{registration}` — admin form action endpoint (`action=save|approve|deny`).
+- `GET /` — owner-facing admin UI and dashboard over HTTPS (no login in the first cut, not a search UI): pending registrations, edit proposed source names and kinds, save, approve or deny; registered Rinnsale and sources with online/offline status, last seen, items, chunks, last item change, total SQLite size, search traffic and failed authentication attempts; revoke buttons for a Rinnsal and for each source.
+- `POST /admin/registrations/{registration}` — admin form action endpoint (`action=save|approve|deny|revoke`).
+- `POST /admin/registrations/{registration}/revoke` — revoke a Rinnsal: delete all its sources, items, chunks/search documents and tokens atomically, and remove the registration. The Rinnsal may register again; old tokens stop working. (Aliases: `POST /admin/rinnsale/{registration}/revoke` and `POST /admin/rinnsale/{registration}`.)
+- `POST /admin/sources/{source}/revoke` — revoke one source of a multi-source Rinnsal: delete only that source's items, chunks/search documents and token atomically; the Rinnsal keeps its other sources and tokens. (Alias: `POST /admin/sources/{source}`.)
+
+### Admin dashboard and revocation
+
+The dashboard reads persisted source status from SQLite: a source is online while its `GET /v1/sources/{source}/fetches` long-poll is open, offline when the call ends or the connection drops, and every source is reset to offline on server restart while its last-seen timestamp is kept. Per source it shows the current item count, the chunk count through the search-core boundary, and the last item change (creation, update or deletion). The total SQLite database size is the main database file plus its `-wal` file; the transient `-shm` shared-memory index is not counted.
+
+Search traffic is stored only as aggregate SQLite metrics: total search count and summed latency, displayed as count and average/total latency. Query text is never stored in metrics. Failed authentication attempts (bad or missing registration secrets, bad, missing, revoked or cross-source source tokens) are also stored as an aggregate count. The dashboard flushes any pending in-memory metric deltas before rendering, and searches never block or fail because an unrelated write transaction is in progress.
+
+Revoking a source or a whole Rinnsal runs in one host-owned SQLite write transaction: it deletes the matching search documents and chunks through the search-core boundary, deletes the items and sources (including all child/attachment items), removes tokens, and for a whole Rinnsal removes the registration so the same Rinnsal can register freshly. Any open fetch long-poll or pending fetch for a revoked source is dropped. A failure rolls the whole revocation back, leaving items, chunks and tokens intact.
 
 ### Original fetch wire format
 
