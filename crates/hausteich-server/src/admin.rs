@@ -249,8 +249,9 @@ fn render_dashboard(html: &mut String, dashboard: &DashboardData) {
     html.push_str(&format!(
         "<div id=\"database-size\" data-database-size-bytes=\"{}\">\n\
          <h3>Total SQLite database size</h3>\n\
-         <p><span class=\"database-size-bytes\">{}</span> bytes</p>\n</div>\n",
-        dashboard.database_size_bytes, dashboard.database_size_bytes
+         <p><span class=\"database-size-bytes\">{}</span></p>\n</div>\n",
+        dashboard.database_size_bytes,
+        format_bytes(dashboard.database_size_bytes)
     ));
     html.push_str(&format!(
         "<div id=\"search-traffic\" data-search-count=\"{}\" \
@@ -258,20 +259,21 @@ fn render_dashboard(html: &mut String, dashboard: &DashboardData) {
          data-search-average-latency-micros=\"{average_latency_micros}\">\n\
          <h3>Search traffic</h3>\n\
          <p>Searches: <span class=\"search-count\">{}</span></p>\n\
-         <p>Average latency: <span class=\"search-latency-ms\">{:.3} ms</span> \
-         (total {:.3} ms)</p>\n</div>\n",
+         <p>Average latency: <span class=\"search-latency-ms\">{}</span> \
+         (total {})</p>\n</div>\n",
         dashboard.search_count,
         dashboard.search_total_latency_micros,
-        dashboard.search_count,
-        average_latency_micros as f64 / 1000.0,
-        dashboard.search_total_latency_micros as f64 / 1000.0,
+        format_count(dashboard.search_count),
+        format_duration_micros(average_latency_micros),
+        format_duration_micros(dashboard.search_total_latency_micros),
     ));
     html.push_str(&format!(
         "<div id=\"failed-auth\" data-failed-auth-count=\"{}\">\n\
          <h3>Failed authentication attempts</h3>\n\
          <p>Failed authentication attempts: \
          <span class=\"failed-auth-count\">{}</span></p>\n</div>\n",
-        dashboard.failed_auth_attempts, dashboard.failed_auth_attempts
+        dashboard.failed_auth_attempts,
+        format_count(dashboard.failed_auth_attempts)
     ));
     html.push_str("<section id=\"registered-rinnsale\">\n<h2>Registered Rinnsale</h2>\n");
     if dashboard.rinnsale.is_empty() {
@@ -344,11 +346,11 @@ fn render_source_row(html: &mut String, source: &DashboardSource) {
         escape_html(&source.kind),
         status_text(source.online),
         last_seen_html(source.last_seen),
-        source.item_count,
-        source.chunk_count,
+        format_count(source.item_count),
+        format_count(source.chunk_count),
         source
             .last_item_change_ms
-            .map(|value| value.to_string())
+            .map(format_datetime_ms_utc)
             .unwrap_or_else(|| "never".to_string()),
     ));
     html.push_str("</tr>\n");
@@ -372,7 +374,10 @@ fn status_text(online: bool) -> &'static str {
 
 fn last_seen_html(last_seen: Option<i64>) -> String {
     match last_seen {
-        Some(seconds) => format!("<time data-last-seen=\"{seconds}\">{seconds}</time>"),
+        Some(seconds) => format!(
+            "<time data-last-seen=\"{seconds}\">{}</time>",
+            format_datetime_utc(seconds)
+        ),
         None => "never".to_string(),
     }
 }
@@ -430,4 +435,150 @@ fn escape_html(input: &str) -> String {
         }
     }
     out
+}
+
+/// Renders an epoch-second timestamp as a UTC `YYYY-MM-DD HH:MM` string.
+///
+/// The dashboard shows times in UTC rather than server-local time so the owner
+/// reads a stable, timezone-independent value no matter where the server runs.
+/// Day arithmetic uses Howard Hinnant's `civil_from_days`; the seconds-of-day
+/// remainder is Euclidean so pre-1970 timestamps still render sensibly.
+fn format_datetime_utc(epoch_seconds: i64) -> String {
+    let days = epoch_seconds.div_euclid(86_400);
+    let seconds_of_day = epoch_seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = seconds_of_day / 3_600;
+    let minute = (seconds_of_day % 3_600) / 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+/// Renders an epoch-millisecond timestamp as a UTC `YYYY-MM-DD HH:MM` string.
+fn format_datetime_ms_utc(epoch_millis: i64) -> String {
+    format_datetime_utc(epoch_millis.div_euclid(1_000))
+}
+
+/// Converts days since the Unix epoch into a `(year, month, day)` triple.
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097); // [0, 146_096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    if month <= 2 {
+        year += 1;
+    }
+    (year, month, day)
+}
+
+/// Formats a count truncated to its magnitude with a suffix, e.g. `8.8 K`.
+fn format_count(value: u64) -> String {
+    const UNITS: [&str; 5] = ["K", "M", "G", "T", "P"];
+    if value < 1_000 {
+        return value.to_string();
+    }
+    let mut divisor = 1_000u64;
+    let mut index = 0usize;
+    while index + 1 < UNITS.len() && value >= divisor * 1_000 {
+        divisor *= 1_000;
+        index += 1;
+    }
+    scaled(value, divisor, UNITS[index])
+}
+
+/// Formats a byte count in decimal units, e.g. `12.3 MB`.
+fn format_bytes(value: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
+    let mut divisor = 1u64;
+    let mut index = 0usize;
+    while index + 1 < UNITS.len() && value >= divisor * 1_000 {
+        divisor *= 1_000;
+        index += 1;
+    }
+    scaled(value, divisor, UNITS[index])
+}
+
+/// Formats a microsecond duration truncated to its magnitude, e.g. `350 ms`.
+fn format_duration_micros(micros: u64) -> String {
+    if micros < 1_000_000 {
+        return format!("{} ms", micros / 1_000);
+    }
+    let whole = micros / 1_000_000;
+    let tenths = (micros % 1_000_000) / 100_000;
+    if tenths == 0 {
+        format!("{whole} s")
+    } else {
+        format!("{whole}.{tenths} s")
+    }
+}
+
+/// Renders `value / divisor` with one truncated decimal place and a suffix.
+fn scaled(value: u64, divisor: u64, suffix: &str) -> String {
+    let whole = value / divisor;
+    let tenths = (value % divisor) * 10 / divisor;
+    if tenths == 0 {
+        format!("{whole} {suffix}")
+    } else {
+        format!("{whole}.{tenths} {suffix}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        format_bytes, format_count, format_datetime_ms_utc, format_datetime_utc,
+        format_duration_micros,
+    };
+
+    #[test]
+    fn formats_datetime_in_utc() {
+        assert_eq!(format_datetime_utc(0), "1970-01-01 00:00");
+        assert_eq!(format_datetime_utc(86_400), "1970-01-02 00:00");
+        assert_eq!(format_datetime_utc(946_684_800), "2000-01-01 00:00");
+        assert_eq!(format_datetime_utc(1_798_255_140), "2026-12-26 03:19");
+        assert_eq!(format_datetime_utc(-1), "1969-12-31 23:59");
+    }
+
+    #[test]
+    fn formats_millisecond_timestamps_in_utc() {
+        assert_eq!(
+            format_datetime_ms_utc(1_798_255_140_000),
+            "2026-12-26 03:19"
+        );
+        assert_eq!(format_datetime_ms_utc(999), "1970-01-01 00:00");
+    }
+
+    #[test]
+    fn truncates_counts_to_magnitude() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(516), "516");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1_000), "1 K");
+        assert_eq!(format_count(8_829), "8.8 K");
+        assert_eq!(format_count(999_999), "999.9 K");
+        assert_eq!(format_count(1_234_567), "1.2 M");
+        assert_eq!(format_count(10_000_000), "10 M");
+    }
+
+    #[test]
+    fn truncates_bytes_to_units() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(999), "999 B");
+        assert_eq!(format_bytes(1_000), "1 KB");
+        assert_eq!(format_bytes(12_345_678), "12.3 MB");
+        assert_eq!(format_bytes(45_300_000_000), "45.3 GB");
+    }
+
+    #[test]
+    fn truncates_durations_to_magnitude() {
+        assert_eq!(format_duration_micros(0), "0 ms");
+        assert_eq!(format_duration_micros(350_000), "350 ms");
+        assert_eq!(format_duration_micros(999_000), "999 ms");
+        assert_eq!(format_duration_micros(1_000_000), "1 s");
+        assert_eq!(format_duration_micros(2_000_000), "2 s");
+        assert_eq!(format_duration_micros(2_500_000), "2.5 s");
+    }
 }
