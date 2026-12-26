@@ -468,6 +468,25 @@ impl PinnedClient {
         self.send("GET", &path, None, None, None).await
     }
 
+    /// Reads the stored text and all fields of one item without an application token.
+    pub async fn get_item(
+        &self,
+        source_id: &str,
+        item_id: &str,
+    ) -> Result<ClientResponse, ClientError> {
+        let path = format!(
+            "/v1/sources/{}/items/{}",
+            encode_path_segment(source_id),
+            encode_path_segment(item_id)
+        );
+        self.send("GET", &path, None, None, None).await
+    }
+
+    /// Calls `POST /v1/search` without an application token.
+    pub async fn search<T: Serialize>(&self, request: &T) -> Result<ClientResponse, ClientError> {
+        self.post_json("/v1/search", request).await
+    }
+
     /// Registers a Rinnsal with its name and proposed sources.
     pub async fn register(
         &self,
