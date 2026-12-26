@@ -776,12 +776,8 @@ async fn tc_09_tc_79_tc_96_denial_single_source_revocation_and_reregistration() 
     let denied_registration_id = ts.wait_for_pending_registration().await;
     let html = ts.dashboard().await;
     assert!(pending_section(&html).contains("imap-denied"));
-    ts.decide_registration(
-        &denied_registration_id,
-        "deny",
-        &["Denied mailbox"],
-    )
-    .await;
+    ts.decide_registration(&denied_registration_id, "deny", &["Denied mailbox"])
+        .await;
     let denied_decision = tokio::time::timeout(Duration::from_secs(5), denied_task)
         .await
         .expect("denied registration finishes")
@@ -974,10 +970,7 @@ async fn tc_09_tc_79_tc_96_denial_single_source_revocation_and_reregistration() 
                 "/admin/registrations/{}",
                 fresh_registration.registration_id
             ),
-            &[
-                ("action", "approve"),
-                ("source_0_name", "Fresh mailbox"),
-            ],
+            &[("action", "approve"), ("source_0_name", "Fresh mailbox")],
         )
         .await
         .expect("approval after revocation completes");

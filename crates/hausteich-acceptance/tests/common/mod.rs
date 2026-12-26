@@ -71,12 +71,7 @@ impl TestHausteich {
         }
     }
 
-    pub async fn decide_registration(
-        &self,
-        registration_id: &str,
-        action: &str,
-        names: &[&str],
-    ) {
+    pub async fn decide_registration(&self, registration_id: &str, action: &str, names: &[&str]) {
         let fields = registration_form(action, names);
         let field_refs: Vec<(&str, &str)> = fields
             .iter()

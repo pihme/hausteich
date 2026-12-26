@@ -187,10 +187,7 @@ async fn tc_06_tc_07_admin_edits_approves_and_denies_registrations() {
                 "/admin/registrations/{}",
                 denied_registration.registration_id
             ),
-            &[
-                ("action", "deny"),
-                ("source_0_name", "Temp mailbox"),
-            ],
+            &[("action", "deny"), ("source_0_name", "Temp mailbox")],
         )
         .await
         .expect("denial succeeds");
