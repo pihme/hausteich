@@ -28,6 +28,29 @@ pub struct FetchedMessage {
     pub raw: Vec<u8>,
 }
 
+/// What `EXAMINE` reports about a folder: its UIDVALIDITY token and the
+/// predicted UIDNEXT. Both are optional; a server may omit either.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FolderStatus {
+    pub uidvalidity: Option<String>,
+    pub uidnext: Option<u64>,
+}
+
+/// One message's UID and flags from a body-less flags fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UidFlags {
+    pub uid: u64,
+    pub flags: Vec<String>,
+}
+
+/// One message's UID, flags and raw header bytes from a header-only fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedHeaders {
+    pub uid: u64,
+    pub flags: Vec<String>,
+    pub header: Vec<u8>,
+}
+
 /// Errors returned by the IMAP client.
 #[derive(Debug, thiserror::Error)]
 pub enum ImapError {
@@ -226,9 +249,9 @@ impl ImapSession {
         Ok(folders)
     }
 
-    /// Opens `folder` read-only with `EXAMINE` and returns its UIDVALIDITY
-    /// value when the server reports one.
-    pub async fn examine(&mut self, folder: &str) -> Result<Option<String>, ImapError> {
+    /// Opens `folder` read-only with `EXAMINE` and returns its UIDVALIDITY and
+    /// UIDNEXT values when the server reports them.
+    pub async fn examine(&mut self, folder: &str) -> Result<FolderStatus, ImapError> {
         if folder.contains(['\r', '\n']) {
             return Err(ImapError::Protocol(
                 "folder name must not contain line breaks".to_string(),
@@ -239,7 +262,10 @@ impl ImapSession {
         match result.status {
             CommandStatus::Ok => {
                 self.current_folder = Some(folder.to_string());
-                Ok(parse_uidvalidity(&result.untagged))
+                Ok(FolderStatus {
+                    uidvalidity: parse_uidvalidity(&result.untagged),
+                    uidnext: parse_uidnext(&result.untagged),
+                })
             }
             CommandStatus::No(reason) | CommandStatus::Bad(reason) => {
                 Err(ImapError::FolderRejected {
@@ -302,6 +328,58 @@ impl ImapSession {
             }));
         }
         Ok(None)
+    }
+
+    /// Fetches UID and flags for every message from `start` UID upward, without
+    /// any body. Used to re-read flags cheaply during reconcile.
+    pub async fn uid_fetch_flags(&mut self, start: u64) -> Result<Vec<UidFlags>, ImapError> {
+        let command = format!("UID FETCH {start}:* (UID FLAGS)");
+        let untagged = self.command_ok(&command, &command).await?;
+        let mut out = Vec::new();
+        for response in untagged {
+            let text = response.text();
+            if !text.to_ascii_uppercase().contains("FETCH") {
+                continue;
+            }
+            if let Some(uid) = parse_fetch_uid(&text) {
+                out.push(UidFlags {
+                    uid,
+                    flags: parse_flags(&text),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetches UID, flags and the `Message-ID` header for every message from
+    /// `start` UID upward, without any body. Used to discover new messages and
+    /// their stable ids during reconcile.
+    pub async fn uid_fetch_headers(
+        &mut self,
+        start: u64,
+    ) -> Result<Vec<FetchedHeaders>, ImapError> {
+        let command =
+            format!("UID FETCH {start}:* (UID FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])");
+        let untagged = self.command_ok(&command, &command).await?;
+        let mut out = Vec::new();
+        for response in untagged {
+            let text = response.text();
+            if !text.to_ascii_uppercase().contains("FETCH") {
+                continue;
+            }
+            let Some(literal) = response.literal() else {
+                continue;
+            };
+            let Some(uid) = parse_fetch_uid(&text) else {
+                continue;
+            };
+            out.push(FetchedHeaders {
+                uid,
+                flags: parse_flags(&text),
+                header: literal.to_vec(),
+            });
+        }
+        Ok(out)
     }
 
     /// Sends `LOGOUT` and ends the session.
@@ -602,6 +680,32 @@ fn parse_uidvalidity(responses: &[LogicalResponse]) -> Option<String> {
         return Some(value.to_string());
     }
     None
+}
+
+fn parse_uidnext(responses: &[LogicalResponse]) -> Option<u64> {
+    for response in responses {
+        let text = response.text();
+        let upper = text.to_ascii_uppercase();
+        let Some(position) = upper.find("[UIDNEXT") else {
+            continue;
+        };
+        let rest = text[position + "[UIDNEXT".len()..].trim_start();
+        let value = rest.split(|ch: char| !ch.is_ascii_digit()).next()?;
+        if let Ok(uidnext) = value.parse::<u64>() {
+            return Some(uidnext);
+        }
+    }
+    None
+}
+
+/// The UID of one `* n FETCH (UID <uid> ...)` response, or `None` when the
+/// response carries no UID token.
+fn parse_fetch_uid(text: &str) -> Option<u64> {
+    let upper = text.to_ascii_uppercase();
+    let position = upper.find("UID")?;
+    let rest = text[position + "UID".len()..].trim_start();
+    let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
 }
 
 fn quote_string(value: &str) -> String {

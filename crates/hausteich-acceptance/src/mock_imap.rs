@@ -226,6 +226,18 @@ async fn serve_connection(stream: TcpStream, state: Arc<MockState>) -> std::io::
                             .as_bytes(),
                         )
                         .await?;
+                    let uidnext = {
+                        let mailboxes = state.mailboxes.lock().expect("mailboxes lock");
+                        mailboxes
+                            .get(&folder)
+                            .and_then(|messages| messages.iter().map(|m| m.uid).max())
+                            .map_or(1, |max| max + 1)
+                    };
+                    write_half
+                        .write_all(
+                            format!("* OK [UIDNEXT {uidnext}] Predicted next UID\r\n").as_bytes(),
+                        )
+                        .await?;
                     write_half
                         .write_all(format!("{tag} OK [READ-ONLY] EXAMINE completed\r\n").as_bytes())
                         .await?;
@@ -293,33 +305,71 @@ async fn serve_connection(stream: TcpStream, state: Arc<MockState>) -> std::io::
                         .write_all(format!("{tag} OK SEARCH completed\r\n").as_bytes())
                         .await?;
                 } else if uppercase.starts_with("FETCH ") {
-                    let uid = args
-                        .split_whitespace()
-                        .nth(1)
-                        .and_then(|value| value.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    let message = {
+                    let uid_set = args.split_whitespace().nth(1).unwrap_or_default();
+                    let range = parse_uid_set(uid_set);
+                    let header_only = uppercase.contains("HEADER.FIELDS");
+                    let body_fetch =
+                        uppercase.contains("BODY.PEEK[]") || uppercase.contains("BODY[]");
+                    let messages: Vec<MockMessage> = {
                         let mailboxes = state.mailboxes.lock().expect("mailboxes lock");
                         selected
                             .as_ref()
                             .and_then(|folder| mailboxes.get(folder))
-                            .and_then(|messages| messages.iter().find(|message| message.uid == uid))
                             .cloned()
+                            .unwrap_or_default()
                     };
-                    if let Some(message) = message {
-                        write_half
-                            .write_all(
-                                format!(
-                                    "* 1 FETCH (UID {} FLAGS ({}) BODY[] {{{}}}\r\n",
-                                    message.uid,
-                                    message.flags.join(" "),
-                                    message.raw.len()
+                    let mut seq = 0usize;
+                    for message in messages {
+                        if let Some((start, end)) = range {
+                            if message.uid < start {
+                                continue;
+                            }
+                            if let Some(end) = end {
+                                if message.uid > end {
+                                    continue;
+                                }
+                            }
+                        }
+                        seq += 1;
+                        let flags = message.flags.join(" ");
+                        if header_only {
+                            let header = header_block(&message.raw);
+                            write_half
+                                .write_all(
+                                    format!(
+                                        "* {seq} FETCH (UID {} FLAGS ({flags}) BODY[HEADER.FIELDS (MESSAGE-ID)] {{{}}}\r\n",
+                                        message.uid,
+                                        header.len()
+                                    )
+                                    .as_bytes(),
                                 )
-                                .as_bytes(),
-                            )
-                            .await?;
-                        write_half.write_all(&message.raw).await?;
-                        write_half.write_all(b")\r\n").await?;
+                                .await?;
+                            write_half.write_all(header).await?;
+                            write_half.write_all(b")\r\n").await?;
+                        } else if body_fetch {
+                            write_half
+                                .write_all(
+                                    format!(
+                                        "* {seq} FETCH (UID {} FLAGS ({flags}) BODY[] {{{}}}\r\n",
+                                        message.uid,
+                                        message.raw.len()
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await?;
+                            write_half.write_all(&message.raw).await?;
+                            write_half.write_all(b")\r\n").await?;
+                        } else {
+                            write_half
+                                .write_all(
+                                    format!(
+                                        "* {seq} FETCH (UID {} FLAGS ({flags}))\r\n",
+                                        message.uid
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await?;
+                        }
                     }
                     write_half
                         .write_all(format!("{tag} OK FETCH completed\r\n").as_bytes())
@@ -365,6 +415,37 @@ fn raw_message_id(raw: &[u8]) -> Option<String> {
     let value = text[start..].trim_start().lines().next()?.trim();
     let value = value.trim_start_matches('<').trim_end_matches('>').trim();
     (!value.is_empty()).then(|| value.to_string())
+}
+
+/// Parses a UID set token like `7`, `7:*` or `1:10` into an inclusive range;
+/// `None` means the whole mailbox and `Some(None)` means "from start upward".
+fn parse_uid_set(token: &str) -> Option<(u64, Option<u64>)> {
+    if let Some(start) = token.strip_suffix(":*") {
+        return Some((start.parse().ok()?, None));
+    }
+    if let Some((start, end)) = token.split_once(':') {
+        return Some((start.parse().ok()?, Some(end.parse().ok()?)));
+    }
+    let single = token.parse().ok()?;
+    Some((single, Some(single)))
+}
+
+/// The header section of a raw message, up to and including the blank line that
+/// separates headers from the body.
+fn header_block(raw: &[u8]) -> &[u8] {
+    if let Some(pos) = find_bytes(raw, b"\r\n\r\n") {
+        return &raw[..pos + 4];
+    }
+    if let Some(pos) = find_bytes(raw, b"\n\n") {
+        return &raw[..pos + 2];
+    }
+    raw
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 fn parse_args_quoted(args: &str) -> Vec<String> {

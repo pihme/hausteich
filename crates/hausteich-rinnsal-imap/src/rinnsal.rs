@@ -1,6 +1,6 @@
 //! Registration and incremental sync orchestration for the IMAP Rinnsal.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,9 +10,11 @@ use hausteich_client::{ClientError, FetchTask, PinnedClient, ProposedSource, Reg
 use crate::cache::ContentCache;
 use crate::config::{ConfigError, MailboxConfig, RinnsalConfig};
 use crate::imap::{ImapClient, ImapError, ImapSession};
-use crate::mail::{item_id_of, parse_message, MailError, ParsedMessage};
+use crate::mail::{
+    item_id_of, item_id_of_headers, parse_message, version, MailError, ParsedMessage,
+};
 use crate::state::{RinnsalState, StateError, StoredSource};
-use crate::tree::{AddressTree, ItemAddress};
+use crate::tree::{AddressTree, FolderMeta, ItemAddress};
 
 /// Maximum original size the IMAP Rinnsal delivers, matching the server limit.
 pub const MAX_ORIGINAL_BYTES: usize = 50 * 1024 * 1024;
@@ -549,7 +551,7 @@ impl Rinnsal {
                 .await;
         };
 
-        let uidvalidity = session.examine(&address.folder).await?;
+        let uidvalidity = session.examine(&address.folder).await?.uidvalidity;
         let stored = self
             .tree
             .lock()
@@ -601,7 +603,7 @@ impl Rinnsal {
         session: &mut ImapSession,
         folder: &str,
     ) -> Result<(), ImapError> {
-        let uidvalidity = session.examine(folder).await?;
+        let status = session.examine(folder).await?;
         let uids = session.uid_search_all().await?;
         let mut items = Vec::new();
         for uid in uids {
@@ -613,10 +615,14 @@ impl Rinnsal {
             };
             items.push((uid, parsed.item_id, parsed.flags));
         }
-        self.tree
-            .lock()
-            .expect("address tree lock")
-            .rebuild_folder(folder, uidvalidity, items);
+        self.tree.lock().expect("address tree lock").rebuild_folder(
+            folder,
+            FolderMeta {
+                uidvalidity: status.uidvalidity,
+                uidnext: status.uidnext,
+            },
+            items,
+        );
         Ok(())
     }
 
@@ -691,23 +697,41 @@ impl Rinnsal {
                 source,
             })?;
 
-        // Build the complete snapshot across all configured folders before
-        // reconciling, so a move between folders keeps one stable item. Along
-        // the way, record the address (folder, UID, flags) of each kept item so
-        // the fetch path can locate originals in O(1).
-        let mut snapshot: BTreeMap<String, ParsedMessage> = BTreeMap::new();
-        let mut folder_uidvalidity: HashMap<String, Option<String>> = HashMap::new();
-        let mut uid_by_item: BTreeMap<String, u64> = BTreeMap::new();
+        // The pond's current versions, once per mailbox, against which the
+        // reconcile decides whether an item is new, changed or unchanged.
+        let pond_versions = self.pond_versions(stored).await?;
+
+        // Reconcile each folder incrementally against the address tree. The
+        // tree holds each item's (folder, UID, flags), so a folder can be
+        // re-checked with a UID list and a flags fetch, and only messages that
+        // are new or changed get a body fetch. A move between folders keeps one
+        // stable item: the same id is found in a different folder and re-PUT
+        // with the new container, never deleted and re-added.
+        let mut present: HashMap<String, ItemAddress> = HashMap::new();
+        let mut folder_meta: HashMap<String, FolderMeta> = HashMap::new();
+        let mut to_deliver: Vec<ParsedMessage> = Vec::new();
+        let mut unchanged = 0usize;
+
         for folder in folders {
-            let uidvalidity =
-                session
-                    .examine(&folder)
-                    .await
-                    .map_err(|source| RinnsalError::Imap {
-                        mailbox: mailbox.name.clone(),
-                        source,
-                    })?;
-            folder_uidvalidity.insert(folder.clone(), uidvalidity);
+            let status = session
+                .examine(&folder)
+                .await
+                .map_err(|source| RinnsalError::Imap {
+                    mailbox: mailbox.name.clone(),
+                    source,
+                })?;
+
+            // A UIDVALIDITY change voids the stored uid -> item mapping for this
+            // folder: every UID is treated as new so its id is re-derived from
+            // its headers rather than trusted from the stale index.
+            let uidvalidity_changed = {
+                let tree = self.tree.lock().expect("address tree lock");
+                match (tree.uidvalidity(&folder), &status.uidvalidity) {
+                    (Some(was), Some(now)) => was != now,
+                    _ => false,
+                }
+            };
+
             let uids = session
                 .uid_search_all()
                 .await
@@ -715,105 +739,153 @@ impl Rinnsal {
                     mailbox: mailbox.name.clone(),
                     source,
                 })?;
-            for uid in uids {
-                let Some(message) =
-                    session
-                        .uid_fetch(uid)
-                        .await
-                        .map_err(|source| RinnsalError::Imap {
-                            mailbox: mailbox.name.clone(),
-                            source,
-                        })?
-                else {
-                    continue;
-                };
-                let parsed = parse_message(&message.raw, &message.folder, &message.flags).map_err(
-                    |source| RinnsalError::Mail {
+
+            // Re-read flags for every current UID in one body-less fetch.
+            let flags_by_uid: BTreeMap<u64, Vec<String>> = if let Some(&first) = uids.iter().min() {
+                session
+                    .uid_fetch_flags(first)
+                    .await
+                    .map_err(|source| RinnsalError::Imap {
                         mailbox: mailbox.name.clone(),
-                        folder: message.folder.clone(),
                         source,
-                    },
-                )?;
-                let replace = match snapshot.get(&parsed.item_id) {
-                    None => true,
-                    Some(existing) => {
-                        (existing.folder.as_str(), existing.payload.version.as_str())
-                            > (parsed.folder.as_str(), parsed.payload.version.as_str())
+                    })?
+                    .into_iter()
+                    .map(|entry| (entry.uid, entry.flags))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
+
+            let known_uids: HashSet<u64> = if uidvalidity_changed {
+                HashSet::new()
+            } else {
+                self.tree
+                    .lock()
+                    .expect("address tree lock")
+                    .folder_uids(&folder)
+            };
+            let new_uids: Vec<u64> = uids
+                .iter()
+                .copied()
+                .filter(|uid| !known_uids.contains(uid))
+                .collect();
+
+            // Discover new UIDs from their headers (never bodies).
+            let mut header_item_ids: HashMap<u64, String> = HashMap::new();
+            if let Some(&first_new) = new_uids.iter().min() {
+                let headers = session
+                    .uid_fetch_headers(first_new)
+                    .await
+                    .map_err(|source| RinnsalError::Imap {
+                        mailbox: mailbox.name.clone(),
+                        source,
+                    })?;
+                for fetched in headers {
+                    if !known_uids.contains(&fetched.uid) {
+                        if let Some(item_id) = item_id_of_headers(&fetched.header) {
+                            header_item_ids.insert(fetched.uid, item_id);
+                        }
                     }
-                };
-                if replace {
-                    uid_by_item.insert(parsed.item_id.clone(), uid);
-                    snapshot.insert(parsed.item_id.clone(), parsed);
                 }
             }
-        }
 
-        // Record addresses only (no content) for the O(1) original fetch path.
-        // Cached bodies are validated against this tree at fetch time, so no
-        // cache invalidation is needed here.
-        {
-            let items = snapshot.iter().map(|(item_id, parsed)| {
-                let uid = uid_by_item
-                    .get(item_id)
-                    .expect("a snapshot entry has a UID");
-                (
-                    item_id.clone(),
+            folder_meta.insert(
+                folder.clone(),
+                FolderMeta {
+                    uidvalidity: status.uidvalidity,
+                    uidnext: status.uidnext,
+                },
+            );
+
+            for uid in uids {
+                let flags = flags_by_uid.get(&uid).cloned().unwrap_or_default();
+
+                // Resolve the stable id: from the tree for a known UID, from the
+                // header for a new one, else from the full body hash.
+                let known_id = if uidvalidity_changed {
+                    None
+                } else {
+                    self.tree
+                        .lock()
+                        .expect("address tree lock")
+                        .item_for_uid(&folder, uid)
+                        .map(str::to_string)
+                };
+                let mut fetched_body: Option<Option<Vec<u8>>> = None;
+                let item_id =
+                    if let Some(id) = known_id {
+                        id
+                    } else if let Some(id) = header_item_ids.get(&uid).cloned() {
+                        id
+                    } else {
+                        let raw = session.uid_fetch_body(uid).await.map_err(|source| {
+                            RinnsalError::Imap {
+                                mailbox: mailbox.name.clone(),
+                                source,
+                            }
+                        })?;
+                        fetched_body = Some(raw.clone());
+                        match raw {
+                            Some(raw) => match item_id_of(&raw) {
+                                Some(id) => id,
+                                None => continue,
+                            },
+                            None => continue,
+                        }
+                    };
+
+                // The version is a pure function of folder and flags, so an
+                // unchanged message is recognised without reading its body.
+                if pond_versions.get(&item_id).map(String::as_str)
+                    == Some(version(&folder, &flags).as_str())
+                {
+                    unchanged += 1;
+                    present.insert(
+                        item_id,
+                        ItemAddress {
+                            folder: folder.clone(),
+                            uid,
+                            flags,
+                        },
+                    );
+                    continue;
+                }
+
+                let raw =
+                    match fetched_body.take() {
+                        Some(already) => already,
+                        None => session.uid_fetch_body(uid).await.map_err(|source| {
+                            RinnsalError::Imap {
+                                mailbox: mailbox.name.clone(),
+                                source,
+                            }
+                        })?,
+                    };
+                let Some(raw) = raw else {
+                    continue;
+                };
+                let parsed =
+                    parse_message(&raw, &folder, &flags).map_err(|source| RinnsalError::Mail {
+                        mailbox: mailbox.name.clone(),
+                        folder: folder.clone(),
+                        source,
+                    })?;
+                present.insert(
+                    parsed.item_id.clone(),
                     ItemAddress {
-                        folder: parsed.folder.clone(),
-                        uid: *uid,
-                        flags: parsed.flags.clone(),
+                        folder: folder.clone(),
+                        uid,
+                        flags,
                     },
-                )
-            });
-            self.tree
-                .lock()
-                .expect("address tree lock")
-                .replace_all(items, folder_uidvalidity);
+                );
+                to_deliver.push(parsed);
+            }
         }
 
-        let pond_items =
-            self.client
-                .list_all_items(&stored.id)
-                .await
-                .map_err(|source| match source {
-                    ClientError::UnexpectedStatus { status, body }
-                        if matches!(status, 401 | 403) =>
-                    {
-                        RinnsalError::SourceTokenRejected {
-                            source_name: stored.name.clone(),
-                            source_id: stored.id.clone(),
-                            status,
-                            body,
-                        }
-                    }
-                    ClientError::UnexpectedStatus { status, body } => {
-                        RinnsalError::ListingRejected {
-                            source_name: stored.name.clone(),
-                            source_id: stored.id.clone(),
-                            status,
-                            body,
-                        }
-                    }
-                    other => RinnsalError::ListingClient {
-                        source_name: stored.name.clone(),
-                        source_id: stored.id.clone(),
-                        source: Box::new(other),
-                    },
-                })?;
-        let pond_versions: BTreeMap<String, String> = pond_items
-            .into_iter()
-            .map(|item| (item.id, item.version))
-            .collect();
+        let messages = present.len();
 
         let mut delivered = 0;
-        let mut unchanged = 0;
-        for parsed in snapshot.values() {
-            if pond_versions.get(&parsed.item_id).map(String::as_str)
-                == Some(parsed.payload.version.as_str())
-            {
-                unchanged += 1;
-                continue;
-            }
+        for parsed in to_deliver {
             let response = self
                 .client
                 .put_item(&stored.id, &parsed.item_id, &stored.token, &parsed.payload)
@@ -849,7 +921,7 @@ impl Rinnsal {
         let mut deleted = 0;
         for item_id in pond_versions
             .keys()
-            .filter(|item_id| !snapshot.contains_key(*item_id))
+            .filter(|item_id| !present.contains_key(*item_id))
         {
             let response = self
                 .client
@@ -883,14 +955,61 @@ impl Rinnsal {
             }
         }
 
+        // Replace the tree with the reconciled snapshot, so the fetch path keeps
+        // locating originals in O(1) from the addresses the reconcile just saw.
+        self.tree
+            .lock()
+            .expect("address tree lock")
+            .replace_all(present, folder_meta);
+
         Ok(MailboxSyncReport {
             mailbox: mailbox.name.clone(),
             source_id: stored.id.clone(),
-            messages: snapshot.len(),
+            messages,
             delivered,
             deleted,
             unchanged,
         })
+    }
+
+    /// Lists a source's items from the pond and returns their versions by id.
+    async fn pond_versions(
+        &self,
+        stored: &StoredSource,
+    ) -> Result<BTreeMap<String, String>, RinnsalError> {
+        let pond_items =
+            self.client
+                .list_all_items(&stored.id)
+                .await
+                .map_err(|source| match source {
+                    ClientError::UnexpectedStatus { status, body }
+                        if matches!(status, 401 | 403) =>
+                    {
+                        RinnsalError::SourceTokenRejected {
+                            source_name: stored.name.clone(),
+                            source_id: stored.id.clone(),
+                            status,
+                            body,
+                        }
+                    }
+                    ClientError::UnexpectedStatus { status, body } => {
+                        RinnsalError::ListingRejected {
+                            source_name: stored.name.clone(),
+                            source_id: stored.id.clone(),
+                            status,
+                            body,
+                        }
+                    }
+                    other => RinnsalError::ListingClient {
+                        source_name: stored.name.clone(),
+                        source_id: stored.id.clone(),
+                        source: Box::new(other),
+                    },
+                })?;
+        Ok(pond_items
+            .into_iter()
+            .map(|item| (item.id, item.version))
+            .collect())
     }
 }
 

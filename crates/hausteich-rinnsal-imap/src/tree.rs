@@ -9,7 +9,7 @@
 //! - global `item id -> address` for the O(1) original lookup;
 //! - per-folder `uid -> item id` for reconcile after a UIDVALIDITY change.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Where one synced item lives in its mailbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,10 +19,18 @@ pub struct ItemAddress {
     pub flags: Vec<String>,
 }
 
-/// State of one mailbox folder: its UIDVALIDITY and the uid -> item id index.
+/// Metadata `EXAMINE` reports for one folder: its UIDVALIDITY token and the
+/// predicted UIDNEXT.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderMeta {
+    pub uidvalidity: Option<String>,
+    pub uidnext: Option<u64>,
+}
+
+/// State of one mailbox folder: its metadata and the uid -> item id index.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FolderState {
-    pub uidvalidity: Option<String>,
+    pub meta: FolderMeta,
     pub by_uid: HashMap<u64, String>,
 }
 
@@ -48,7 +56,14 @@ impl AddressTree {
     pub fn uidvalidity(&self, folder: &str) -> Option<&str> {
         self.folders
             .get(folder)
-            .and_then(|state| state.uidvalidity.as_deref())
+            .and_then(|state| state.meta.uidvalidity.as_deref())
+    }
+
+    /// The stored UIDNEXT of a folder, if the server reported one.
+    pub fn uidnext(&self, folder: &str) -> Option<u64> {
+        self.folders
+            .get(folder)
+            .and_then(|state| state.meta.uidnext)
     }
 
     /// The item id at a UID in a folder, for reconcile.
@@ -56,6 +71,14 @@ impl AddressTree {
         self.folders
             .get(folder)
             .and_then(|state| state.by_uid.get(&uid).map(String::as_str))
+    }
+
+    /// The set of UIDs this tree currently knows for a folder.
+    pub fn folder_uids(&self, folder: &str) -> HashSet<u64> {
+        self.folders
+            .get(folder)
+            .map(|state| state.by_uid.keys().copied().collect())
+            .unwrap_or_default()
     }
 
     /// Number of items in the tree.
@@ -69,19 +92,19 @@ impl AddressTree {
     }
 
     /// Replaces the whole tree with one snapshot: every item's address plus the
-    /// examined folders and their UIDVALIDITY values.
-    pub fn replace_all<I>(&mut self, items: I, folders: HashMap<String, Option<String>>)
+    /// examined folders and their metadata.
+    pub fn replace_all<I>(&mut self, items: I, folders: HashMap<String, FolderMeta>)
     where
         I: IntoIterator<Item = (String, ItemAddress)>,
     {
         let mut by_item = HashMap::new();
         let mut by_folder: HashMap<String, FolderState> = folders
             .into_iter()
-            .map(|(folder, uidvalidity)| {
+            .map(|(folder, meta)| {
                 (
                     folder,
                     FolderState {
-                        uidvalidity,
+                        meta,
                         by_uid: HashMap::new(),
                     },
                 )
@@ -102,7 +125,7 @@ impl AddressTree {
     /// Replaces one folder's subtree after a UIDVALIDITY change forced a
     /// re-scan of that folder. Items that used to live in this folder but are
     /// absent from `items` are dropped.
-    pub fn rebuild_folder<I>(&mut self, folder: &str, uidvalidity: Option<String>, items: I)
+    pub fn rebuild_folder<I>(&mut self, folder: &str, meta: FolderMeta, items: I)
     where
         I: IntoIterator<Item = (u64, String, Vec<String>)>,
     {
@@ -119,13 +142,8 @@ impl AddressTree {
                 },
             );
         }
-        self.folders.insert(
-            folder.to_string(),
-            FolderState {
-                uidvalidity,
-                by_uid,
-            },
-        );
+        self.folders
+            .insert(folder.to_string(), FolderState { meta, by_uid });
     }
 }
 
@@ -145,8 +163,20 @@ mod tests {
     fn replace_all_builds_both_index_views() {
         let mut tree = AddressTree::new();
         let mut folders = HashMap::new();
-        folders.insert("INBOX".to_string(), Some("1".to_string()));
-        folders.insert("Archive".to_string(), Some("7".to_string()));
+        folders.insert(
+            "INBOX".to_string(),
+            FolderMeta {
+                uidvalidity: Some("1".to_string()),
+                uidnext: Some(4),
+            },
+        );
+        folders.insert(
+            "Archive".to_string(),
+            FolderMeta {
+                uidvalidity: Some("7".to_string()),
+                uidnext: Some(10),
+            },
+        );
 
         tree.replace_all(
             vec![
@@ -161,9 +191,12 @@ mod tests {
         assert_eq!(tree.get("missing"), None);
         assert_eq!(tree.uidvalidity("INBOX"), Some("1"));
         assert_eq!(tree.uidvalidity("Archive"), Some("7"));
+        assert_eq!(tree.uidnext("INBOX"), Some(4));
+        assert_eq!(tree.uidnext("Archive"), Some(10));
         assert_eq!(tree.item_for_uid("INBOX", 3), Some("a"));
         assert_eq!(tree.item_for_uid("Archive", 9), Some("b"));
         assert_eq!(tree.item_for_uid("INBOX", 9), None);
+        assert_eq!(tree.folder_uids("INBOX"), [3].into_iter().collect());
         assert_eq!(tree.len(), 2);
     }
 
@@ -171,8 +204,20 @@ mod tests {
     fn rebuild_folder_drops_stale_entries_and_keeps_others() {
         let mut tree = AddressTree::new();
         let mut folders = HashMap::new();
-        folders.insert("INBOX".to_string(), Some("1".to_string()));
-        folders.insert("Archive".to_string(), Some("7".to_string()));
+        folders.insert(
+            "INBOX".to_string(),
+            FolderMeta {
+                uidvalidity: Some("1".to_string()),
+                uidnext: None,
+            },
+        );
+        folders.insert(
+            "Archive".to_string(),
+            FolderMeta {
+                uidvalidity: Some("7".to_string()),
+                uidnext: None,
+            },
+        );
         tree.replace_all(
             vec![
                 ("a".to_string(), address("INBOX", 3)),
@@ -184,7 +229,10 @@ mod tests {
         // INBOX is renumbered: uid 3 becomes uid 30 for item "a".
         tree.rebuild_folder(
             "INBOX",
-            Some("2".to_string()),
+            FolderMeta {
+                uidvalidity: Some("2".to_string()),
+                uidnext: Some(31),
+            },
             vec![(30, "a".to_string(), vec!["\\Seen".to_string()])],
         );
 
@@ -192,6 +240,7 @@ mod tests {
         assert_eq!(tree.item_for_uid("INBOX", 30), Some("a"));
         assert_eq!(tree.item_for_uid("INBOX", 3), None, "old UID is dropped");
         assert_eq!(tree.uidvalidity("INBOX"), Some("2"));
+        assert_eq!(tree.uidnext("INBOX"), Some(31));
         // Archive is untouched.
         assert_eq!(tree.get("b"), Some(&address("Archive", 9)));
         assert_eq!(tree.len(), 2);
