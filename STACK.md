@@ -35,7 +35,7 @@ The derived requirements are in [RAGITE.md](RAGITE.md) and are consolidated in R
 | Point | Status |
 | --- | --- |
 | Hausteich's server is written in Rust. Hausteich bundles SQLite and owns the connection and transaction; RAGite has to be usable as a Rust library with that context. | decided |
-| The first cut enables the `ragite-models` feature `potion-multilingual-128M` (MIT, 101 languages), covering English, German, Spanish and Portuguese. The table's model descriptor stores its id, dimension and cutoff; the built-in default cutoff is 1.0 until calibrated privately. | decided |
+| The first cut enables the `ragite-models` feature `potion-multilingual-128M` (MIT, 101 languages), covering English, German, Spanish and Portuguese. The table's model descriptor stores its id, dimension and cutoff; the built-in default cutoff is 1.0, and Hausteich's calibrated cutoff for `potion-multilingual-128M` is 0.75 (paraphrases <= ~0.50 cosine distance, unrelated tokens ~0.95), stored in the table descriptor. | decided |
 | Vector search in RAGite goes through sqlite-vec, which as far as known compares against every stored vector. With 10 GB of mail that may be one to three million chunks. There is no performance target and no measurement commitment in the spec; the owner tests on his machine. If RAGite is not good enough, it is replaced. | accepted risk |
 | Hausteich is RAGite's reference user. What it needs is collected in [RAGITE.md](RAGITE.md). | decided |
 | Hausteich uses the RAGite Rust library and the `ragite-chunking` registry with the host-owned SQLite connection and transaction. | decided |

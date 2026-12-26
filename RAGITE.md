@@ -55,7 +55,7 @@ The first-cut embedding model is the built-in `potion-multilingual-128M` (MIT, 1
 Done when: a build with `potion-multilingual-128M` embeds and searches text in all four languages, and the table reports the model's technical id.
 
 **RAGITE-10: Cutoff follows the model**
-The maximum cosine distance used by vector search belongs to the model in use. A build or table using a different model must not silently apply the cutoff measured for `potion-retrieval-32M`. For `potion-multilingual-128M` the table's model descriptor stores the cutoff; the built-in default is `1.0` until calibrated privately.
+The maximum cosine distance used by vector search belongs to the model in use. A build or table using a different model must not silently apply the cutoff measured for `potion-retrieval-32M`. For `potion-multilingual-128M` the table's model descriptor stores the cutoff; the built-in default is `1.0`. Hausteich's calibrated cutoff is `0.75`, stored in the table descriptor: in synthetic acceptance calibration, same-language paraphrases and cross-language semantic queries are within ~0.50 cosine distance, while an unrelated query for a replaced-only token (`xylophonequartz` against `New title\nnewword only in the second version`) is 0.9485; 0.75 rejects the unrelated vector while keeping semantic hits.
 Done when: the cutoff for `potion-multilingual-128M` is recorded and a test shows it is applied; changing the model does not require editing the search logic.
 
 **RAGITE-11: Full-text search for the target languages**
