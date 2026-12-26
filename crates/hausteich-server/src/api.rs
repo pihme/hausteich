@@ -60,7 +60,9 @@ pub(super) async fn register(
             kind: source.kind,
         })
         .collect();
-    match state.storage.register(&body.name, &sources) {
+    let name = body.name;
+    let storage = state.storage.clone();
+    match run_storage(move || storage.register(&name, &sources)).await {
         Ok(created) => (
             StatusCode::CREATED,
             Json(RegisterResponse {
@@ -69,7 +71,7 @@ pub(super) async fn register(
             }),
         )
             .into_response(),
-        Err(err) => storage_error_response(err),
+        Err(response) => response,
     }
 }
 
@@ -78,10 +80,11 @@ pub(super) async fn poll(
     Path(registration_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(secret) = bearer_token(&headers) else {
+    let Some(secret) = bearer_token(&headers).map(str::to_string) else {
         return unauthorized();
     };
-    match state.storage.poll(&registration_id, secret) {
+    let storage = state.storage.clone();
+    match run_storage(move || storage.poll(&registration_id, &secret)).await {
         Ok(crate::storage::RegistrationAnswer::Pending) => {
             (StatusCode::OK, Json(PendingResponse { status: "pending" })).into_response()
         }
@@ -106,7 +109,7 @@ pub(super) async fn poll(
         Ok(crate::storage::RegistrationAnswer::Denied) => {
             (StatusCode::OK, Json(json!({"status": "denied"}))).into_response()
         }
-        Err(err) => storage_error_response(err),
+        Err(response) => response,
     }
 }
 
@@ -120,11 +123,14 @@ pub(super) async fn put_item(
     headers: HeaderMap,
     payload: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let Some(token) = bearer_token(&headers) else {
+    let Some(token) = bearer_token(&headers).map(str::to_string) else {
         return unauthorized_with("missing or invalid source token");
     };
-    if let Err(err) = state.storage.authorize_source(&source_id, token) {
-        return storage_error_response(err);
+    let storage = state.storage.clone();
+    let auth_source = source_id.clone();
+    if let Err(response) = run_storage(move || storage.authorize_source(&auth_source, &token)).await
+    {
+        return response;
     }
     let payload = match payload {
         Ok(Json(value)) => value,
@@ -146,7 +152,8 @@ pub(super) async fn put_item(
                 .into_response();
         }
     };
-    match state.storage.put_item(&source_id, &item_id, input) {
+    let storage = state.storage.clone();
+    match run_storage(move || storage.put_item(&source_id, &item_id, input)).await {
         Ok(outcome) => {
             let (status, item) = match outcome {
                 PutItemOutcome::Created(item) => (StatusCode::CREATED, item),
@@ -155,7 +162,7 @@ pub(super) async fn put_item(
             };
             (status, Json(item_json(&item, true))).into_response()
         }
-        Err(err) => storage_error_response(err),
+        Err(response) => response,
     }
 }
 
@@ -163,14 +170,10 @@ pub(super) async fn get_item(
     State(state): State<AppState>,
     Path((source_id, item_id)): Path<(String, String)>,
 ) -> Response {
-    match state.storage.get_item(&source_id, &item_id) {
+    let storage = state.storage.clone();
+    match run_storage(move || storage.get_item(&source_id, &item_id)).await {
         Ok(item) => (StatusCode::OK, Json(item_json(&item, true))).into_response(),
-        Err(StorageError::ItemNotFound) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": "item not found"})),
-        )
-            .into_response(),
-        Err(err) => storage_error_response(err),
+        Err(response) => response,
     }
 }
 
@@ -215,15 +218,20 @@ pub(super) async fn get_fetches(
     Path(source_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(token) = bearer_token(&headers) else {
+    let Some(token) = bearer_token(&headers).map(str::to_string) else {
         return unauthorized_with("missing or invalid source token");
     };
-    if let Err(err) = state.storage.authorize_source(&source_id, token) {
-        return storage_error_response(err);
+    let storage = state.storage.clone();
+    let auth_source = source_id.clone();
+    if let Err(response) = run_storage(move || storage.authorize_source(&auth_source, &token)).await
+    {
+        return response;
     }
-    let (rx, guard) = match state.fetches.register_long_poll(&source_id) {
+    let fetches = state.fetches.clone();
+    let poll_source = source_id;
+    let (rx, guard) = match run_storage(move || fetches.register_long_poll(&poll_source)).await {
         Ok(registered) => registered,
-        Err(err) => return storage_error_response(err),
+        Err(response) => return response,
     };
     let stream = LongPollStream {
         rx,
@@ -253,25 +261,29 @@ pub(super) async fn put_fetch(
 ) -> Response {
     let (parts, body) = request.into_parts();
     let headers = parts.headers;
-    let Some(token) = bearer_token(&headers) else {
+    let Some(token) = bearer_token(&headers).map(str::to_string) else {
         return unauthorized_with("missing or invalid source token");
     };
-    if let Err(err) = state.storage.authorize_source(&source_id, token) {
-        return storage_error_response(err);
+    let storage = state.storage.clone();
+    let auth_source = source_id.clone();
+    if let Err(response) = run_storage(move || storage.authorize_source(&auth_source, &token)).await
+    {
+        return response;
     }
 
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
-        .filter(|value| !value.is_empty());
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
     let Some(content_type) = content_type else {
         return validation_response("fetch PUT requires a Content-Type media type");
     };
     let essence = content_type
         .split(';')
         .next()
-        .unwrap_or(content_type)
+        .unwrap_or(&content_type)
         .trim()
         .to_ascii_lowercase();
 
@@ -293,9 +305,14 @@ pub(super) async fn put_fetch(
                 ))
             }
         };
-        return match state.fetches.complete_fetch(&source_id, &fetch_id, outcome) {
+        let fetches = state.fetches.clone();
+        let fetch_source = source_id.clone();
+        let fetch = fetch_id.clone();
+        return match run_storage(move || fetches.complete_fetch(&fetch_source, &fetch, outcome))
+            .await
+        {
             Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(err) => storage_error_response(err),
+            Err(response) => response,
         };
     }
 
@@ -307,38 +324,50 @@ pub(super) async fn put_fetch(
                 .get(header::CONTENT_LENGTH)
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse::<u64>().ok());
-            return finish_fetch_too_large(&state, &source_id, &fetch_id, size);
+            return finish_fetch_too_large(&state, &source_id, &fetch_id, size).await;
         }
     };
     if bytes.len() > max {
-        return finish_fetch_too_large(&state, &source_id, &fetch_id, Some(bytes.len() as u64));
+        return finish_fetch_too_large(&state, &source_id, &fetch_id, Some(bytes.len() as u64))
+            .await;
     }
 
-    match state.fetches.complete_fetch(
-        &source_id,
-        &fetch_id,
-        FetchOutcome::Original {
-            media_type: content_type.to_string(),
-            bytes: bytes.to_vec(),
-        },
-    ) {
+    let fetches = state.fetches.clone();
+    let fetch_source = source_id;
+    let fetch = fetch_id;
+    match run_storage(move || {
+        fetches.complete_fetch(
+            &fetch_source,
+            &fetch,
+            FetchOutcome::Original {
+                media_type: content_type,
+                bytes: bytes.to_vec(),
+            },
+        )
+    })
+    .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(err) => storage_error_response(err),
+        Err(response) => response,
     }
 }
 
-fn finish_fetch_too_large(
+async fn finish_fetch_too_large(
     state: &AppState,
     source_id: &str,
     fetch_id: &str,
     size: Option<u64>,
 ) -> Response {
-    match state
-        .fetches
-        .complete_fetch(source_id, fetch_id, FetchOutcome::TooLarge { size })
+    let fetches = state.fetches.clone();
+    let fetch_source = source_id.to_string();
+    let fetch = fetch_id.to_string();
+    match run_storage(move || {
+        fetches.complete_fetch(&fetch_source, &fetch, FetchOutcome::TooLarge { size })
+    })
+    .await
     {
         Ok(()) => payload_too_large_response(state.fetches.max_original_bytes, size),
-        Err(err) => storage_error_response(err),
+        Err(response) => response,
     }
 }
 
@@ -384,18 +413,22 @@ pub(super) async fn get_original(
     State(state): State<AppState>,
     Path((source_id, item_id)): Path<(String, String)>,
 ) -> Response {
-    let item = match state.storage.get_item(&source_id, &item_id) {
+    let storage = state.storage.clone();
+    let read_source = source_id.clone();
+    let item = match run_storage(move || storage.get_item(&read_source, &item_id)).await {
         Ok(item) => item,
-        Err(err) => return storage_error_response(err),
+        Err(response) => return response,
     };
+    let fetches = state.fetches.clone();
+    let fetch_source = source_id;
+    let external_id = item.external_id.clone();
+    let locator = item.locator.clone();
     let created =
-        match state
-            .fetches
-            .create_fetch(&source_id, &item.external_id, item.locator.clone())
+        match run_storage(move || fetches.create_fetch(&fetch_source, &external_id, locator)).await
         {
             Ok(Some(created)) => created,
             Ok(None) => return original_unavailable(),
-            Err(err) => return storage_error_response(err),
+            Err(response) => return response,
         };
     let (fetch_id, rx) = created;
     let mut guard = state.fetches.pending_guard(fetch_id);
@@ -459,8 +492,9 @@ pub(super) async fn list_items(
             }
         },
     };
-    let after = query.after.as_deref().filter(|after| !after.is_empty());
-    match state.storage.list_items(&source_id, after, limit) {
+    let after = query.after.filter(|after| !after.is_empty());
+    let storage = state.storage.clone();
+    match run_storage(move || storage.list_items(&source_id, after.as_deref(), limit)).await {
         Ok(items) => {
             let items: Vec<Value> = items
                 .into_iter()
@@ -468,7 +502,7 @@ pub(super) async fn list_items(
                 .collect();
             (StatusCode::OK, Json(json!({"items": items}))).into_response()
         }
-        Err(err) => storage_error_response(err),
+        Err(response) => response,
     }
 }
 
@@ -477,15 +511,19 @@ pub(super) async fn delete_item(
     Path((source_id, item_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(token) = bearer_token(&headers) else {
+    let Some(token) = bearer_token(&headers).map(str::to_string) else {
         return unauthorized_with("missing or invalid source token");
     };
-    if let Err(err) = state.storage.authorize_source(&source_id, token) {
-        return storage_error_response(err);
+    let storage = state.storage.clone();
+    let auth_source = source_id.clone();
+    if let Err(response) = run_storage(move || storage.authorize_source(&auth_source, &token)).await
+    {
+        return response;
     }
-    match state.storage.delete_item(&source_id, &item_id) {
+    let storage = state.storage.clone();
+    match run_storage(move || storage.delete_item(&source_id, &item_id)).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(err) => storage_error_response(err),
+        Err(response) => response,
     }
 }
 
@@ -551,12 +589,26 @@ pub(super) async fn search(
         },
         limit: body.limit.unwrap_or(10),
     };
-    match state.storage.search(&request) {
+    let storage = state.storage.clone();
+    match run_storage(move || storage.search(&request)).await {
         Ok(hits) => {
             let hits: Vec<Value> = hits.iter().map(hit_json).collect();
             (StatusCode::OK, Json(json!({ "hits": hits }))).into_response()
         }
-        Err(err) => storage_error_response(err),
+        Err(response) => response,
+    }
+}
+
+async fn run_storage<T: Send + 'static>(
+    op: impl FnOnce() -> Result<T, StorageError> + Send + 'static,
+) -> Result<T, Response> {
+    match tokio::task::spawn_blocking(op).await {
+        Ok(result) => result.map_err(storage_error_response),
+        Err(err) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": format!("storage task failed: {err}")})),
+        )
+            .into_response()),
     }
 }
 
@@ -726,6 +778,12 @@ pub(super) fn storage_error_response(err: StorageError) -> Response {
             Json(json!({"error": "fetch not found"})),
         )
             .into_response(),
+        StorageError::Busy => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "1")],
+            Json(json!({"error": "database is busy; retry later"})),
+        )
+            .into_response(),
         StorageError::Unauthorized => unauthorized(),
         StorageError::Forbidden => (
             StatusCode::FORBIDDEN,
@@ -761,5 +819,24 @@ pub(super) fn storage_error_response(err: StorageError) -> Response {
             Json(json!({"error": other.to_string()})),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // TC-31: a busy database is reported as a retryable 503 response.
+    #[test]
+    fn tc_31_busy_error_maps_to_retryable_service_unavailable() {
+        let response = storage_error_response(StorageError::Busy);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("1")
+        );
     }
 }

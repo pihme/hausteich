@@ -19,19 +19,38 @@ use super::{
 
 const TABLE_NAME: &str = "hausteich";
 
+/// Hausteich's calibrated maximum cosine distance for `potion-multilingual-128M`.
+///
+/// RAGite's built-in descriptor leaves the cutoff at the model default `1.0`,
+/// which keeps every vector in a small index: an unrelated synthetic token can
+/// sit at cosine distance ~0.95. Synthetic acceptance calibration measured
+/// same-language paraphrases and cross-language semantic translations at
+/// <= ~0.50 cosine distance, while the old-only token query
+/// `xylophonequartz` against `New title\nnewword only in the second version`
+/// was 0.9485. A cutoff of `0.75` rejects unrelated vectors while retaining
+/// genuine semantic hits. The technical id and dimension still come from
+/// `ragite-models`; only this model-specific cutoff is calibrated here.
+const CALIBRATED_COSINE_CUTOFF: f64 = 0.75;
+
 pub(crate) struct RagiteSearchCore {
     descriptor: ragite::ModelDescriptor,
 }
 
 impl RagiteSearchCore {
-    /// Builds the core from the built-in model descriptor in `ragite-models`.
+    /// Builds the core from the built-in model descriptor in `ragite-models`,
+    /// replacing only its cutoff with Hausteich's calibrated value.
     pub(crate) fn new() -> Result<Self, SearchError> {
-        let Some(descriptor) = ragite_models::default_model() else {
+        let Some(builtin) = ragite_models::default_model() else {
             return Err(SearchError::Embedding(
                 "RAGite build has no built-in model; enable ragite-models feature potion-multilingual-128M"
                     .to_string(),
             ));
         };
+        let descriptor = ragite::ModelDescriptor::new(
+            builtin.id(),
+            builtin.dimension(),
+            CALIBRATED_COSINE_CUTOFF,
+        );
         Ok(Self { descriptor })
     }
 
@@ -61,6 +80,34 @@ impl RagiteSearchCore {
                 self.descriptor.id()
             ))),
         }
+    }
+
+    /// Registers sqlite-vec's `vec0` module on `connection`.
+    ///
+    /// At the pinned RAGite revision, `replace_document` and `delete_document`
+    /// prepare statements against the `vec0` table before any code path calls
+    /// the crate's private `vec::ensure`. That is harmless on the connection
+    /// that created the table, but pooled host connections each need the module
+    /// registered. `search_documents` is the public RAGite call that registers
+    /// it; a limit of zero keeps this a registration-only query.
+    fn ensure_vec0(
+        &self,
+        connection: &ragite::Connection,
+        table: &ragite::Table,
+    ) -> Result<(), SearchError> {
+        let vector = vec![1.0_f32; self.descriptor.dimension()];
+        let query_embedding = ragite::QueryEmbedding {
+            model_id: self.descriptor.id().to_string(),
+            vector,
+        };
+        let request = ragite::SearchRequest {
+            query_text: None,
+            query_embedding: Some(&query_embedding),
+            limit: Some(0),
+            candidate_filter: None,
+        };
+        ragite::search_documents(connection, table, &request).map_err(map_ragite_error)?;
+        Ok(())
     }
 }
 
@@ -142,6 +189,9 @@ impl SearchCore for RagiteSearchCore {
     ) -> Result<CoreDocId, SearchError> {
         let connection = Self::host_connection(conn);
         let table = self.open_table(conn)?;
+        if document.replace_doc_id.is_some() {
+            self.ensure_vec0(&connection, &table)?;
+        }
         let ragite_document = ragite::Document {
             source: &document.source,
             text: &document.text,
@@ -176,6 +226,7 @@ impl SearchCore for RagiteSearchCore {
     fn delete(&self, conn: &Connection, doc_id: CoreDocId) -> Result<(), SearchError> {
         let connection = Self::host_connection(conn);
         let table = self.open_table(conn)?;
+        self.ensure_vec0(&connection, &table)?;
         ragite::delete_document(&connection, &table, doc_id.0).map_err(map_ragite_error)
     }
 
@@ -638,13 +689,14 @@ mod tests {
         let builtin = ragite_models::default_model().expect("built-in model");
         assert_eq!(descriptor.id, builtin.id());
         assert_eq!(descriptor.dimension, builtin.dimension());
-        assert_eq!(descriptor.cosine_cutoff, builtin.cosine_cutoff());
         assert_eq!(
             descriptor.id,
             ragite_models::potion_multilingual_128m::TECHNICAL_ID
         );
         assert_eq!(descriptor.dimension, 256);
-        assert_eq!(descriptor.cosine_cutoff, 1.0);
+        assert_eq!(descriptor.cosine_cutoff, super::CALIBRATED_COSINE_CUTOFF);
+        assert_eq!(descriptor.cosine_cutoff, 0.75);
+        assert_ne!(descriptor.cosine_cutoff, builtin.cosine_cutoff());
 
         let conn = test_conn();
         core.initialize(&conn).expect("initialize schema");
@@ -657,7 +709,8 @@ mod tests {
             .expect("RAGite table meta row");
         assert_eq!(model_id, builtin.id());
         assert_eq!(dimension, 256);
-        assert_eq!(cutoff, 1.0);
+        assert_eq!(cutoff, super::CALIBRATED_COSINE_CUTOFF);
+        assert_eq!(cutoff, 0.75);
 
         let mut stmt = conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -902,6 +955,121 @@ mod tests {
         assert_eq!(documents, 1);
         assert_eq!(chunks, 1);
         assert_eq!(stale, 0);
+    }
+
+    // TC-17, TC-92: QA replacement regression. Replacing v1 with v2 removes
+    // the old chunk and vector rows, and the calibrated cutoff rejects a query
+    // for a token that existed only in the replaced text (its cosine distance
+    // to the new passage is ~0.9485, above the 0.75 cutoff).
+    #[test]
+    fn tc_17_tc_92_replacement_drops_old_only_token_from_search() {
+        let core = RagiteSearchCore::new().expect("RAGite core");
+        let conn = test_conn();
+        core.initialize(&conn).expect("initialize schema");
+
+        let v1 = core
+            .prepare(&IndexDocument {
+                source: "src".to_string(),
+                format: "text/plain".to_string(),
+                title: Some("Old title".to_string()),
+                text: "xylophonequartz only in the first version".to_string(),
+                replace_doc_id: None,
+            })
+            .expect("prepare v1");
+        let doc_id = core.store(&conn, &v1).expect("store v1");
+        insert_host_item(&conn, doc_id);
+
+        let old_chunk_id: i64 = conn
+            .query_row(
+                "SELECT chunk_id FROM hausteich_chunk_rows WHERE doc_id = ?1 LIMIT 1",
+                params![doc_id.0],
+                |row| row.get(0),
+            )
+            .expect("v1 chunk row");
+        let old_vector_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM hausteich_vec WHERE rowid = ?1",
+                params![old_chunk_id],
+                |row| row.get(0),
+            )
+            .expect("v1 vector row");
+        assert_eq!(old_vector_count, 1);
+
+        let v2 = core
+            .prepare(&IndexDocument {
+                source: "src".to_string(),
+                format: "text/plain".to_string(),
+                title: Some("New title".to_string()),
+                text: "newword only in the second version".to_string(),
+                replace_doc_id: Some(doc_id),
+            })
+            .expect("prepare v2");
+        let replaced = core.store(&conn, &v2).expect("store v2");
+        assert_eq!(replaced, doc_id);
+
+        let old_token_hits = core
+            .search(&conn, &search_request("xylophonequartz"))
+            .expect("search old-only token")
+            .hits;
+        assert!(
+            old_token_hits.is_empty(),
+            "replaced-only token must not hit via cosine cutoff: {old_token_hits:?}"
+        );
+
+        let new_hits = core
+            .search(&conn, &search_request("newword"))
+            .expect("search new-only token")
+            .hits;
+        assert_eq!(new_hits.len(), 1);
+        assert_eq!(new_hits[0].doc_id, doc_id);
+        assert!(new_hits[0]
+            .passages
+            .iter()
+            .any(|passage| passage.text == "newword only in the second version"));
+
+        let remaining_chunk_ids: Vec<i64> = conn
+            .prepare("SELECT chunk_id FROM hausteich_chunk_rows WHERE doc_id = ?1")
+            .expect("prepare chunk query")
+            .query_map(params![doc_id.0], |row| row.get(0))
+            .expect("query chunk ids")
+            .collect::<Result<_, _>>()
+            .expect("collect chunk ids");
+        assert_eq!(remaining_chunk_ids.len(), 1);
+        assert!(!remaining_chunk_ids.contains(&old_chunk_id));
+        let chunk_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM hausteich_chunk_rows", [], |row| {
+                row.get(0)
+            })
+            .expect("chunk row count");
+        assert_eq!(chunk_rows, 1);
+        let old_chunk_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM hausteich_chunk_rows WHERE chunk_id = ?1",
+                params![old_chunk_id],
+                |row| row.get(0),
+            )
+            .expect("old chunk row count");
+        assert_eq!(old_chunk_rows, 0);
+        let vector_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM hausteich_vec", [], |row| row.get(0))
+            .expect("vector row count");
+        assert_eq!(vector_rows, 1);
+        let old_vector_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM hausteich_vec WHERE rowid = ?1",
+                params![old_chunk_id],
+                |row| row.get(0),
+            )
+            .expect("old vector row count");
+        assert_eq!(old_vector_rows, 0);
+        let new_vector_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM hausteich_vec WHERE rowid = ?1",
+                params![remaining_chunk_ids[0]],
+                |row| row.get(0),
+            )
+            .expect("new vector row count");
+        assert_eq!(new_vector_rows, 1);
     }
 
     // Replacing an item preserves its stable RAGite doc_id and atomically

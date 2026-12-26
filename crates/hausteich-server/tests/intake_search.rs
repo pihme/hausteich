@@ -798,8 +798,11 @@ async fn tc_61_model_descriptor_and_sqlite_persistence() {
         assert_eq!(model_id, builtin.id());
         assert_eq!(dimension, builtin.dimension() as i64);
         assert_eq!(dimension, 256);
-        assert!((cutoff - builtin.cosine_cutoff()).abs() < f64::EPSILON);
-        assert_eq!(cutoff, 1.0);
+        assert_eq!(cutoff, 0.75);
+        assert!(
+            (cutoff - builtin.cosine_cutoff()).abs() > f64::EPSILON,
+            "Hausteich stores its calibrated cutoff, not the model default"
+        );
 
         let mut stmt = conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -969,6 +972,104 @@ async fn tc_12_tc_17_same_version_noop_and_new_version_replaces_item() {
 
     // A different external id is created, not updated.
     assert_eq!(put_item(&ts, &source, "msg-2", &v2).await.status, 201);
+}
+
+// TC-17, TC-92: QA replacement regression. Replacing an item drops the old
+// chunk and vector rows, and a POST /v1/search for a token that existed only
+// in the replaced text returns no hit; the new version and new-only token are
+// searchable.
+#[tokio::test]
+async fn tc_17_tc_92_replacement_drops_old_only_token_from_search() {
+    let ts = TestServer::start().await;
+    let source = approve_source(&ts, "INBOX", "mail").await;
+
+    let v1 = json!({
+        "version": "v1",
+        "format": "text/plain",
+        "title": "Old title",
+        "author": "Alice",
+        "text": "xylophonequartz only in the first version"
+    });
+    assert_eq!(put_item(&ts, &source, "msg-1", &v1).await.status, 201);
+
+    let db_path = ts.data_dir.join("hausteich.sqlite3");
+    let old_chunk_id: i64 = {
+        let conn = rusqlite::Connection::open(&db_path).expect("open database");
+        conn.query_row(
+            "SELECT chunk_id FROM hausteich_chunk_rows LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("v1 chunk id")
+    };
+
+    let v2 = json!({
+        "version": "v2",
+        "format": "text/plain",
+        "title": "New title",
+        "author": "Bob",
+        "text": "newword only in the second version"
+    });
+    let replaced = put_item(&ts, &source, "msg-1", &v2).await;
+    assert_eq!(replaced.status, 200, "body: {}", replaced.text());
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open database");
+        let chunk_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM hausteich_chunk_rows", [], |row| {
+                row.get(0)
+            })
+            .expect("chunk row count");
+        let vector_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM hausteich_vec_rowids", [], |row| {
+                row.get(0)
+            })
+            .expect("vector row count");
+        let old_chunk_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM hausteich_chunk_rows WHERE chunk_id = ?1",
+                [old_chunk_id],
+                |row| row.get(0),
+            )
+            .expect("old chunk row count");
+        let old_vector_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM hausteich_vec_rowids WHERE rowid = ?1",
+                [old_chunk_id],
+                |row| row.get(0),
+            )
+            .expect("old vector row count");
+        assert_eq!(chunk_rows, 1, "only the replacement chunk remains");
+        assert_eq!(vector_rows, 1, "only the replacement vector remains");
+        assert_eq!(old_chunk_rows, 0, "old chunk id is gone");
+        assert_eq!(old_vector_rows, 0, "old vector row is gone");
+    }
+
+    let stale = search(&ts, &json!({"query": "xylophonequartz", "limit": 10})).await;
+    assert_eq!(stale.status, 200);
+    let stale: Value = stale.json().expect("search JSON");
+    assert!(
+        stale["hits"].as_array().unwrap().is_empty(),
+        "replaced-only token must return no hit: {stale}"
+    );
+
+    let fresh = search(&ts, &json!({"query": "newword", "limit": 10})).await;
+    assert_eq!(fresh.status, 200);
+    let fresh: Value = fresh.json().expect("search JSON");
+    let hits = fresh["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["id"], "msg-1");
+    assert_eq!(hits[0]["version"], "v2");
+    assert_eq!(hits[0]["title"], "New title");
+    assert_eq!(hits[0]["author"], "Bob");
+    assert!(hits[0]["passages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|passage| passage["text"]
+            .as_str()
+            .unwrap()
+            .contains("newword only in the second version")));
 }
 
 // TC-12, TC-14, TC-17, TC-90, TC-92: a new version replaces text, all common
