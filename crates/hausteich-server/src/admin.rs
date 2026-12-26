@@ -13,8 +13,6 @@ use crate::storage::{
 use crate::tls::colon_fingerprint;
 use crate::AppState;
 
-const KINDS: [&str; 3] = ["mail", "file", "document"];
-
 pub(super) async fn index(State(state): State<AppState>) -> Response {
     let storage = state.storage.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -57,14 +55,6 @@ pub(super) async fn decide(
 
     let storage = state.storage.clone();
     let result = match action {
-        "save" => {
-            tokio::task::spawn_blocking(move || {
-                storage
-                    .update_proposed_sources(&registration_id, &edits)
-                    .map(|_| Vec::new())
-            })
-            .await
-        }
         "approve" => {
             tokio::task::spawn_blocking(move || {
                 storage
@@ -87,7 +77,7 @@ pub(super) async fn decide(
         _ => {
             return (
                 StatusCode::BAD_REQUEST,
-                "unknown admin action; expected save, approve, deny or revoke",
+                "unknown admin action; expected approve, deny or revoke",
             )
                 .into_response()
         }
@@ -151,7 +141,7 @@ pub(super) async fn revoke_source(
 }
 
 fn parse_edits(fields: &BTreeMap<String, String>) -> Result<Vec<SourceEdit>, String> {
-    let mut by_position: BTreeMap<i64, (Option<String>, Option<String>)> = BTreeMap::new();
+    let mut by_position: BTreeMap<i64, Option<String>> = BTreeMap::new();
     for (key, value) in fields {
         let Some(rest) = key.strip_prefix("source_") else {
             continue;
@@ -162,25 +152,16 @@ fn parse_edits(fields: &BTreeMap<String, String>) -> Result<Vec<SourceEdit>, Str
         let Ok(position) = position_text.parse::<i64>() else {
             continue;
         };
-        let entry = by_position.entry(position).or_default();
-        match field {
-            "name" => entry.0 = Some(value.clone()),
-            "kind" => entry.1 = Some(value.clone()),
-            _ => {}
+        if field == "name" {
+            by_position.insert(position, Some(value.clone()));
         }
     }
 
     let mut edits = Vec::with_capacity(by_position.len());
-    for (position, (name, kind)) in by_position {
+    for (position, name) in by_position {
         let name =
             name.ok_or_else(|| format!("source at position {position} is missing a name"))?;
-        let kind =
-            kind.ok_or_else(|| format!("source at position {position} is missing a kind"))?;
-        edits.push(SourceEdit {
-            position,
-            name,
-            kind,
-        });
+        edits.push(SourceEdit { position, name });
     }
     Ok(edits)
 }
@@ -395,23 +376,16 @@ fn render_registration(html: &mut String, registration: &PendingRegistration) {
     for source in &registration.sources {
         let position = source.position;
         let name = escape_html(&source.name);
+        let kind = escape_html(&source.kind);
         html.push_str("<tr>\n<td><input type=\"text\" name=\"source_");
         html.push_str(&position.to_string());
         html.push_str("_name\" value=\"");
         html.push_str(&name);
-        html.push_str("\"></td>\n<td><select name=\"source_");
-        html.push_str(&position.to_string());
-        html.push_str("_kind\">\n");
-        for kind in KINDS {
-            let selected = if kind == source.kind { " selected" } else { "" };
-            html.push_str(&format!(
-                "<option value=\"{kind}\"{selected}>{kind}</option>\n"
-            ));
-        }
-        html.push_str("</select></td>\n</tr>\n");
+        html.push_str("\"></td>\n<td>");
+        html.push_str(&kind);
+        html.push_str("</td>\n</tr>\n");
     }
     html.push_str("</tbody>\n</table>\n");
-    html.push_str("<button type=\"submit\" name=\"action\" value=\"save\">Save changes</button>\n");
     html.push_str("<button type=\"submit\" name=\"action\" value=\"approve\">Approve</button>\n");
     html.push_str("<button type=\"submit\" name=\"action\" value=\"deny\">Deny</button>\n");
     html.push_str("</form>\n</article>\n");

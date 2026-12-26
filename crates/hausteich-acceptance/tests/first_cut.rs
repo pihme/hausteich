@@ -284,14 +284,8 @@ async fn tc_01_tc_03_tc_72_tc_73_tc_74_tc_75_tc_79_tc_91_tc_92_tc_93_tc_94_tc_96
     assert!(pending.contains("Personal"), "proposed source shown");
     assert!(html.contains("source_0_name"), "owner can edit sources");
 
-    // Owner edits the proposed source name and saves while it stays pending.
-    ts.decide_registration(&registration_id, "save", &[("Personal mailbox", "mail")])
-        .await;
-    let html = ts.dashboard().await;
-    assert!(pending_section(&html).contains("Personal mailbox"));
-
-    // Owner approves with the edited source.
-    ts.decide_registration(&registration_id, "approve", &[("Personal mailbox", "mail")])
+    // Owner approves with an edited source name.
+    ts.decide_registration(&registration_id, "approve", &["Personal mailbox"])
         .await;
     let decision = tokio::time::timeout(Duration::from_secs(5), registration_task)
         .await
@@ -782,12 +776,8 @@ async fn tc_09_tc_79_tc_96_denial_single_source_revocation_and_reregistration() 
     let denied_registration_id = ts.wait_for_pending_registration().await;
     let html = ts.dashboard().await;
     assert!(pending_section(&html).contains("imap-denied"));
-    ts.decide_registration(
-        &denied_registration_id,
-        "deny",
-        &[("Denied mailbox", "mail")],
-    )
-    .await;
+    ts.decide_registration(&denied_registration_id, "deny", &["Denied mailbox"])
+        .await;
     let denied_decision = tokio::time::timeout(Duration::from_secs(5), denied_task)
         .await
         .expect("denied registration finishes")
@@ -846,16 +836,8 @@ async fn tc_09_tc_79_tc_96_denial_single_source_revocation_and_reregistration() 
     let registration_id = ts.wait_for_pending_registration().await;
     ts.decide_registration(
         &registration_id,
-        "save",
-        &[("Personal mailbox", "mail"), ("Work mailbox", "mail")],
-    )
-    .await;
-    let html = ts.dashboard().await;
-    assert!(pending_section(&html).contains("Personal mailbox"));
-    ts.decide_registration(
-        &registration_id,
         "approve",
-        &[("Personal mailbox", "mail"), ("Work mailbox", "mail")],
+        &["Personal mailbox", "Work mailbox"],
     )
     .await;
     let decision = tokio::time::timeout(Duration::from_secs(5), multi_task)
@@ -988,11 +970,7 @@ async fn tc_09_tc_79_tc_96_denial_single_source_revocation_and_reregistration() 
                 "/admin/registrations/{}",
                 fresh_registration.registration_id
             ),
-            &[
-                ("action", "approve"),
-                ("source_0_name", "Fresh mailbox"),
-                ("source_0_kind", "mail"),
-            ],
+            &[("action", "approve"), ("source_0_name", "Fresh mailbox")],
         )
         .await
         .expect("approval after revocation completes");
