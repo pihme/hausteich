@@ -260,7 +260,7 @@ Unless a case says otherwise:
 
 ## REQ-61
 
-- **TC-61** The first cut enables the built-in `potion-multilingual-128M` model through `ragite-models`; embeddings run locally on CPU; the table model descriptor stores id, dimension and cutoff with default cutoff 1.0.
+- **TC-61** The first cut enables the built-in `potion-multilingual-128M` model through `ragite-models`; embeddings run locally on CPU; the table model descriptor stores id and dimension from `ragite-models` and Hausteich's calibrated cutoff 0.75 (the model default is 1.0), and the calibrated cutoff is applied to search.
 
 ## REQ-62
 
