@@ -652,6 +652,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "hausteich-acceptance"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hausteich-client",
+ "hausteich-mcp",
+ "hausteich-rinnsal-imap",
+ "hausteich-server",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "hausteich-client"
 version = "0.1.0"
 dependencies = [

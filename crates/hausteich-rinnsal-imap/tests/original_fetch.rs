@@ -289,6 +289,10 @@ async fn tc_27_tc_28_tc_70_imap_rinnsal_reports_gone_and_does_not_trust_locator(
     assert_eq!(real.status, 200);
     assert_eq!(real.body, raw);
 
+    // Serving one fetch ends that long-poll round trip; wait until the
+    // Rinnsal has reopened it before issuing the next fetch.
+    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+
     let forged_response = ts
         .client
         .get_original(&source.id, "msg-not-in-mailbox")

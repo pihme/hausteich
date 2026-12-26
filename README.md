@@ -32,6 +32,7 @@ The workspace under `crates/` has:
 - `crates/hausteich-client` — the pinned HTTPS client used by Rinnsale, the MCP adapter and tests (SHA-256 certificate pinning, registration polling, item delivery, paged item listing, deletion, item reads, search and original fetch long-poll/delivery/error protocol).
 - `crates/hausteich-rinnsal-imap` — the long-running IMAP Rinnsal binary. It proposes its mailboxes as sources, polls for approval, stores source tokens locally, reads configured IMAP folders read-only, delivers message bodies and metadata to Hausteich, and holds the per-source fetch long-poll while running to hand out raw messages as `message/rfc822`.
 - `crates/hausteich-mcp` — the separate stdio MCP adapter binary offering `search`, `get_item` and `get_original` over the query interface.
+- `crates/hausteich-acceptance` — the offline first-cut acceptance suite that assembles the server, admin UI, IMAP Rinnsal, MCP adapter and a synthetic mock IMAP mailbox.
 
 Later crates for the folder and paperless-ngx Rinnsale are added under `crates/` as separate binaries/crates.
 
@@ -44,6 +45,16 @@ nix develop ./nix/reference-env -c cargo fetch --locked
 nix develop ./nix/reference-env -c ./scripts/fetch-ragite-model.sh
 nix develop ./nix/reference-env -c cargo test --workspace
 ```
+
+### Run the first-cut acceptance suite
+
+The first-cut acceptance suite runs the real assembled stack end to end with synthetic fixtures and a mock IMAP server — no real accounts, tokens or external services:
+
+```bash
+nix develop ./nix/reference-env -c cargo test -p hausteich-acceptance
+```
+
+It registers and approves (or denies) a Rinnsal through the admin UI, syncs a mailbox with the IMAP Rinnsal, searches in English, German, Spanish and Portuguese, checks changed and deleted items, fetches originals with the Rinnsal running and stopped (including `503`/`410` and the non-fallback rule), verifies dashboard metrics and online status, exercises all three MCP tools through the adapter, and revokes a single source and a whole Rinnsal. The test names cite the TESTSPEC cases (TC-1, TC-3, TC-9, TC-72..75, TC-79, TC-91..94, TC-96 and TC-97).
 
 Run the server:
 
