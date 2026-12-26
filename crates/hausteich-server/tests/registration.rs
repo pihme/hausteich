@@ -65,7 +65,8 @@ async fn tc_04_registration_proposes_multiple_sources_and_validates_them() {
     assert!(html.contains("Work mailbox"));
     assert!(html.contains("source_0_name"));
     assert!(html.contains("source_1_name"));
-    assert!(html.contains("value=\"mail\""));
+    assert!(!html.contains("source_0_kind"));
+    assert!(html.contains(">mail<"));
 
     let no_sources = ts
         .client
@@ -99,8 +100,8 @@ async fn tc_04_registration_proposes_multiple_sources_and_validates_them() {
 }
 
 // TC-6, TC-7: the admin UI shows a pending registration, lets the owner edit
-// proposed source names and kinds, and approves or denies it. Polling answers
-// approved with sources+tokens or denied.
+// proposed source names (the kind is read-only), and approves or denies it.
+// Polling answers approved with sources+tokens or denied.
 #[tokio::test]
 async fn tc_06_tc_07_admin_edits_approves_and_denies_registrations() {
     let ts = TestServer::start().await;
@@ -120,44 +121,8 @@ async fn tc_06_tc_07_admin_edits_approves_and_denies_registrations() {
     assert!(html.contains("INBOX"));
     assert!(html.contains("Archive"));
 
-    // Save edited source names and kinds while the registration stays pending.
-    let saved = ts
-        .client
-        .post_form(
-            &format!(
-                "/admin/registrations/{}",
-                approved_registration.registration_id
-            ),
-            &[
-                ("action", "save"),
-                ("source_0_name", "Home mailbox"),
-                ("source_0_kind", "mail"),
-                ("source_1_name", "Document archive"),
-                ("source_1_kind", "document"),
-            ],
-        )
-        .await
-        .expect("save succeeds");
-    assert_eq!(saved.status, 303);
-
-    let state = ts
-        .client
-        .poll_registration(
-            &approved_registration.registration_id,
-            &approved_registration.secret,
-        )
-        .await
-        .expect("poll succeeds");
-    assert_eq!(state, RegistrationState::Pending);
-
-    let page = ts.client.get("/").await.expect("admin UI loads");
-    let html = page.text();
-    assert!(html.contains("Home mailbox"));
-    assert!(html.contains("Document archive"));
-    assert!(!html.contains(">INBOX<"));
-
-    // Approve with another edit; the approved answer carries the edited sources
-    // and one distinct token per source (TC-8).
+    // Approve with edited names; the approved answer carries the edited sources
+    // and one distinct token per source (TC-8). The kind stays as proposed.
     let approved = ts
         .client
         .post_form(
@@ -168,9 +133,7 @@ async fn tc_06_tc_07_admin_edits_approves_and_denies_registrations() {
             &[
                 ("action", "approve"),
                 ("source_0_name", "Home mailbox"),
-                ("source_0_kind", "mail"),
                 ("source_1_name", "Scanned archive"),
-                ("source_1_kind", "document"),
             ],
         )
         .await
@@ -193,7 +156,7 @@ async fn tc_06_tc_07_admin_edits_approves_and_denies_registrations() {
     assert_eq!(sources[0].name, "Home mailbox");
     assert_eq!(sources[0].kind, "mail");
     assert_eq!(sources[1].name, "Scanned archive");
-    assert_eq!(sources[1].kind, "document");
+    assert_eq!(sources[1].kind, "mail");
     assert_ne!(sources[0].id, sources[1].id);
     assert!(!sources[0].token.is_empty());
     assert!(!sources[1].token.is_empty());
@@ -227,7 +190,6 @@ async fn tc_06_tc_07_admin_edits_approves_and_denies_registrations() {
             &[
                 ("action", "deny"),
                 ("source_0_name", "Temp mailbox"),
-                ("source_0_kind", "mail"),
             ],
         )
         .await

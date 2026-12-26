@@ -49,7 +49,7 @@ REST over HTTPS (TLS), JSON bodies, paths under `/v1`.
 
 **REQ-6** The Rinnsal polls `GET /v1/registrations/{registration}` with `Authorization: Bearer <secret>`. The answer is `pending`, `approved` or `denied`.
 
-**REQ-7** The owner uses the admin UI (section 7) to review a pending registration, edit the proposed source names and kinds, and approve or deny the Rinnsal.
+**REQ-7** The owner uses the admin UI (section 7) to review a pending registration, edit the proposed source names, and approve or deny the Rinnsal.
 
 **REQ-8** On approval, Hausteich creates the sources and returns them, each with its own token, in the registration answer. A Rinnsal sends a source's token as `Authorization: Bearer …` and can write only to that source. The Rinnsal stores its tokens locally.
 
@@ -271,7 +271,7 @@ How an AI uses the pond:
 
 **REQ-76** Hausteich serves an owner-facing web UI on the local network. In the first cut it has no login; an owner login is deferred until after the first cut. It is not a search UI: applications still query through the interface in section 6.
 
-**REQ-77** The UI shows pending Rinnsal registrations and lets the owner approve or deny them and edit the proposed source names and kinds.
+**REQ-77** The UI shows pending Rinnsal registrations and lets the owner approve or deny them and edit the proposed source names.
 
 **REQ-78** The dashboard lists registered Rinnsale and their sources with:
 

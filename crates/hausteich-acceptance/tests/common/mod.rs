@@ -75,7 +75,7 @@ impl TestHausteich {
         &self,
         registration_id: &str,
         action: &str,
-        names: &[(&str, &str)],
+        names: &[&str],
     ) {
         let fields = registration_form(action, names);
         let field_refs: Vec<(&str, &str)> = fields
@@ -110,11 +110,10 @@ impl TestHausteich {
     }
 }
 
-pub fn registration_form(action: &str, names: &[(&str, &str)]) -> Vec<(String, String)> {
+pub fn registration_form(action: &str, names: &[&str]) -> Vec<(String, String)> {
     let mut fields: Vec<(String, String)> = vec![("action".to_string(), action.to_string())];
-    for (index, (name, kind)) in names.iter().enumerate() {
-        fields.push((format!("source_{index}_name"), name.to_string()));
-        fields.push((format!("source_{index}_kind"), kind.to_string()));
+    for (index, name) in names.iter().enumerate() {
+        fields.push((format!("source_{index}_name"), (*name).to_string()));
     }
     fields
 }
