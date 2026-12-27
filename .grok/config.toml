@@ -1,0 +1,7 @@
+# stdio MCP for this repo's knowledge/ bundle.
+# Requires okf (okf-memory/okf-agent-memory) on PATH.
+[mcp_servers.okf-memory]
+command = "/bin/sh"
+args = ["-c", "root=$(git rev-parse --show-toplevel) && exec okf mcp \"$root/knowledge\""]
+enabled = true
+startup_timeout_sec = 10
