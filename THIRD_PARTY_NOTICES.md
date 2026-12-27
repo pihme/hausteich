@@ -19,7 +19,6 @@ This file is generated from dependency metadata. Update it with every dependency
 | axum | 0.8.9 | MIT |
 | axum-core | 0.5.6 | MIT |
 | base64 | 0.13.1 | MIT/Apache-2.0 |
-| base64 | 0.22.1 | MIT OR Apache-2.0 |
 | base64 | 0.23.1 | MIT OR Apache-2.0 |
 | bit-vec | 0.9.1 | Apache-2.0 OR MIT |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 |
