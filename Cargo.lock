@@ -1144,8 +1144,8 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "ragite"
-version = "0.0.0"
-source = "git+https://github.com/pihme/ragite?rev=eb49842e94b70413cdccb981973172065fec1fb6#eb49842e94b70413cdccb981973172065fec1fb6"
+version = "2.0.0"
+source = "git+https://github.com/pihme/ragite?tag=ragite%2Fv2.0.0#0bfa840295954166ffe862181a23b9a742d716e6"
 dependencies = [
  "cc",
  "ragite-chunking",
@@ -1156,24 +1156,25 @@ dependencies = [
 
 [[package]]
 name = "ragite-chunking"
-version = "0.0.0"
-source = "git+https://github.com/pihme/ragite?rev=eb49842e94b70413cdccb981973172065fec1fb6#eb49842e94b70413cdccb981973172065fec1fb6"
+version = "2.0.0"
+source = "git+https://github.com/pihme/ragite?tag=ragite%2Fv2.0.0#0bfa840295954166ffe862181a23b9a742d716e6"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "ragite-embedding"
-version = "0.0.0"
-source = "git+https://github.com/pihme/ragite?rev=eb49842e94b70413cdccb981973172065fec1fb6#eb49842e94b70413cdccb981973172065fec1fb6"
+version = "2.0.0"
+source = "git+https://github.com/pihme/ragite?tag=ragite%2Fv2.0.0#0bfa840295954166ffe862181a23b9a742d716e6"
 
 [[package]]
 name = "ragite-models"
-version = "0.0.0"
-source = "git+https://github.com/pihme/ragite?rev=eb49842e94b70413cdccb981973172065fec1fb6#eb49842e94b70413cdccb981973172065fec1fb6"
+version = "2.0.0"
+source = "git+https://github.com/pihme/ragite?tag=ragite%2Fv2.0.0#0bfa840295954166ffe862181a23b9a742d716e6"
 dependencies = [
  "model2vec-rs",
  "ragite-embedding",
+ "sha2",
 ]
 
 [[package]]
