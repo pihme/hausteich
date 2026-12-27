@@ -123,10 +123,10 @@ This file is generated from dependency metadata. Update it with every dependency
 | quote | 1.0.47 | MIT OR Apache-2.0 |
 | r-efi | 5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
 | r-efi | 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
-| ragite | 0.0.0 | MIT OR Apache-2.0 |
-| ragite-chunking | 0.0.0 | MIT OR Apache-2.0 |
-| ragite-embedding | 0.0.0 | MIT OR Apache-2.0 |
-| ragite-models | 0.0.0 | MIT OR Apache-2.0 |
+| ragite | 2.0.0 | MIT OR Apache-2.0 |
+| ragite-chunking | 2.0.0 | MIT OR Apache-2.0 |
+| ragite-embedding | 2.0.0 | MIT OR Apache-2.0 |
+| ragite-models | 2.0.0 | MIT OR Apache-2.0 |
 | rand | 0.9.5 | MIT OR Apache-2.0 |
 | rand_chacha | 0.9.0 | MIT OR Apache-2.0 |
 | rand_core | 0.9.5 | MIT OR Apache-2.0 |
@@ -231,8 +231,8 @@ This file is generated from dependency metadata. Update it with every dependency
 | --- | --- | --- | --- |
 | SQLite | 3.x (bundled by `libsqlite3-sys` 0.41.0) | Public Domain | The bundled SQLite amalgamation is in the public domain; see https://www.sqlite.org/copyright.html. The `libsqlite3-sys` crate is MIT. |
 | sqlite-vec | 0.1.9 | MIT OR Apache-2.0 | Source commit `e9f598abfa0c06b328d8fe5da9c3760cce74be10` (tag `v0.1.9`). Compiled statically into `ragite` and registered on Hausteich's SQLite connection; copyright (c) 2024 Alex Garcia. |
-| RAGite | commit `eb49842e94b70413cdccb981973172065fec1fb6` | MIT OR Apache-2.0 | Rust library, chunkers, embedding contract and models crate. RAGite's bundled SQLite headers and Unicode61 tables are public domain; its HTML named character references are BSD-3-Clause (below). |
-| potion-multilingual-128M | Hugging Face `minishlab/potion-multilingual-128M` at commit `73908c3438cf03b6a01bcb9611d62b23d0726f08` | MIT | Model2Vec static embedding model, 101 languages, 256 dimensions, no query or passage prefix. Its files `config.json`, `tokenizer.json` and `model.safetensors` are Git LFS objects of RAGite, hydrated at build time into the Cargo checkout by `scripts/fetch-ragite-model.sh` and compiled into `ragite-models` when the `potion-multilingual-128M` feature is enabled. That revision has no LICENSE file; the model card `README.md` front matter and citation declare `license: mit` and the Hugging Face model record `cardData.license` is `mit`. |
+| RAGite | 2.0.0, tag `ragite/v2.0.0`, commit `0bfa840295954166ffe862181a23b9a742d716e6` | MIT OR Apache-2.0 | Rust library, chunkers, embedding contract and models crate. RAGite's bundled SQLite headers and Unicode61 tables are public domain; its HTML named character references are BSD-3-Clause (below). |
+| potion-multilingual-128M | Hugging Face `minishlab/potion-multilingual-128M` at commit `73908c3438cf03b6a01bcb9611d62b23d0726f08` | MIT | Model2Vec static embedding model, 101 languages, 256 dimensions, no query or passage prefix. Its files `config.json`, `tokenizer.json` and `model.safetensors` are downloaded from that Hugging Face revision. `scripts/fetch-ragite-model.sh` verifies them and places them in the RAGite build cache, and `ragite-models` compiles them in when the `potion-multilingual-128M` feature is enabled. That revision has no LICENSE file; the model card `README.md` front matter and citation declare `license: mit` and the Hugging Face model record `cardData.license` is `mit`. |
 | Oniguruma | 6.9.10 (compiled by `onig_sys` 69.9.3) | BSD-2-Clause-style | License text above under Oniguruma LICENSE. |
 | WHATWG HTML named character references | HTML Standard (as bundled in `ragite-chunking` at the pinned RAGite commit) | BSD-3-Clause | From https://html.spec.whatwg.org/entities.json and https://github.com/whatwg/html. The HTML Standard states portions incorporated into source code are licensed under BSD-3-Clause. |
 

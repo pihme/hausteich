@@ -1,22 +1,26 @@
 #!/usr/bin/env bash
-# Fetch and hydrate the RAGite potion-multilingual-128M model weights.
+# Fetch and place the RAGite potion-multilingual-128M model weights.
 #
-# RAGite stores its model files as Git LFS objects. Cargo checks out git
-# dependencies without materializing LFS content, so build.rs would see LFS
-# pointers. This script downloads the real files from the pinned Hugging Face
-# revision into the user cache, verifies their sha256 hashes and lengths, and
-# copies them into every Cargo checkout of the pinned RAGite revision.
+# RAGite 2.0 no longer stores the model files as Git LFS objects. Its
+# ragite-models build script downloads the pinned Hugging Face revision and
+# reads it from RAGITE_MODEL_CACHE_DIR, or from
+# <ragite checkout>/target/ragite-model-cache/<model revision> when that
+# variable is unset. This script downloads the real files from the pinned
+# Hugging Face revision into the user cache, verifies their sha256 hashes and
+# lengths, and copies them into that build cache of every Cargo checkout of
+# the pinned RAGite revision, so the later build does not need the network.
 #
 # The weights are build inputs only; they are never committed to Hausteich.
 # Run `cargo fetch --locked` first so the RAGite checkout exists.
+
 set -euo pipefail
 
-RAGITE_REV="eb49842e94b70413cdccb981973172065fec1fb6"
+RAGITE_REV="0bfa840295954166ffe862181a23b9a742d716e6"
 MODEL_REPO="minishlab/potion-multilingual-128M"
 MODEL_REV="73908c3438cf03b6a01bcb9611d62b23d0726f08"
 BASE_URL="https://huggingface.co/${MODEL_REPO}/resolve/${MODEL_REV}"
 
-# sha256 and byte size from the pinned RAGite Git LFS pointers / git tree.
+# sha256 and byte size of the pinned Hugging Face revision, matching ragite-models build.rs.
 FILES=(
   "model.safetensors 14b5eb39cb4ce5666da8ad1f3dc6be4346e9b2d601c073302fa0a31bf7943397 512361560"
   "tokenizer.json 19f1909063da3cfe3bd83a782381f040dccea475f4816de11116444a73e1b6a1 18616131"
@@ -151,9 +155,10 @@ for checkout in "${cargo_home}"/git/checkouts/ragite-*/*; do
       continue
     fi
   fi
-  models="${checkout}/models/potion-multilingual-128M"
-  if [[ -d "$models" ]]; then
-    checkout_dirs+=("$models")
+  # RAGite 2.0 build.rs reads <checkout>/target/ragite-model-cache/<model revision>
+  # unless RAGITE_MODEL_CACHE_DIR is set.
+  if [[ -d "${checkout}/crates/ragite-models" ]]; then
+    checkout_dirs+=("${checkout}/target/ragite-model-cache/${MODEL_REV}")
   fi
 done
 if ((${#checkout_dirs[@]} == 0)); then
