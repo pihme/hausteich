@@ -312,3 +312,175 @@ async fn delete_is_detected_incrementally_without_a_body_rescan() {
         "a delete sync must not fetch any body: {delta:?}"
     );
 }
+
+fn source_online(ts: &TestHausteich, source_id: &str) -> bool {
+    let conn =
+        rusqlite::Connection::open(ts.dir.path().join("hausteich.sqlite3")).expect("open database");
+    let online: i64 = conn
+        .query_row(
+            "SELECT online FROM sources WHERE id = ?1",
+            [source_id],
+            |row| row.get(0),
+        )
+        .expect("source status row");
+    online != 0
+}
+
+async fn wait_until_online(ts: &TestHausteich, source_id: &str) {
+    let timeout = std::time::Duration::from_secs(2);
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if source_online(ts, source_id) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("source did not come online within {timeout:?}");
+}
+
+// A UIDVALIDITY change between two syncs voids the folder's stored
+// uid -> item id index. The sync must treat every UID of that folder as new
+// and re-derive the item ids from headers. Here the server renumbers INBOX and
+// swaps the two messages' UIDs while keeping their flags, so the stale index
+// would still find "known" UIDs whose version matches the pond and would map
+// each item to the other message's UID. The rebuilt subtree is observed
+// through the original fetch: it must read each item from its new UID without
+// falling back to a Message-ID search.
+#[tokio::test]
+async fn uidvalidity_change_between_syncs_rebuilds_the_folder_subtree_from_headers() {
+    let ts = TestHausteich::start().await;
+    let alpha = raw_message("Alpha", "alpha@example.test", "alpha body");
+    let beta = raw_message("Beta", "beta@example.test", "beta body");
+    let mut mail = BTreeMap::new();
+    mail.insert(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![
+            MockMessage::new(1, &["\\Seen"], alpha.clone()),
+            MockMessage::new(2, &["\\Seen"], beta.clone()),
+        ]),
+    );
+    let imap = MockImapServer::start(mail).await;
+    let source = approved_source(&ts, "Personal").await;
+    let state = state_for(source.clone());
+    let rinnsal = Rinnsal::new(config(
+        &ts,
+        ts.dir.path().join("state.json"),
+        vec![mailbox("Personal", imap.port(), &["INBOX"])],
+    ))
+    .expect("rinnsal");
+
+    let first = rinnsal.sync_once(&state).await.expect("initial sync");
+    assert_eq!(first.mailboxes[0].delivered, 2);
+    let alpha_id = item_id_for_locator(&ts, &source.id, "alpha@example.test").await;
+    let beta_id = item_id_for_locator(&ts, &source.id, "beta@example.test").await;
+
+    // The server renumbers INBOX: alpha moves from UID 1 to UID 2, beta from
+    // UID 2 to UID 1.
+    imap.set_uidvalidity("INBOX", 2);
+    imap.set_messages(
+        "INBOX",
+        vec![
+            MockMessage::new(1, &["\\Seen"], beta.clone()),
+            MockMessage::new(2, &["\\Seen"], alpha.clone()),
+        ],
+    );
+    imap.wait_idle().await;
+    let before = imap.commands().len();
+
+    let second = rinnsal.sync_once(&state).await.expect("renumber sync");
+    assert_eq!(
+        second.mailboxes[0].delivered, 0,
+        "the same items are reconciled, nothing is re-added"
+    );
+    assert_eq!(
+        second.mailboxes[0].deleted, 0,
+        "the same items are reconciled, nothing is deleted"
+    );
+    assert_eq!(second.mailboxes[0].unchanged, 2);
+    imap.wait_idle().await;
+
+    let delta: Vec<String> = imap
+        .commands()
+        .into_iter()
+        .skip(before)
+        .map(|line| line.to_ascii_uppercase())
+        .collect();
+    assert!(
+        delta
+            .iter()
+            .any(|line| line.contains("BODY.PEEK[HEADER.FIELDS")),
+        "a UIDVALIDITY change re-derives the folder's item ids from headers: {delta:?}"
+    );
+    assert!(
+        !delta.iter().any(|line| line.contains("BODY.PEEK[]")),
+        "unchanged items are reconciled from headers, without body fetches: {delta:?}"
+    );
+
+    // The pond still holds exactly the same two items under the same ids.
+    assert_eq!(
+        item_id_for_locator(&ts, &source.id, "alpha@example.test").await,
+        alpha_id
+    );
+    assert_eq!(
+        item_id_for_locator(&ts, &source.id, "beta@example.test").await,
+        beta_id
+    );
+    let list: Value = ts
+        .client
+        .get(&format!("/v1/sources/{}/items", source.id))
+        .await
+        .expect("list items")
+        .json()
+        .expect("list JSON");
+    assert_eq!(list["items"].as_array().expect("items array").len(), 2);
+
+    // The rebuilt subtree maps each item to its new UID. The sync stored the
+    // new UIDVALIDITY, so the fetch trusts the tree and does not rebuild.
+    let service = tokio::spawn({
+        let rinnsal = rinnsal.clone();
+        let state = state.clone();
+        async move { rinnsal.serve_fetches(&state).await }
+    });
+    wait_until_online(&ts, &source.id).await;
+
+    for (item_id, uid, raw) in [(&alpha_id, 2, &alpha), (&beta_id, 1, &beta)] {
+        imap.wait_idle().await;
+        let before = imap.commands().len();
+        let response = ts
+            .client
+            .get_original(&source.id, item_id)
+            .await
+            .expect("original request completes");
+        assert_eq!(response.status, 200, "body: {}", response.text());
+        assert_eq!(&response.body, raw, "exact raw message bytes");
+        imap.wait_idle().await;
+
+        let delta: Vec<String> = imap
+            .commands()
+            .into_iter()
+            .skip(before)
+            .map(|line| line.to_ascii_uppercase())
+            .collect();
+        let body_fetches: Vec<&String> = delta
+            .iter()
+            .filter(|line| line.contains("BODY.PEEK[]"))
+            .collect();
+        assert_eq!(
+            body_fetches.len(),
+            1,
+            "the item is read with a single UID fetch from the rebuilt subtree: {delta:?}"
+        );
+        assert!(
+            body_fetches[0].contains(&format!("UID FETCH {uid} (BODY.PEEK[])")),
+            "the item is fetched from its new UID {uid}: {delta:?}"
+        );
+        assert!(
+            !delta
+                .iter()
+                .any(|line| line.contains("UID SEARCH HEADER MESSAGE-ID")),
+            "the rebuilt subtree needs no Message-ID fallback: {delta:?}"
+        );
+    }
+
+    service.abort();
+}
