@@ -102,7 +102,7 @@ On first start the process calls `POST /v1/registrations` and polls with the reg
 
 Every sync reads configured folders with `EXAMINE` and fetches messages with `BODY.PEEK[]` (plus `LIST` when no folders are configured); it never sends commands that change, move or delete messages. It builds one snapshot across all configured folders, lists the pond's items page by page with `GET /v1/sources/{source}/items?after=...&limit=...`, delivers only new or changed items with `PUT /v1/sources/{source}/items/{id}`, and deletes items that disappeared with authenticated `DELETE /v1/sources/{source}/items/{id}`. A second run with no mailbox changes delivers and deletes nothing. Messages are delivered with:
 - `id` derived from the Message-ID (stable across folder moves), or a deterministic hash of the raw message when there is no Message-ID;
-- `version` changing with folder, flags and message content, so a changed message replaces its earlier pond item and its old text is no longer searchable;
+- `version` changing only when the message's folder or flags change, so a message whose folder or flags changed replaces its earlier pond item and its old text is no longer searchable;
 - HTML as `text/html` when present, otherwise plain text as `text/plain`, with quoted replies and signatures unchanged;
 - subject as `title`, From as `author`, Date as ISO-8601 UTC `date`, folder as `container`, Message-ID as `locator`, IMAP flags as `tags`;
 - `fields.recipients`, `fields.thread` (from `References`/`In-Reply-To`) and `fields.attachments` (`name`, `media_type`, `size`). Attachments are listed in the manifest only in this cut.
