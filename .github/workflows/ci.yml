@@ -13,13 +13,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
       - name: Cache RAGite model weights
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/hausteich/potion-multilingual-128M
           key: ragite-potion-multilingual-128M-73908c3438cf03b6a01bcb9611d62b23d0726f08
@@ -42,7 +42,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: cachix/install-nix-action@v32
@@ -50,7 +50,7 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
       - name: Cache RAGite model weights
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/hausteich/potion-multilingual-128M
           key: ragite-potion-multilingual-128M-73908c3438cf03b6a01bcb9611d62b23d0726f08
