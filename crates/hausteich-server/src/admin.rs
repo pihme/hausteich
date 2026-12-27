@@ -52,14 +52,13 @@ pub(super) async fn decide(
         .collect();
 
     let action = fields.get("action").map(String::as_str).unwrap_or("");
-    let edits = match parse_edits(&fields) {
-        Ok(edits) => edits,
-        Err(message) => return (StatusCode::UNPROCESSABLE_ENTITY, message).into_response(),
-    };
-
     let storage = state.storage.clone();
     let result = match action {
         "approve" => {
+            let edits = match parse_edits(&fields) {
+                Ok(edits) => edits,
+                Err(message) => return (StatusCode::UNPROCESSABLE_ENTITY, message).into_response(),
+            };
             tokio::task::spawn_blocking(move || {
                 storage
                     .approve_registration(&registration_id, &edits)
@@ -68,9 +67,11 @@ pub(super) async fn decide(
             .await
         }
         "deny" => {
+            // Source-name fields are approval edits. Deny ignores them so a
+            // blank submitted name cannot keep the registration pending.
             tokio::task::spawn_blocking(move || {
                 storage
-                    .deny_registration(&registration_id, &edits)
+                    .deny_registration(&registration_id, &[])
                     .map(|_| Vec::new())
             })
             .await

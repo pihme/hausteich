@@ -188,3 +188,72 @@ async fn tc_07_invalid_admin_edit_changes_nothing() {
     assert_eq!(unknown.status, 200, "decision errors render the dashboard");
     assert!(unknown.text().contains("registration not found"));
 }
+
+// Issue #43: Deny ignores submitted source names. An empty or whitespace-only
+// name still denies the pending registration.
+#[tokio::test]
+async fn deny_ignores_empty_and_whitespace_source_names() {
+    let ts = TestServer::start().await;
+
+    let empty = ts
+        .client
+        .register("imap-empty-name", &[proposed("INBOX", "mail")])
+        .await
+        .expect("registration succeeds");
+    let denied_empty = ts
+        .client
+        .post_form(
+            &format!("/admin/registrations/{}", empty.registration_id),
+            &[("action", "deny"), ("source_0_name", "")],
+        )
+        .await
+        .expect("request completes");
+    assert_eq!(
+        denied_empty.status,
+        303,
+        "deny succeeds when the submitted source name is empty: {}",
+        denied_empty.text()
+    );
+    let answer = ts
+        .client
+        .poll_registration(&empty.registration_id, &empty.secret)
+        .await
+        .expect("poll succeeds");
+    assert_eq!(answer, RegistrationState::Denied);
+
+    let blank = ts
+        .client
+        .register("imap-blank-name", &[proposed("INBOX", "mail")])
+        .await
+        .expect("registration succeeds");
+    let denied_blank = ts
+        .client
+        .post_form(
+            &format!("/admin/registrations/{}", blank.registration_id),
+            &[("action", "deny"), ("source_0_name", "   ")],
+        )
+        .await
+        .expect("request completes");
+    assert_eq!(
+        denied_blank.status,
+        303,
+        "deny succeeds when the submitted source name is whitespace: {}",
+        denied_blank.text()
+    );
+    let answer = ts
+        .client
+        .poll_registration(&blank.registration_id, &blank.secret)
+        .await
+        .expect("poll succeeds");
+    assert_eq!(answer, RegistrationState::Denied);
+
+    let page = ts.client.get("/").await.expect("admin UI loads").text();
+    assert!(
+        !page.contains("imap-empty-name"),
+        "empty-name denial leaves the pending list"
+    );
+    assert!(
+        !page.contains("imap-blank-name"),
+        "whitespace-name denial leaves the pending list"
+    );
+}
