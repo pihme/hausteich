@@ -42,7 +42,7 @@ REST over HTTPS (TLS), JSON bodies, paths under `/v1`.
 - A Rinnsal is a long-running process. On first start it registers with Hausteich, proposing its own name and one or more sources. Each source has a proposed name and a kind (`mail`, `file`, `document`). One Rinnsal process may register several sources; for example, the IMAP Rinnsal may propose several mailboxes as several sources.
 - `POST /v1/registrations` takes the proposed Rinnsal name and sources. Hausteich stores the registration as pending and returns a registration id and a secret.
 - The Rinnsal polls `GET /v1/registrations/{registration}` with `Authorization: Bearer <secret>`. The answer is `pending`, `approved` or `denied`.
-- The owner uses the admin UI (section 7) to review a pending registration, edit the proposed source names and kinds, and approve or deny the Rinnsal.
+- The owner uses the admin UI (section 7) to review a pending registration, edit the proposed source names, and approve or deny the Rinnsal.
 - On approval, Hausteich creates the sources and returns them, each with its own token, in the registration answer. A Rinnsal sends a source's token as `Authorization: Bearer …` and can write only to that source. The Rinnsal stores its tokens locally.
 - If the owner denies the registration, the Rinnsal stops trying and exits. If the owner revokes a Rinnsal, all sources and items it registered are deleted and its tokens stop working; the Rinnsal may register again. The owner may also revoke a single source of a multi-source Rinnsal; that deletes only that source's items, chunks and token, while the Rinnsal keeps its other sources.
 - All HTTP traffic, including registration, intake, query, original fetches and the admin UI, uses TLS. Hausteich generates a self-signed certificate on first start. The admin browser accepts it once with a warning. Each Rinnsal is configured with the server URL and the certificate's SHA-256 fingerprint and pins it; no CA is installed on devices.
@@ -219,7 +219,7 @@ A small separate process offers three tools and adds nothing of its own:
 ## 7. Admin UI and dashboard
 
 - Hausteich serves an owner-facing web UI on the local network. In the first cut it has no login; an owner login is deferred until after the first cut. It is not a search UI: applications still query through the interface in section 6.
-- The UI shows pending Rinnsal registrations and lets the owner approve or deny them and edit the proposed source names and kinds.
+- The UI shows pending Rinnsal registrations and lets the owner approve or deny them and edit the proposed source names.
 - The dashboard lists registered Rinnsale and their sources with:
   - online or offline status and last seen;
   - number of items and chunks per source;

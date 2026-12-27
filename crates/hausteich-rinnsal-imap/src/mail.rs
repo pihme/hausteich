@@ -34,10 +34,7 @@ pub fn parse_message(
         .ok_or(MailError::Parse)?;
 
     let message_id = message_id(&message);
-    let item_id = match &message_id {
-        Some(id) => format!("msg-{}", sha256_hex(id.as_bytes())),
-        None => format!("raw-{}", sha256_hex(raw)),
-    };
+    let item_id = item_id_of_parsed(&message, raw);
     let version = version(folder, flags);
     let (format, text) = select_body(&message);
     let title = message
@@ -154,6 +151,30 @@ fn message_id(message: &Message<'_>) -> Option<String> {
     message.message_id().and_then(normalize_message_id)
 }
 
+/// Derives the stable external id for one raw message, or `None` when the raw
+/// bytes do not parse as a mail. Used to verify that a fetched body really is
+/// the requested item.
+pub fn item_id_of(raw: &[u8]) -> Option<String> {
+    let message = MessageParser::default().parse(raw)?;
+    Some(item_id_of_parsed(&message, raw))
+}
+
+/// Derives the stable external id from a header-only fetch, or `None` when the
+/// headers carry no `Message-ID`. A message without a `Message-ID` falls back to
+/// the full-body hash, which a header-only fetch cannot compute, so the caller
+/// must fetch the body in that case.
+pub fn item_id_of_headers(headers: &[u8]) -> Option<String> {
+    let message = MessageParser::default().parse(headers)?;
+    message_id(&message).map(|id| format!("msg-{}", sha256_hex(id.as_bytes())))
+}
+
+fn item_id_of_parsed(message: &Message<'_>, raw: &[u8]) -> String {
+    match message_id(message) {
+        Some(id) => format!("msg-{}", sha256_hex(id.as_bytes())),
+        None => format!("raw-{}", sha256_hex(raw)),
+    }
+}
+
 fn normalize_message_id(raw: &str) -> Option<String> {
     let normalized = raw
         .trim()
@@ -220,7 +241,10 @@ fn format_date_utc(date: &DateTime) -> String {
     DateTime::from_timestamp(date.to_timestamp()).to_rfc3339()
 }
 
-fn version(folder: &str, flags: &[String]) -> String {
+/// The opaque version of an item, a function of its folder and flags only. The
+/// incremental reconcile recomputes this from a folder and a cheap flags fetch,
+/// so it can tell whether a known message changed without reading its body.
+pub fn version(folder: &str, flags: &[String]) -> String {
     let mut sorted_flags: Vec<&str> = flags.iter().map(String::as_str).collect();
     sorted_flags.sort_unstable();
 
