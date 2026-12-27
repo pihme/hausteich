@@ -84,9 +84,7 @@ async fn tc_08_tc_96_sqlite_schema_wal_and_persistence() {
             &[
                 ("action", "approve"),
                 ("source_0_name", "Personal"),
-                ("source_0_kind", "mail"),
                 ("source_1_name", "Work"),
-                ("source_1_kind", "mail"),
             ],
         )
         .await
@@ -157,19 +155,17 @@ async fn tc_07_invalid_admin_edit_changes_nothing() {
         .await
         .expect("registration succeeds");
 
+    // A whitespace-only source name is rejected and changes nothing.
     let invalid = ts
         .client
         .post_form(
             &format!("/admin/registrations/{}", registration.registration_id),
-            &[
-                ("action", "save"),
-                ("source_0_name", "Renamed"),
-                ("source_0_kind", "video"),
-            ],
+            &[("action", "approve"), ("source_0_name", "   ")],
         )
         .await
         .expect("request completes");
-    assert_eq!(invalid.status, 422);
+    assert_eq!(invalid.status, 200, "admin errors render the dashboard");
+    assert!(invalid.text().contains("source name must not be empty"));
 
     let answer = ts
         .client
@@ -180,19 +176,15 @@ async fn tc_07_invalid_admin_edit_changes_nothing() {
 
     let page = ts.client.get("/").await.expect("admin UI loads").text();
     assert!(page.contains("INBOX"));
-    assert!(!page.contains("Renamed"));
 
     let unknown = ts
         .client
         .post_form(
             "/admin/registrations/reg_missing",
-            &[
-                ("action", "approve"),
-                ("source_0_name", "INBOX"),
-                ("source_0_kind", "mail"),
-            ],
+            &[("action", "approve"), ("source_0_name", "INBOX")],
         )
         .await
         .expect("request completes");
-    assert_eq!(unknown.status, 404);
+    assert_eq!(unknown.status, 200, "decision errors render the dashboard");
+    assert!(unknown.text().contains("registration not found"));
 }

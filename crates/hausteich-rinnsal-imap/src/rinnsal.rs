@@ -1,18 +1,31 @@
 //! Registration and incremental sync orchestration for the IMAP Rinnsal.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hausteich_client::{ClientError, FetchTask, PinnedClient, ProposedSource, RegistrationState};
 
+use crate::cache::ContentCache;
 use crate::config::{ConfigError, MailboxConfig, RinnsalConfig};
 use crate::imap::{ImapClient, ImapError, ImapSession};
-use crate::mail::{parse_message, MailError, ParsedMessage};
+use crate::mail::{
+    item_id_of, item_id_of_headers, parse_message, version, MailError, ParsedMessage,
+};
 use crate::state::{RinnsalState, StateError, StoredSource};
+use crate::tree::{AddressTree, FolderMeta, ItemAddress};
 
 /// Maximum original size the IMAP Rinnsal delivers, matching the server limit.
 pub const MAX_ORIGINAL_BYTES: usize = 50 * 1024 * 1024;
+
+/// Bound on the in-memory LRU cache of original bodies, in entries. The cache
+/// holds content only; the address tree stays ID-only.
+pub const CONTENT_CACHE_CAPACITY: usize = 64;
+
+/// Bound on the total bytes the content cache holds, so memory stays bounded
+/// regardless of how large individual bodies are.
+pub const CONTENT_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Outcome of ensuring the Rinnsal is registered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,6 +210,12 @@ impl From<ClientError> for RinnsalError {
 pub struct Rinnsal {
     config: RinnsalConfig,
     client: PinnedClient,
+    /// One address tree per mailbox. A process may serve several mailboxes, and
+    /// a sync of one mailbox must not replace the addresses of another.
+    trees: Arc<Mutex<HashMap<String, AddressTree>>>,
+    /// One content cache per mailbox, keyed by item id inside that mailbox.
+    /// The same item id in two mailboxes must not share a cached body.
+    caches: Arc<Mutex<HashMap<String, ContentCache>>>,
 }
 
 impl Rinnsal {
@@ -204,7 +223,33 @@ impl Rinnsal {
     pub fn new(config: RinnsalConfig) -> Result<Self, RinnsalError> {
         config.validate()?;
         let client = PinnedClient::new(&config.server_url, &config.fingerprint)?;
-        Ok(Self { config, client })
+        Ok(Self {
+            config,
+            client,
+            trees: Arc::new(Mutex::new(HashMap::new())),
+            caches: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    /// Runs `f` against one mailbox's address tree, creating it on first use.
+    fn with_tree<T>(&self, mailbox: &str, f: impl FnOnce(&AddressTree) -> T) -> T {
+        let mut trees = self.trees.lock().expect("address tree lock");
+        f(trees.entry(mailbox.to_string()).or_default())
+    }
+
+    /// Runs `f` against one mailbox's address tree, creating it on first use.
+    fn with_tree_mut<T>(&self, mailbox: &str, f: impl FnOnce(&mut AddressTree) -> T) -> T {
+        let mut trees = self.trees.lock().expect("address tree lock");
+        f(trees.entry(mailbox.to_string()).or_default())
+    }
+
+    /// Runs `f` against one mailbox's content cache, creating it on first use.
+    fn with_cache_mut<T>(&self, mailbox: &str, f: impl FnOnce(&mut ContentCache) -> T) -> T {
+        let mut caches = self.caches.lock().expect("content cache lock");
+        let cache = caches
+            .entry(mailbox.to_string())
+            .or_insert_with(|| ContentCache::new(CONTENT_CACHE_CAPACITY, CONTENT_CACHE_MAX_BYTES));
+        f(cache)
     }
 
     pub fn config(&self) -> &RinnsalConfig {
@@ -345,7 +390,9 @@ impl Rinnsal {
         mailbox: &MailboxConfig,
         task: FetchTask,
     ) -> Result<(), RinnsalError> {
-        let raw = self.locate_original(mailbox, &task.id).await?;
+        let raw = self
+            .original_for(mailbox, &task.id, task.locator.as_deref())
+            .await?;
         let response = match raw {
             None => self
                 .client
@@ -381,7 +428,7 @@ impl Rinnsal {
                     &task.fetch_id,
                     &source.token,
                     "message/rfc822",
-                    &bytes,
+                    bytes.as_slice(),
                 )
                 .await
                 .map_err(|err| RinnsalError::FetchDeliveryClient {
@@ -412,25 +459,202 @@ impl Rinnsal {
         }
     }
 
-    /// Connects to the Rinnsal's own configured mailbox and scans only its
-    /// configured folders, matching the item by recomputing its external id
-    /// from the message. The locator from Hausteich is never followed.
+    /// Serves one original: from the LRU cache when the address tree still
+    /// points at the same (folder, uid), otherwise from the mailbox, caching
+    /// the freshly read body. Content lives only in the cache; the address tree
+    /// stays ID-only.
+    async fn original_for(
+        &self,
+        mailbox: &MailboxConfig,
+        item_id: &str,
+        locator: Option<&str>,
+    ) -> Result<Option<Arc<Vec<u8>>>, RinnsalError> {
+        // The address tree is the cache's validity token: a cached body is
+        // served only while the item is still at the same address. If the item
+        // left the tree or moved, the stale cache entry is dropped and the O(1)
+        // fetch (with its UIDVALIDITY check and Message-ID fallback) runs.
+        let address = self.with_tree(&mailbox.name, |tree| tree.get(item_id).cloned());
+        let cached_body = self.with_cache_mut(&mailbox.name, |cache| {
+            let cached = cache.cached_address(item_id);
+            let cache_valid = match (&address, &cached) {
+                (Some(addr), Some((folder, uid))) => addr.folder == *folder && addr.uid == *uid,
+                _ => false,
+            };
+            if cache_valid {
+                cache.get(item_id)
+            } else if cached.is_some() {
+                cache.invalidate(item_id);
+                None
+            } else {
+                None
+            }
+        });
+        if let Some(body) = cached_body {
+            return Ok(Some(body));
+        }
+
+        let fetched = self.locate_original(mailbox, item_id, locator).await?;
+        Ok(fetched.map(|bytes| {
+            let shared = Arc::new(bytes);
+            // Only bodies that are actually served (within the size limit) are
+            // cached, so an oversized original is never retained.
+            if shared.len() <= MAX_ORIGINAL_BYTES {
+                if let Some(address) =
+                    self.with_tree(&mailbox.name, |tree| tree.get(item_id).cloned())
+                {
+                    self.with_cache_mut(&mailbox.name, |cache| {
+                        cache.insert(
+                            item_id.to_string(),
+                            address.folder,
+                            address.uid,
+                            Arc::clone(&shared),
+                        );
+                    });
+                }
+            }
+            shared
+        }))
+    }
+
+    /// Locates one original with an O(1) UID fetch guided by the address tree,
+    /// guarded by a UIDVALIDITY check and a Message-ID search fallback. The
+    /// locator from Hausteich is never trusted: every fetched body is re-parsed
+    /// and must derive the requested item id.
     async fn locate_original(
         &self,
         mailbox: &MailboxConfig,
         item_id: &str,
+        locator: Option<&str>,
     ) -> Result<Option<Vec<u8>>, RinnsalError> {
         let imap = ImapClient::from_config(mailbox);
         let mut session = imap.connect().await.map_err(|source| RinnsalError::Imap {
             mailbox: mailbox.name.clone(),
             source,
         })?;
-        let result = locate_in_session(&mut session, mailbox, item_id).await;
+        let result = self
+            .locate_in_session(&mut session, mailbox, item_id, locator)
+            .await;
         let _ = session.logout().await;
         result.map_err(|source| RinnsalError::Imap {
             mailbox: mailbox.name.clone(),
             source,
         })
+    }
+
+    /// The in-session part of `locate_original`: reads the address from the
+    /// tree, examines the folder (checking UIDVALIDITY), fetches the single UID
+    /// and falls back to a Message-ID search when the UID fetch misses.
+    async fn locate_in_session(
+        &self,
+        session: &mut ImapSession,
+        mailbox: &MailboxConfig,
+        item_id: &str,
+        locator: Option<&str>,
+    ) -> Result<Option<Vec<u8>>, ImapError> {
+        let address = self.with_tree(&mailbox.name, |tree| tree.get(item_id).cloned());
+
+        let Some(address) = address else {
+            // Not synced into the tree yet: a Message-ID search is the only
+            // bounded route, never a full body re-scan.
+            return self
+                .search_by_message_id(session, mailbox, item_id, locator)
+                .await;
+        };
+
+        let uidvalidity = session.examine(&address.folder).await?.uidvalidity;
+        let stored = self.with_tree(&mailbox.name, |tree| {
+            tree.uidvalidity(&address.folder).map(str::to_string)
+        });
+        let uidvalidity_changed = match (&uidvalidity, &stored) {
+            (Some(now), Some(was)) => now != was,
+            _ => false,
+        };
+
+        if uidvalidity_changed {
+            self.rebuild_folder_subtree(session, mailbox, &address.folder)
+                .await?;
+            let rebuilt = self.with_tree(&mailbox.name, |tree| tree.get(item_id).cloned());
+            if let Some(rebuilt) = rebuilt {
+                if let Some(raw) = session.uid_fetch_body(rebuilt.uid).await? {
+                    if item_id_of(&raw).as_deref() == Some(item_id) {
+                        return Ok(Some(raw));
+                    }
+                }
+            }
+            return self
+                .search_by_message_id(session, mailbox, item_id, locator)
+                .await;
+        }
+
+        if let Some(raw) = session.uid_fetch_body(address.uid).await? {
+            if item_id_of(&raw).as_deref() == Some(item_id) {
+                return Ok(Some(raw));
+            }
+        }
+
+        // UID fetch missed (message moved or deleted between syncs): fall back
+        // to a Message-ID search, which reads headers only, never every body.
+        self.search_by_message_id(session, mailbox, item_id, locator)
+            .await
+    }
+
+    /// Re-scans one folder after a UIDVALIDITY change and rebuilds its subtree
+    /// in the address tree.
+    async fn rebuild_folder_subtree(
+        &self,
+        session: &mut ImapSession,
+        mailbox: &MailboxConfig,
+        folder: &str,
+    ) -> Result<(), ImapError> {
+        let status = session.examine(folder).await?;
+        let uids = session.uid_search_all().await?;
+        let mut items = Vec::new();
+        for uid in uids {
+            let Some(message) = session.uid_fetch(uid).await? else {
+                continue;
+            };
+            let Ok(parsed) = parse_message(&message.raw, &message.folder, &message.flags) else {
+                continue;
+            };
+            items.push((uid, parsed.item_id, parsed.flags));
+        }
+        self.with_tree_mut(&mailbox.name, |tree| {
+            tree.rebuild_folder(
+                folder,
+                FolderMeta {
+                    uidvalidity: status.uidvalidity,
+                    uidnext: status.uidnext,
+                },
+                items,
+            );
+        });
+        Ok(())
+    }
+
+    /// Finds an item by Message-ID across the configured folders, fetching only
+    /// the matching body and verifying its item id. No full re-scan.
+    async fn search_by_message_id(
+        &self,
+        session: &mut ImapSession,
+        mailbox: &MailboxConfig,
+        item_id: &str,
+        locator: Option<&str>,
+    ) -> Result<Option<Vec<u8>>, ImapError> {
+        let Some(message_id) = locator else {
+            return Ok(None);
+        };
+        let folders = configured_folders(session, mailbox).await?;
+        for folder in folders {
+            session.examine(&folder).await?;
+            for uid in session.uid_search_message_id(message_id).await? {
+                if let Some(raw) = session.uid_fetch_body(uid).await? {
+                    if item_id_of(&raw).as_deref() == Some(item_id) {
+                        return Ok(Some(raw));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Runs one sync over all configured mailboxes, comparing each mailbox
@@ -471,29 +695,47 @@ impl Rinnsal {
         stored: &StoredSource,
         session: &mut ImapSession,
     ) -> Result<MailboxSyncReport, RinnsalError> {
-        let folders = if mailbox.folders.is_empty() {
-            session
-                .list_folders()
-                .await
-                .map_err(|source| RinnsalError::Imap {
-                    mailbox: mailbox.name.clone(),
-                    source,
-                })?
-        } else {
-            mailbox.folders.clone()
-        };
+        let folders = configured_folders(session, mailbox)
+            .await
+            .map_err(|source| RinnsalError::Imap {
+                mailbox: mailbox.name.clone(),
+                source,
+            })?;
 
-        // Build the complete snapshot across all configured folders before
-        // reconciling, so a move between folders keeps one stable item.
-        let mut snapshot: BTreeMap<String, ParsedMessage> = BTreeMap::new();
+        // The pond's current versions, once per mailbox, against which the
+        // reconcile decides whether an item is new, changed or unchanged.
+        let pond_versions = self.pond_versions(stored).await?;
+
+        // Reconcile each folder incrementally against the address tree. The
+        // tree holds each item's (folder, UID, flags), so a folder can be
+        // re-checked with a UID list and a flags fetch, and only messages that
+        // are new or changed get a body fetch. A move between folders keeps one
+        // stable item: the same id is found in a different folder and re-PUT
+        // with the new container, never deleted and re-added.
+        let mut present: HashMap<String, ItemAddress> = HashMap::new();
+        let mut folder_meta: HashMap<String, FolderMeta> = HashMap::new();
+        let mut to_deliver: Vec<ParsedMessage> = Vec::new();
+        let mut unchanged = 0usize;
+
         for folder in folders {
-            session
+            let status = session
                 .examine(&folder)
                 .await
                 .map_err(|source| RinnsalError::Imap {
                     mailbox: mailbox.name.clone(),
                     source,
                 })?;
+
+            // A UIDVALIDITY change voids the stored uid -> item mapping for this
+            // folder: every UID is treated as new so its id is re-derived from
+            // its headers rather than trusted from the stale index.
+            let uidvalidity_changed = self.with_tree(&mailbox.name, |tree| {
+                match (tree.uidvalidity(&folder), &status.uidvalidity) {
+                    (Some(was), Some(now)) => was != now,
+                    _ => false,
+                }
+            });
+
             let uids = session
                 .uid_search_all()
                 .await
@@ -501,81 +743,148 @@ impl Rinnsal {
                     mailbox: mailbox.name.clone(),
                     source,
                 })?;
+
+            // Re-read flags for every current UID in one body-less fetch.
+            let flags_by_uid: BTreeMap<u64, Vec<String>> = if let Some(&first) = uids.iter().min() {
+                session
+                    .uid_fetch_flags(first)
+                    .await
+                    .map_err(|source| RinnsalError::Imap {
+                        mailbox: mailbox.name.clone(),
+                        source,
+                    })?
+                    .into_iter()
+                    .map(|entry| (entry.uid, entry.flags))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
+
+            let known_uids: HashSet<u64> = if uidvalidity_changed {
+                HashSet::new()
+            } else {
+                self.with_tree(&mailbox.name, |tree| tree.folder_uids(&folder))
+            };
+            let new_uids: Vec<u64> = uids
+                .iter()
+                .copied()
+                .filter(|uid| !known_uids.contains(uid))
+                .collect();
+
+            // Discover new UIDs from their headers (never bodies).
+            let mut header_item_ids: HashMap<u64, String> = HashMap::new();
+            if let Some(&first_new) = new_uids.iter().min() {
+                let headers = session
+                    .uid_fetch_headers(first_new)
+                    .await
+                    .map_err(|source| RinnsalError::Imap {
+                        mailbox: mailbox.name.clone(),
+                        source,
+                    })?;
+                for fetched in headers {
+                    if !known_uids.contains(&fetched.uid) {
+                        if let Some(item_id) = item_id_of_headers(&fetched.header) {
+                            header_item_ids.insert(fetched.uid, item_id);
+                        }
+                    }
+                }
+            }
+
+            folder_meta.insert(
+                folder.clone(),
+                FolderMeta {
+                    uidvalidity: status.uidvalidity,
+                    uidnext: status.uidnext,
+                },
+            );
+
             for uid in uids {
-                let Some(message) =
-                    session
-                        .uid_fetch(uid)
-                        .await
-                        .map_err(|source| RinnsalError::Imap {
-                            mailbox: mailbox.name.clone(),
-                            source,
-                        })?
-                else {
+                let flags = flags_by_uid.get(&uid).cloned().unwrap_or_default();
+
+                // Resolve the stable id: from the tree for a known UID, from the
+                // header for a new one, else from the full body hash.
+                let known_id = if uidvalidity_changed {
+                    None
+                } else {
+                    self.with_tree(&mailbox.name, |tree| {
+                        tree.item_for_uid(&folder, uid).map(str::to_string)
+                    })
+                };
+                let mut fetched_body: Option<Option<Vec<u8>>> = None;
+                let item_id =
+                    if let Some(id) = known_id {
+                        id
+                    } else if let Some(id) = header_item_ids.get(&uid).cloned() {
+                        id
+                    } else {
+                        let raw = session.uid_fetch_body(uid).await.map_err(|source| {
+                            RinnsalError::Imap {
+                                mailbox: mailbox.name.clone(),
+                                source,
+                            }
+                        })?;
+                        fetched_body = Some(raw.clone());
+                        match raw {
+                            Some(raw) => match item_id_of(&raw) {
+                                Some(id) => id,
+                                None => continue,
+                            },
+                            None => continue,
+                        }
+                    };
+
+                // The version is a pure function of folder and flags, so an
+                // unchanged message is recognised without reading its body.
+                if pond_versions.get(&item_id).map(String::as_str)
+                    == Some(version(&folder, &flags).as_str())
+                {
+                    unchanged += 1;
+                    present.insert(
+                        item_id,
+                        ItemAddress {
+                            folder: folder.clone(),
+                            uid,
+                            flags,
+                        },
+                    );
+                    continue;
+                }
+
+                let raw =
+                    match fetched_body.take() {
+                        Some(already) => already,
+                        None => session.uid_fetch_body(uid).await.map_err(|source| {
+                            RinnsalError::Imap {
+                                mailbox: mailbox.name.clone(),
+                                source,
+                            }
+                        })?,
+                    };
+                let Some(raw) = raw else {
                     continue;
                 };
-                let parsed = parse_message(&message.raw, &message.folder, &message.flags).map_err(
-                    |source| RinnsalError::Mail {
+                let parsed =
+                    parse_message(&raw, &folder, &flags).map_err(|source| RinnsalError::Mail {
                         mailbox: mailbox.name.clone(),
-                        folder: message.folder.clone(),
+                        folder: folder.clone(),
                         source,
+                    })?;
+                present.insert(
+                    parsed.item_id.clone(),
+                    ItemAddress {
+                        folder: folder.clone(),
+                        uid,
+                        flags,
                     },
-                )?;
-                let replace = match snapshot.get(&parsed.item_id) {
-                    None => true,
-                    Some(existing) => {
-                        (existing.folder.as_str(), existing.payload.version.as_str())
-                            > (parsed.folder.as_str(), parsed.payload.version.as_str())
-                    }
-                };
-                if replace {
-                    snapshot.insert(parsed.item_id.clone(), parsed);
-                }
+                );
+                to_deliver.push(parsed);
             }
         }
 
-        let pond_items =
-            self.client
-                .list_all_items(&stored.id)
-                .await
-                .map_err(|source| match source {
-                    ClientError::UnexpectedStatus { status, body }
-                        if matches!(status, 401 | 403) =>
-                    {
-                        RinnsalError::SourceTokenRejected {
-                            source_name: stored.name.clone(),
-                            source_id: stored.id.clone(),
-                            status,
-                            body,
-                        }
-                    }
-                    ClientError::UnexpectedStatus { status, body } => {
-                        RinnsalError::ListingRejected {
-                            source_name: stored.name.clone(),
-                            source_id: stored.id.clone(),
-                            status,
-                            body,
-                        }
-                    }
-                    other => RinnsalError::ListingClient {
-                        source_name: stored.name.clone(),
-                        source_id: stored.id.clone(),
-                        source: Box::new(other),
-                    },
-                })?;
-        let pond_versions: BTreeMap<String, String> = pond_items
-            .into_iter()
-            .map(|item| (item.id, item.version))
-            .collect();
+        let messages = present.len();
 
         let mut delivered = 0;
-        let mut unchanged = 0;
-        for parsed in snapshot.values() {
-            if pond_versions.get(&parsed.item_id).map(String::as_str)
-                == Some(parsed.payload.version.as_str())
-            {
-                unchanged += 1;
-                continue;
-            }
+        for parsed in to_deliver {
             let response = self
                 .client
                 .put_item(&stored.id, &parsed.item_id, &stored.token, &parsed.payload)
@@ -611,7 +920,7 @@ impl Rinnsal {
         let mut deleted = 0;
         for item_id in pond_versions
             .keys()
-            .filter(|item_id| !snapshot.contains_key(*item_id))
+            .filter(|item_id| !present.contains_key(*item_id))
         {
             let response = self
                 .client
@@ -645,41 +954,73 @@ impl Rinnsal {
             }
         }
 
+        // Replace this mailbox's tree with the reconciled snapshot. Other
+        // mailboxes keep their own trees, so a later sync of those mailboxes
+        // still sees their own addresses.
+        self.with_tree_mut(&mailbox.name, |tree| {
+            tree.replace_all(present, folder_meta);
+        });
+
         Ok(MailboxSyncReport {
             mailbox: mailbox.name.clone(),
             source_id: stored.id.clone(),
-            messages: snapshot.len(),
+            messages,
             delivered,
             deleted,
             unchanged,
         })
     }
+
+    /// Lists a source's items from the pond and returns their versions by id.
+    async fn pond_versions(
+        &self,
+        stored: &StoredSource,
+    ) -> Result<BTreeMap<String, String>, RinnsalError> {
+        let pond_items =
+            self.client
+                .list_all_items(&stored.id)
+                .await
+                .map_err(|source| match source {
+                    ClientError::UnexpectedStatus { status, body }
+                        if matches!(status, 401 | 403) =>
+                    {
+                        RinnsalError::SourceTokenRejected {
+                            source_name: stored.name.clone(),
+                            source_id: stored.id.clone(),
+                            status,
+                            body,
+                        }
+                    }
+                    ClientError::UnexpectedStatus { status, body } => {
+                        RinnsalError::ListingRejected {
+                            source_name: stored.name.clone(),
+                            source_id: stored.id.clone(),
+                            status,
+                            body,
+                        }
+                    }
+                    other => RinnsalError::ListingClient {
+                        source_name: stored.name.clone(),
+                        source_id: stored.id.clone(),
+                        source: Box::new(other),
+                    },
+                })?;
+        Ok(pond_items
+            .into_iter()
+            .map(|item| (item.id, item.version))
+            .collect())
+    }
 }
 
-async fn locate_in_session(
+/// The folders a mailbox reads: the configured list, or every selectable
+/// mailbox from `LIST` when no folders are configured.
+async fn configured_folders(
     session: &mut ImapSession,
     mailbox: &MailboxConfig,
-    item_id: &str,
-) -> Result<Option<Vec<u8>>, ImapError> {
-    let folders = if mailbox.folders.is_empty() {
-        session.list_folders().await?
+) -> Result<Vec<String>, ImapError> {
+    if mailbox.folders.is_empty() {
+        session.list_folders().await
     } else {
-        mailbox.folders.clone()
-    };
-    for folder in folders {
-        session.examine(&folder).await?;
-        let uids = session.uid_search_all().await?;
-        for uid in uids {
-            let Some(message) = session.uid_fetch(uid).await? else {
-                continue;
-            };
-            let Ok(parsed) = parse_message(&message.raw, &message.folder, &message.flags) else {
-                continue;
-            };
-            if parsed.item_id == item_id {
-                return Ok(Some(message.raw));
-            }
-        }
+        Ok(mailbox.folders.clone())
     }
-    Ok(None)
 }
