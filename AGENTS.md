@@ -12,7 +12,7 @@ License: **PolyForm Noncommercial 1.0.0** (`LICENSE`). Source-available, not OSI
 
 The server and Rinnsale are Rust. The workspace lives under `crates/`: `hausteich-server` (HTTPS server, admin UI, SQLite), `hausteich-client` (pinned HTTPS client for Rinnsale, the MCP adapter and tests), `hausteich-rinnsal-imap` (the IMAP Rinnsal binary), `hausteich-mcp` (the stdio MCP adapter binary), and `hausteich-acceptance` (the offline first-cut acceptance suite and synthetic IMAP fixture), with the other Rinnsale crates added later as separate binaries/crates. The main documents are `SPEC.md`, `SPEC-formal.md`, `STACK.md`, `RAGITE.md` and `GLOSSARY.md`.
 
-- Reference environment: `nix/reference-env` (devShell) is binding for build and test. Run them as `nix develop ./nix/reference-env -c <cmd>`, locally and in CI; local and CI must match. Add language tools there. Extra tools (browsers, native libraries, pinned binaries) each get their own flake under `nix/<purpose>`, and that flake's devShell takes the reference environment with `inputsFrom` when a command needs both. Each `flake.lock` is committed and updated by Dependabot. No Nix lock is a release input yet; that changes when a release build is configured.
+- Reference environment: `nix/reference-env` (devShell) is binding for build and test. Run them as `nix develop ./nix/reference-env -c <cmd>`, locally and in CI; local and CI must match. `-c` takes a single executable, so use `bash -c '...'` for shell syntax. Add language tools there. Extra tools (browsers, native libraries, pinned binaries) each get their own flake under `nix/<purpose>`, and that flake's devShell takes the reference environment with `inputsFrom` when a command needs both. Each `flake.lock` is committed and updated by Dependabot. No Nix lock is a release input yet; that changes when a release build is configured.
 - RAGite and its model: `ragite` and `ragite-models` are pinned in the workspace manifest to a full RAGite git revision (never a sibling path dependency). RAGite's `potion-multilingual-128M` weights are Git LFS files; before building or testing, run `cargo fetch --locked` and then `scripts/fetch-ragite-model.sh` in the reference environment. The script downloads/reuses the pinned files in `${XDG_CACHE_HOME:-$HOME/.cache}/hausteich/potion-multilingual-128M`, verifies their SHA-256 hashes and hydrates every Cargo checkout of the pinned RAGite revision. Never commit model weights or path dependencies; tests stay offline after hydration.
 - Tests: `cargo test --workspace` must pass before anything lands on `main`. Tests stay offline: no real accounts, tokens or live services. The assembled first-cut acceptance suite runs with `nix develop ./nix/reference-env -c cargo test -p hausteich-acceptance` and exercises the server, admin UI, IMAP Rinnsal, MCP adapter and a mock IMAP mailbox end to end.
 - Original fetches go through the server's in-memory fetch broker and the source's long-poll; Hausteich never stores or caches originals and never opens a connection to a Rinnsal. Source online/last-seen state is persisted in SQLite (`sources.online`, `sources.last_seen`) for the dashboard; fetch timeout and size limit default to 10 seconds and 50 MB and are configurable for tests via `FetchConfig` / `start_server_with_fetch_config`.
@@ -37,6 +37,12 @@ Team roles, labels, handover, merging and release mode: `docs/agents/team.md`. S
 - Findings you do not fix right away become issues (matching issue form), not hidden commits.
 - **Never force-push** or rewrite pushed history; do not delete tags.
 - **Never write the skip-CI token** (`skip` and `ci` in square brackets, or a variant) in a commit message, not even quoted: CI and the release are skipped.
+
+### Verify before claiming
+
+- Run the command and cite its actual output; do not infer a result from reading code. For a bug fix, check that the test fails without the fix. State explicitly what could not be verified instead of implying it passed.
+- After any push, run `git rev-list --count origin/<branch>..HEAD` and report the branch as pushed only when it prints `0`.
+- Before `git reset --hard` or `git rebase`, record `git rev-parse HEAD`, so committed work is not lost.
 
 ### Versions and releases
 
