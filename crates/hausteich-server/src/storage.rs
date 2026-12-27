@@ -63,6 +63,9 @@ impl ConnectionPool {
     }
 
     fn open_connection(&self) -> Result<Connection, StorageError> {
+        // An existing database may still be world-readable. Tighten it before
+        // this connection reads or writes source tokens.
+        restrict_sqlite_files(&self.path)?;
         let conn = Connection::open(&self.path)?;
         conn.busy_timeout(self.busy_timeout)?;
         if self.read_only {
@@ -76,6 +79,7 @@ impl ConnectionPool {
                  PRAGMA synchronous = NORMAL;",
             )?;
         }
+        restrict_sqlite_files(&self.path)?;
         Ok(conn)
     }
 
@@ -426,6 +430,8 @@ impl Storage {
     /// Opens (or creates) the database in `data_dir` with WAL enabled, busy
     /// handling and the host-owned schema, then initializes the search core on
     /// that connection. Reads and writes use separate connection pools.
+    /// On Unix the directory is mode `0700` and the database, WAL and SHM
+    /// files are mode `0600`, including when they already exist.
     pub fn open(data_dir: &Path, search: Arc<dyn SearchCore>) -> Result<Self, StorageError> {
         Self::open_with_retry(data_dir, search, RetryConfig::default())
     }
@@ -436,7 +442,14 @@ impl Storage {
         retry: RetryConfig,
     ) -> Result<Self, StorageError> {
         std::fs::create_dir_all(data_dir)?;
+        // Tighten the directory before the database file exists. Source tokens
+        // are stored in that file in plaintext.
+        restrict_data_dir(data_dir)?;
         let db_path = data_dir.join(DB_FILE);
+        // SQLite creates WAL and SHM with the database file's mode. Set 0600
+        // before the connection exists, and tighten sidecars already on disk.
+        ensure_private_database_file(&db_path)?;
+        restrict_sqlite_files(&db_path)?;
         {
             let mut conn = Connection::open(&db_path)?;
             conn.busy_timeout(retry.busy_timeout)?;
@@ -445,6 +458,9 @@ impl Storage {
                  PRAGMA foreign_keys = ON;
                  PRAGMA synchronous = NORMAL;",
             )?;
+            // The first write creates WAL and SHM. Restrict them before the
+            // schema write and before any source token is stored.
+            prepare_private_sidecars(&conn, &db_path)?;
             conn.execute_batch(SCHEMA)?;
             ensure_source_status_columns(&conn)?;
             // A restart loses every open long-poll, so no source is online
@@ -462,6 +478,7 @@ impl Storage {
             let tx = conn.transaction()?;
             search.initialize(&tx)?;
             tx.commit()?;
+            restrict_sqlite_files(&db_path)?;
         }
         Ok(Self {
             db_path: db_path.clone(),
@@ -497,7 +514,11 @@ impl Storage {
         mut op: impl FnMut(&mut Connection) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
         let mut conn = self.write_pool.checkout()?;
-        run_with_busy_retry(&mut conn, self.retry, |conn| op(conn))
+        let db_path = self.db_path.clone();
+        run_with_busy_retry(&mut conn, self.retry, |conn| {
+            prepare_private_sidecars(conn, &db_path)?;
+            op(conn)
+        })
     }
 
     /// Stores a new pending registration with its proposed sources.
@@ -1182,6 +1203,7 @@ impl Storage {
             return Ok(());
         }
         let mut conn = self.write_pool.checkout()?;
+        restrict_sqlite_files(&self.db_path)?;
         conn.busy_timeout(Duration::from_millis(1))?;
         let result = (|| -> Result<(), StorageError> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1301,11 +1323,104 @@ impl Storage {
 
     fn database_size_bytes(&self) -> Result<u64, StorageError> {
         let mut total = sqlite_file_size(&self.db_path)?;
-        let mut wal = self.db_path.as_os_str().to_os_string();
-        wal.push("-wal");
-        total = total.saturating_add(sqlite_file_size(Path::new(&wal))?);
+        total = total.saturating_add(sqlite_file_size(&sqlite_sidecar(&self.db_path, "-wal"))?);
         Ok(total)
     }
+}
+
+fn sqlite_sidecar(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = db_path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// `create_dir_all` uses the process umask, so a new directory is `0755` under
+/// umask `022`. The data directory contains plaintext source tokens.
+fn restrict_data_dir(data_dir: &Path) -> Result<(), StorageError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = data_dir;
+    }
+    Ok(())
+}
+
+/// Creates a new database as `0600`, or tightens an existing one before SQLite
+/// copies that mode onto WAL and SHM files it creates later.
+fn ensure_private_database_file(db_path: &Path) -> Result<(), StorageError> {
+    #[cfg(unix)]
+    {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(db_path)
+        {
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600))?;
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = db_path;
+        Ok(())
+    }
+}
+
+/// Sets mode `0600` on the database, WAL and SHM files when they exist.
+/// Other files in the directory, including the TLS key, are left unchanged.
+fn restrict_sqlite_files(db_path: &Path) -> Result<(), StorageError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let wal = sqlite_sidecar(db_path, "-wal");
+        let shm = sqlite_sidecar(db_path, "-shm");
+        for path in [db_path, wal.as_path(), shm.as_path()] {
+            match std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = db_path;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sqlite_sidecars_present(db_path: &Path) -> bool {
+    sqlite_sidecar(db_path, "-wal").exists() && sqlite_sidecar(db_path, "-shm").exists()
+}
+
+/// Creates missing WAL and SHM files, then restricts every SQLite file.
+/// Call this before storing a source token: SQLite creates the sidecars on
+/// the first write, not when the connection is opened.
+fn prepare_private_sidecars(conn: &Connection, db_path: &Path) -> Result<(), StorageError> {
+    #[cfg(unix)]
+    {
+        if conn.is_autocommit() && !sqlite_sidecars_present(db_path) {
+            conn.execute_batch("BEGIN IMMEDIATE; COMMIT;")?;
+        }
+        restrict_sqlite_files(db_path)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (conn, db_path);
+    }
+    Ok(())
 }
 
 fn sqlite_file_size(path: &Path) -> Result<u64, StorageError> {
@@ -1647,7 +1762,14 @@ mod tests {
     use serde_json::Map;
 
     use super::*;
+    #[cfg(unix)]
+    use crate::search::{
+        CoreDocId, IndexDocument, ModelDescriptor, PreparedDocument, SearchCore, SearchError,
+        SearchResults,
+    };
     use crate::search::{RagiteSearchCore, SearchFilters, SearchRequest};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn input(version: &str, text: &str, title: &str) -> ItemInput {
         ItemInput {
@@ -2090,5 +2212,198 @@ mod tests {
                 "stale {stale_word} remains after concurrent updates"
             );
         }
+    }
+
+    /// Search core that only satisfies `Storage::open`. The permission test
+    /// must not create files besides the database and its sidecars.
+    #[cfg(unix)]
+    struct SchemaOnlySearch;
+
+    #[cfg(unix)]
+    impl SearchCore for SchemaOnlySearch {
+        fn model_descriptor(&self) -> ModelDescriptor {
+            ModelDescriptor {
+                id: "permissions-test".to_string(),
+                dimension: 1,
+                cosine_cutoff: 0.5,
+            }
+        }
+
+        fn initialize(&self, _conn: &Connection) -> Result<(), SearchError> {
+            Ok(())
+        }
+
+        fn prepare(&self, _document: &IndexDocument) -> Result<PreparedDocument, SearchError> {
+            Err(SearchError::InvalidDocument("unused".to_string()))
+        }
+
+        fn store(
+            &self,
+            _conn: &Connection,
+            _document: &PreparedDocument,
+        ) -> Result<CoreDocId, SearchError> {
+            Err(SearchError::InvalidDocument("unused".to_string()))
+        }
+
+        fn delete(&self, _conn: &Connection, _doc_id: CoreDocId) -> Result<(), SearchError> {
+            Ok(())
+        }
+
+        fn chunk_counts(
+            &self,
+            _conn: &Connection,
+        ) -> Result<std::collections::HashMap<String, u64>, SearchError> {
+            Ok(std::collections::HashMap::new())
+        }
+
+        fn delete_source(&self, _conn: &Connection, _source: &str) -> Result<(), SearchError> {
+            Ok(())
+        }
+
+        fn search(
+            &self,
+            _conn: &Connection,
+            _request: &SearchRequest,
+        ) -> Result<SearchResults, SearchError> {
+            Ok(SearchResults { hits: Vec::new() })
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    type UmaskMode = u32;
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    type UmaskMode = u16;
+
+    #[cfg(unix)]
+    unsafe extern "C" {
+        fn umask(mask: UmaskMode) -> UmaskMode;
+    }
+
+    #[cfg(unix)]
+    struct UmaskGuard(UmaskMode);
+
+    #[cfg(unix)]
+    impl UmaskGuard {
+        fn set(mask: u32) -> Self {
+            // SAFETY: `umask` is the POSIX process mask. Drop restores it
+            // before this test returns, including on panic.
+            Self(unsafe { umask(mask as UmaskMode) })
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for UmaskGuard {
+        fn drop(&mut self) {
+            // SAFETY: restores the process umask captured when the guard was created.
+            unsafe { umask(self.0) };
+        }
+    }
+
+    #[cfg(unix)]
+    fn unix_mode(path: &std::path::Path) -> u32 {
+        std::fs::metadata(path)
+            .unwrap_or_else(|err| panic!("metadata {}: {err}", path.display()))
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[cfg(unix)]
+    fn open_permissions_storage(data_dir: &std::path::Path) -> Storage {
+        Storage::open(data_dir, Arc::new(SchemaOnlySearch)).expect("storage opens")
+    }
+
+    #[cfg(unix)]
+    fn assert_owner_only_database(dir: &std::path::Path) {
+        assert_eq!(unix_mode(dir), 0o700, "data directory is owner-only");
+        let db = dir.join(DB_FILE);
+        let wal = dir.join(format!("{DB_FILE}-wal"));
+        let shm = dir.join(format!("{DB_FILE}-shm"));
+        assert_eq!(unix_mode(&db), 0o600, "database file is owner-only");
+        assert!(wal.exists(), "WAL file exists");
+        assert!(shm.exists(), "SHM file exists");
+        assert_eq!(unix_mode(&wal), 0o600, "WAL file is owner-only");
+        assert_eq!(unix_mode(&shm), 0o600, "SHM file is owner-only");
+    }
+
+    // The database stores plaintext source tokens. umask 022 must not leave
+    // the data directory or the SQLite files readable by group or other.
+    #[cfg(unix)]
+    #[test]
+    fn data_dir_and_sqlite_files_are_owner_only_under_umask_022() {
+        let _umask = UmaskGuard::set(0o022);
+        let parent = tempfile::tempdir().expect("tempdir");
+
+        let new_dir = parent.path().join("new");
+        let new_storage = open_permissions_storage(&new_dir);
+        assert_eq!(unix_mode(&new_dir), 0o700, "new data directory");
+        let new_db = new_dir.join(DB_FILE);
+        assert_eq!(unix_mode(&new_db), 0o600, "new database file");
+        let new_wal = new_dir.join(format!("{DB_FILE}-wal"));
+        let new_shm = new_dir.join(format!("{DB_FILE}-shm"));
+        if !new_wal.exists() || !new_shm.exists() {
+            approve_one_source(&new_storage);
+        }
+        assert_owner_only_database(&new_dir);
+        // A token write must keep the restrictive modes.
+        approve_one_source(&new_storage);
+        assert_owner_only_database(&new_dir);
+
+        let existing = parent.path().join("existing");
+        std::fs::create_dir(&existing).expect("existing dir");
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755))
+            .expect("loosen directory");
+        let existing_db = existing.join(DB_FILE);
+        let hold = Connection::open(&existing_db).expect("seed database");
+        hold.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE keep(x INTEGER);
+             INSERT INTO keep VALUES (1);",
+        )
+        .expect("seed wal files");
+        let existing_wal = existing.join(format!("{DB_FILE}-wal"));
+        let existing_shm = existing.join(format!("{DB_FILE}-shm"));
+        assert!(
+            existing_wal.exists() && existing_shm.exists(),
+            "seed write creates WAL and SHM"
+        );
+        for path in [&existing_db, &existing_wal, &existing_shm] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
+                .expect("loosen sqlite file");
+        }
+        let unrelated = existing.join("notes.txt");
+        std::fs::write(&unrelated, b"leave this file alone").expect("unrelated file");
+        std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o644))
+            .expect("unrelated mode");
+        // Stand-in for the TLS key: opening storage must not chmod it.
+        let tls_key = existing.join("tls-key.pem");
+        std::fs::write(&tls_key, b"not-a-real-key").expect("tls key stand-in");
+        std::fs::set_permissions(&tls_key, std::fs::Permissions::from_mode(0o640))
+            .expect("tls key mode");
+
+        let existing_storage = open_permissions_storage(&existing);
+        assert_owner_only_database(&existing);
+        assert_eq!(unix_mode(&unrelated), 0o644, "unrelated file is unchanged");
+        assert_eq!(unix_mode(&tls_key), 0o640, "TLS key mode is unchanged");
+        approve_one_source(&existing_storage);
+        assert_owner_only_database(&existing);
+        assert_eq!(unix_mode(&unrelated), 0o644, "unrelated file is unchanged");
+        assert_eq!(unix_mode(&tls_key), 0o640, "TLS key mode is unchanged");
+        drop(hold);
+        drop(existing_storage);
+
+        // Sidecars disappear with the last connection. Re-opening an existing
+        // directory must tighten them again before the next token write.
+        let reopened = open_permissions_storage(&existing);
+        assert_eq!(unix_mode(&existing), 0o700, "reopened data directory");
+        assert_eq!(unix_mode(&existing_db), 0o600, "reopened database file");
+        if !existing_wal.exists() || !existing_shm.exists() {
+            approve_one_source(&reopened);
+        }
+        assert_owner_only_database(&existing);
+        approve_one_source(&reopened);
+        assert_owner_only_database(&existing);
+        assert_eq!(unix_mode(&unrelated), 0o644, "unrelated file is unchanged");
+        assert_eq!(unix_mode(&tls_key), 0o640, "TLS key mode is unchanged");
     }
 }
