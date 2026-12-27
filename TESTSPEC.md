@@ -6,6 +6,8 @@ Each case checks the requirement in its heading. Headings follow [SPEC-formal.md
 
 Cases for later-cut requirements (`REQ-37` through `REQ-58`, and `REQ-99` through `REQ-100`) are reserved for those cuts and are not part of the first-cut acceptance.
 
+The mapping from the RAGite requirements RAGITE-1 through RAGITE-19 to Hausteich tests and RAGite contract tests is in [RAGITE.md](RAGITE.md#test-coverage).
+
 ## Conventions
 
 Tests stay offline. Mailboxes, documents, tokens and service responses are synthetic fixtures. No real accounts, tokens, mailboxes or live services.
