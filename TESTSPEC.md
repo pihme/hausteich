@@ -44,7 +44,7 @@ Unless a case says otherwise:
 
 ## REQ-7
 
-- **TC-7** The owner sees a pending registration in the admin UI, can edit proposed source names and kinds, and can approve or deny it.
+- **TC-7** The owner sees a pending registration in the admin UI, can edit proposed source names, and can approve or deny it.
 
 ## REQ-8
 
@@ -324,7 +324,7 @@ Unless a case says otherwise:
 
 ## REQ-77
 
-- **TC-77** The admin UI shows pending registrations and lets the owner approve or deny them and edit proposed source names and kinds.
+- **TC-77** The admin UI shows pending registrations and lets the owner approve or deny them and edit proposed source names.
 
 ## REQ-78
 
