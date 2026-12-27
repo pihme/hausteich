@@ -10,14 +10,10 @@ License: **PolyForm Noncommercial 1.0.0** (`LICENSE`). Source-available, not OSI
 
 ## How to work here
 
-The server and Rinnsale are Rust. The workspace lives under `crates/`: `hausteich-server` (HTTPS server, admin UI, SQLite), `hausteich-client` (pinned HTTPS client for Rinnsale, the MCP adapter and tests), `hausteich-rinnsal-imap` (the IMAP Rinnsal binary), `hausteich-mcp` (the stdio MCP adapter binary), and `hausteich-acceptance` (the offline first-cut acceptance suite and synthetic IMAP fixture), with the other Rinnsale crates added later as separate binaries/crates. The main documents are `SPEC.md`, `SPEC-formal.md`, `STACK.md`, `RAGITE.md` and `GLOSSARY.md`.
+The server and Rinnsale are Rust, in the workspace under `crates/`. The workspace layout and how the parts are implemented are described in `README.md`; decisions are in `SPEC.md`, `SPEC-formal.md`, `STACK.md` and `RAGITE.md`. The main documents are `SPEC.md`, `SPEC-formal.md`, `STACK.md`, `RAGITE.md` and `GLOSSARY.md`.
 
 - Reference environment: `nix/reference-env` (devShell) is binding for build and test. Run them as `nix develop ./nix/reference-env -c <cmd>`, locally and in CI; local and CI must match. `-c` takes a single executable, so use `bash -c '...'` for shell syntax. Add language tools there. Extra tools (browsers, native libraries, pinned binaries) each get their own flake under `nix/<purpose>`, and that flake's devShell takes the reference environment with `inputsFrom` when a command needs both. Each `flake.lock` is committed and updated by Dependabot. No Nix lock is a release input yet; that changes when a release build is configured.
-- RAGite and its model: `ragite` and `ragite-models` are pinned in the workspace manifest to a full RAGite git revision (never a sibling path dependency). RAGite's `potion-multilingual-128M` weights are Git LFS files; before building or testing, run `cargo fetch --locked` and then `scripts/fetch-ragite-model.sh` in the reference environment. The script downloads/reuses the pinned files in `${XDG_CACHE_HOME:-$HOME/.cache}/hausteich/potion-multilingual-128M`, verifies their SHA-256 hashes and hydrates every Cargo checkout of the pinned RAGite revision. Never commit model weights or path dependencies; tests stay offline after hydration.
 - Tests: `cargo test --workspace` must pass before anything lands on `main`. Tests stay offline: no real accounts, tokens or live services. The assembled first-cut acceptance suite runs with `nix develop ./nix/reference-env -c cargo test -p hausteich-acceptance` and exercises the server, admin UI, IMAP Rinnsal, MCP adapter and a mock IMAP mailbox end to end.
-- Original fetches go through the server's in-memory fetch broker and the source's long-poll; Hausteich never stores or caches originals and never opens a connection to a Rinnsal. Source online/last-seen state is persisted in SQLite (`sources.online`, `sources.last_seen`) for the dashboard; fetch timeout and size limit default to 10 seconds and 50 MB and are configurable for tests via `FetchConfig` / `start_server_with_fetch_config`.
-- The MCP adapter (`hausteich-mcp`) is a separate stdio JSON-RPC 2.0 process configured with the Hausteich URL and pinned SHA-256 fingerprint (CLI, `HAUSTEICH_*` environment or JSON config). It offers exactly three read-only tools (`search`, `get_item`, `get_original`) and maps the query interface directly: it adds no behavior, sends nothing anywhere else, and `get_original` never falls back to stored text on `503`/`410`.
-- The admin dashboard metrics are aggregates in SQLite (`metrics`): search count and summed latency without storing query text, and failed authentication attempts. Chunk counts go through the search-core boundary (`SearchCore::chunk_counts`, `SearchCore::delete_source`). Revoking a Rinnsal or one source deletes items, chunks/search documents and tokens atomically in one host transaction; the dashboard is served at `/` over HTTPS with no login in the first cut.
 - Release tool: `.github/scripts/release.py`, configured by `.github/release.json` (release paths, version file, assets). The release configuration is added with the first crate and release build.
 
 ## Shared rules
@@ -33,7 +29,7 @@ Team roles, labels, handover, merging and release mode: `docs/agents/team.md`. S
 ### Commits and changes
 
 - [Conventional Commits](https://www.conventionalcommits.org/) for every commit and squash-merge title, optional scope, `!` for breaking changes.
-- Small, focused changes; keep `AGENTS.md` and docs current in the same change.
+- Small, focused changes; keep the docs current in the same change. Update `AGENTS.md` only when navigation or a working rule changes, not for feature implementation details, which belong in `README.md` or the spec docs.
 - Findings you do not fix right away become issues (matching issue form), not hidden commits.
 - **Never force-push** or rewrite pushed history; do not delete tags.
 - **Never write the skip-CI token** (`skip` and `ci` in square brackets, or a variant) in a commit message, not even quoted: CI and the release are skipped.
@@ -72,11 +68,6 @@ Team roles, labels, handover, merging and release mode: `docs/agents/team.md`. S
 ## Do not invent
 
 - Do not reopen decisions in `SPEC.md`, `STACK.md` and `RAGITE.md`.
-- The first cut is the IMAP Rinnsal with message bodies. Folders, paperless-ngx, Docling conversion, OCR and picture items are later cuts.
-- RAGite is the first search core but stays behind Hausteich's internal boundary and can be replaced.
-- There are no performance targets and no measurement commitments.
-- Read endpoints have no application tokens in the first cut; the admin UI has no login in the first cut.
-- Rinnsale are long-running processes that register for owner approval.
 
 ## Agent skills
 
