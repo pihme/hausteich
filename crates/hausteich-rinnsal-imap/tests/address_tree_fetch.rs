@@ -496,3 +496,199 @@ async fn cached_body_is_invalidated_when_the_address_changes() {
 
     service.abort();
 }
+
+fn state_for_mailboxes(sources: Vec<StoredSource>) -> RinnsalState {
+    RinnsalState {
+        rinnsal_name: "imap-home".to_string(),
+        sources,
+    }
+}
+
+async fn approved_mailboxes(ts: &TestHausteich, names: &[&str]) -> Vec<StoredSource> {
+    let proposed: Vec<hausteich_client::ProposedSource> = names
+        .iter()
+        .map(|name| hausteich_client::ProposedSource {
+            name: (*name).to_string(),
+            kind: "mail".to_string(),
+        })
+        .collect();
+    let registration = ts
+        .client
+        .register("imap-home", &proposed)
+        .await
+        .expect("register");
+    let edits: Vec<(&str, &str)> = names.iter().map(|name| (*name, "mail")).collect();
+    ts.decide_registration(&registration.registration_id, "approve", &edits)
+        .await;
+    let sources = match ts
+        .client
+        .poll_registration(&registration.registration_id, &registration.secret)
+        .await
+        .expect("poll")
+    {
+        hausteich_client::RegistrationState::Approved { sources } => sources,
+        other => panic!("expected approved, got {other:?}"),
+    };
+    assert_eq!(sources.len(), names.len(), "one source per mailbox");
+    names
+        .iter()
+        .zip(sources)
+        .map(|(mailbox, source)| StoredSource {
+            mailbox: (*mailbox).to_string(),
+            id: source.id,
+            name: source.name,
+            kind: source.kind,
+            token: source.token,
+        })
+        .collect()
+}
+
+struct ListedItem {
+    id: String,
+    locator: String,
+    text: String,
+}
+
+async fn listed_items(ts: &TestHausteich, source_id: &str) -> Vec<ListedItem> {
+    let list: Value = ts
+        .client
+        .get(&format!("/v1/sources/{source_id}/items"))
+        .await
+        .expect("list items")
+        .json()
+        .expect("list JSON");
+    let mut items = Vec::new();
+    for item in list["items"].as_array().expect("items array") {
+        let id = item["id"].as_str().expect("item id").to_string();
+        let detail: Value = ts
+            .client
+            .get(&format!("/v1/sources/{source_id}/items/{id}"))
+            .await
+            .expect("get item")
+            .json()
+            .expect("item JSON");
+        items.push(ListedItem {
+            id,
+            locator: detail["locator"].as_str().unwrap_or_default().to_string(),
+            text: detail["text"].as_str().unwrap_or_default().to_string(),
+        });
+    }
+    items
+}
+
+// One process, two mailboxes, the same folder name and UID. Syncing the second
+// mailbox must not replace the first mailbox's address tree, or the next sync
+// of the first mailbox reuses the second mailbox's item id and deletes its own.
+#[tokio::test]
+async fn two_mailboxes_with_the_same_folder_and_uid_keep_separate_trees() {
+    let ts = TestHausteich::start().await;
+    let alpha = raw_message("Alpha", "alpha@example.test", "alpha body");
+    let beta = raw_message("Beta", "beta@example.test", "beta body");
+    let mut alpha_mail = BTreeMap::new();
+    alpha_mail.insert(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![MockMessage::new(1, &["\\Seen"], alpha)]),
+    );
+    let alpha_imap = MockImapServer::start(alpha_mail).await;
+    let mut beta_mail = BTreeMap::new();
+    beta_mail.insert(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![MockMessage::new(1, &["\\Seen"], beta)]),
+    );
+    let beta_imap = MockImapServer::start(beta_mail).await;
+
+    let sources = approved_mailboxes(&ts, &["Personal", "Work"]).await;
+    let state = state_for_mailboxes(sources);
+    let rinnsal = Rinnsal::new(config(
+        &ts,
+        ts.dir.path().join("separate-trees.json"),
+        vec![
+            mailbox("Personal", alpha_imap.port(), &["INBOX"]),
+            mailbox("Work", beta_imap.port(), &["INBOX"]),
+        ],
+    ))
+    .expect("rinnsal");
+
+    rinnsal.sync_once(&state).await.expect("first sync");
+    rinnsal.sync_once(&state).await.expect("second sync");
+
+    let personal = listed_items(&ts, &state.sources[0].id).await;
+    let work = listed_items(&ts, &state.sources[1].id).await;
+    assert_eq!(personal.len(), 1, "personal mailbox keeps its own item");
+    assert_eq!(work.len(), 1, "work mailbox keeps its own item");
+    assert_eq!(personal[0].locator, "alpha@example.test");
+    assert!(personal[0].text.contains("alpha body"));
+    assert_eq!(work[0].locator, "beta@example.test");
+    assert!(work[0].text.contains("beta body"));
+    assert_ne!(personal[0].id, work[0].id);
+}
+
+// The same Message-ID in two mailboxes must not share a cached body.
+#[tokio::test]
+async fn two_mailboxes_do_not_share_a_cached_original() {
+    let ts = TestHausteich::start().await;
+    let alpha = raw_message("Shared", "shared@example.test", "alpha body");
+    let beta = raw_message("Shared", "shared@example.test", "beta body");
+    let mut alpha_mail = BTreeMap::new();
+    alpha_mail.insert(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![MockMessage::new(1, &[], alpha.clone())]),
+    );
+    let alpha_imap = MockImapServer::start(alpha_mail).await;
+    let mut beta_mail = BTreeMap::new();
+    beta_mail.insert(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![MockMessage::new(1, &[], beta.clone())]),
+    );
+    let beta_imap = MockImapServer::start(beta_mail).await;
+
+    let sources = approved_mailboxes(&ts, &["Personal", "Work"]).await;
+    let state = state_for_mailboxes(sources);
+    let rinnsal = Rinnsal::new(config(
+        &ts,
+        ts.dir.path().join("separate-caches.json"),
+        vec![
+            mailbox("Personal", alpha_imap.port(), &["INBOX"]),
+            mailbox("Work", beta_imap.port(), &["INBOX"]),
+        ],
+    ))
+    .expect("rinnsal");
+    rinnsal.sync_once(&state).await.expect("sync");
+    let personal_id = list_item_id(&ts, &state.sources[0].id, "shared@example.test").await;
+    let work_id = list_item_id(&ts, &state.sources[1].id, "shared@example.test").await;
+
+    let service = tokio::spawn({
+        let rinnsal = rinnsal.clone();
+        let state = state.clone();
+        async move { rinnsal.serve_fetches(&state).await }
+    });
+    wait_until(Duration::from_secs(2), || {
+        source_online(&ts, &state.sources[0].id) && source_online(&ts, &state.sources[1].id)
+    })
+    .await;
+
+    let personal = ts
+        .client
+        .get_original(&state.sources[0].id, &personal_id)
+        .await
+        .expect("personal original");
+    assert_eq!(personal.status, 200, "body: {}", personal.text());
+    assert_eq!(personal.body, alpha);
+    wait_until(Duration::from_secs(2), || {
+        source_online(&ts, &state.sources[0].id) && source_online(&ts, &state.sources[1].id)
+    })
+    .await;
+
+    let work = ts
+        .client
+        .get_original(&state.sources[1].id, &work_id)
+        .await
+        .expect("work original");
+    assert_eq!(work.status, 200, "body: {}", work.text());
+    assert_eq!(
+        work.body, beta,
+        "the second mailbox is not served the first mailbox's cached body"
+    );
+
+    service.abort();
+}

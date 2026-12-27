@@ -210,11 +210,12 @@ impl From<ClientError> for RinnsalError {
 pub struct Rinnsal {
     config: RinnsalConfig,
     client: PinnedClient,
-    /// In-memory tree of item addresses (no content), shared across the sync
-    /// and fetch tasks so an original can be located in O(1).
-    tree: Arc<Mutex<AddressTree>>,
-    /// Bounded LRU cache of original bodies, keyed by item id.
-    cache: Arc<Mutex<ContentCache>>,
+    /// One address tree per mailbox. A process may serve several mailboxes, and
+    /// a sync of one mailbox must not replace the addresses of another.
+    trees: Arc<Mutex<HashMap<String, AddressTree>>>,
+    /// One content cache per mailbox, keyed by item id inside that mailbox.
+    /// The same item id in two mailboxes must not share a cached body.
+    caches: Arc<Mutex<HashMap<String, ContentCache>>>,
 }
 
 impl Rinnsal {
@@ -225,12 +226,30 @@ impl Rinnsal {
         Ok(Self {
             config,
             client,
-            tree: Arc::new(Mutex::new(AddressTree::new())),
-            cache: Arc::new(Mutex::new(ContentCache::new(
-                CONTENT_CACHE_CAPACITY,
-                CONTENT_CACHE_MAX_BYTES,
-            ))),
+            trees: Arc::new(Mutex::new(HashMap::new())),
+            caches: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Runs `f` against one mailbox's address tree, creating it on first use.
+    fn with_tree<T>(&self, mailbox: &str, f: impl FnOnce(&AddressTree) -> T) -> T {
+        let mut trees = self.trees.lock().expect("address tree lock");
+        f(trees.entry(mailbox.to_string()).or_default())
+    }
+
+    /// Runs `f` against one mailbox's address tree, creating it on first use.
+    fn with_tree_mut<T>(&self, mailbox: &str, f: impl FnOnce(&mut AddressTree) -> T) -> T {
+        let mut trees = self.trees.lock().expect("address tree lock");
+        f(trees.entry(mailbox.to_string()).or_default())
+    }
+
+    /// Runs `f` against one mailbox's content cache, creating it on first use.
+    fn with_cache_mut<T>(&self, mailbox: &str, f: impl FnOnce(&mut ContentCache) -> T) -> T {
+        let mut caches = self.caches.lock().expect("content cache lock");
+        let cache = caches
+            .entry(mailbox.to_string())
+            .or_insert_with(|| ContentCache::new(CONTENT_CACHE_CAPACITY, CONTENT_CACHE_MAX_BYTES));
+        f(cache)
     }
 
     pub fn config(&self) -> &RinnsalConfig {
@@ -454,26 +473,24 @@ impl Rinnsal {
         // served only while the item is still at the same address. If the item
         // left the tree or moved, the stale cache entry is dropped and the O(1)
         // fetch (with its UIDVALIDITY check and Message-ID fallback) runs.
-        let address = self
-            .tree
-            .lock()
-            .expect("address tree lock")
-            .get(item_id)
-            .cloned();
-        {
-            let mut cache = self.cache.lock().expect("content cache lock");
+        let address = self.with_tree(&mailbox.name, |tree| tree.get(item_id).cloned());
+        let cached_body = self.with_cache_mut(&mailbox.name, |cache| {
             let cached = cache.cached_address(item_id);
             let cache_valid = match (&address, &cached) {
                 (Some(addr), Some((folder, uid))) => addr.folder == *folder && addr.uid == *uid,
                 _ => false,
             };
             if cache_valid {
-                if let Some(body) = cache.get(item_id) {
-                    return Ok(Some(body));
-                }
+                cache.get(item_id)
             } else if cached.is_some() {
                 cache.invalidate(item_id);
+                None
+            } else {
+                None
             }
+        });
+        if let Some(body) = cached_body {
+            return Ok(Some(body));
         }
 
         let fetched = self.locate_original(mailbox, item_id, locator).await?;
@@ -482,19 +499,17 @@ impl Rinnsal {
             // Only bodies that are actually served (within the size limit) are
             // cached, so an oversized original is never retained.
             if shared.len() <= MAX_ORIGINAL_BYTES {
-                if let Some(address) = self
-                    .tree
-                    .lock()
-                    .expect("address tree lock")
-                    .get(item_id)
-                    .cloned()
+                if let Some(address) =
+                    self.with_tree(&mailbox.name, |tree| tree.get(item_id).cloned())
                 {
-                    self.cache.lock().expect("content cache lock").insert(
-                        item_id.to_string(),
-                        address.folder,
-                        address.uid,
-                        Arc::clone(&shared),
-                    );
+                    self.with_cache_mut(&mailbox.name, |cache| {
+                        cache.insert(
+                            item_id.to_string(),
+                            address.folder,
+                            address.uid,
+                            Arc::clone(&shared),
+                        );
+                    });
                 }
             }
             shared
@@ -536,12 +551,7 @@ impl Rinnsal {
         item_id: &str,
         locator: Option<&str>,
     ) -> Result<Option<Vec<u8>>, ImapError> {
-        let address = self
-            .tree
-            .lock()
-            .expect("address tree lock")
-            .get(item_id)
-            .cloned();
+        let address = self.with_tree(&mailbox.name, |tree| tree.get(item_id).cloned());
 
         let Some(address) = address else {
             // Not synced into the tree yet: a Message-ID search is the only
@@ -552,26 +562,18 @@ impl Rinnsal {
         };
 
         let uidvalidity = session.examine(&address.folder).await?.uidvalidity;
-        let stored = self
-            .tree
-            .lock()
-            .expect("address tree lock")
-            .uidvalidity(&address.folder)
-            .map(str::to_string);
+        let stored = self.with_tree(&mailbox.name, |tree| {
+            tree.uidvalidity(&address.folder).map(str::to_string)
+        });
         let uidvalidity_changed = match (&uidvalidity, &stored) {
             (Some(now), Some(was)) => now != was,
             _ => false,
         };
 
         if uidvalidity_changed {
-            self.rebuild_folder_subtree(session, &address.folder)
+            self.rebuild_folder_subtree(session, mailbox, &address.folder)
                 .await?;
-            let rebuilt = self
-                .tree
-                .lock()
-                .expect("address tree lock")
-                .get(item_id)
-                .cloned();
+            let rebuilt = self.with_tree(&mailbox.name, |tree| tree.get(item_id).cloned());
             if let Some(rebuilt) = rebuilt {
                 if let Some(raw) = session.uid_fetch_body(rebuilt.uid).await? {
                     if item_id_of(&raw).as_deref() == Some(item_id) {
@@ -601,6 +603,7 @@ impl Rinnsal {
     async fn rebuild_folder_subtree(
         &self,
         session: &mut ImapSession,
+        mailbox: &MailboxConfig,
         folder: &str,
     ) -> Result<(), ImapError> {
         let status = session.examine(folder).await?;
@@ -615,14 +618,16 @@ impl Rinnsal {
             };
             items.push((uid, parsed.item_id, parsed.flags));
         }
-        self.tree.lock().expect("address tree lock").rebuild_folder(
-            folder,
-            FolderMeta {
-                uidvalidity: status.uidvalidity,
-                uidnext: status.uidnext,
-            },
-            items,
-        );
+        self.with_tree_mut(&mailbox.name, |tree| {
+            tree.rebuild_folder(
+                folder,
+                FolderMeta {
+                    uidvalidity: status.uidvalidity,
+                    uidnext: status.uidnext,
+                },
+                items,
+            );
+        });
         Ok(())
     }
 
@@ -724,13 +729,12 @@ impl Rinnsal {
             // A UIDVALIDITY change voids the stored uid -> item mapping for this
             // folder: every UID is treated as new so its id is re-derived from
             // its headers rather than trusted from the stale index.
-            let uidvalidity_changed = {
-                let tree = self.tree.lock().expect("address tree lock");
+            let uidvalidity_changed = self.with_tree(&mailbox.name, |tree| {
                 match (tree.uidvalidity(&folder), &status.uidvalidity) {
                     (Some(was), Some(now)) => was != now,
                     _ => false,
                 }
-            };
+            });
 
             let uids = session
                 .uid_search_all()
@@ -759,10 +763,7 @@ impl Rinnsal {
             let known_uids: HashSet<u64> = if uidvalidity_changed {
                 HashSet::new()
             } else {
-                self.tree
-                    .lock()
-                    .expect("address tree lock")
-                    .folder_uids(&folder)
+                self.with_tree(&mailbox.name, |tree| tree.folder_uids(&folder))
             };
             let new_uids: Vec<u64> = uids
                 .iter()
@@ -805,11 +806,9 @@ impl Rinnsal {
                 let known_id = if uidvalidity_changed {
                     None
                 } else {
-                    self.tree
-                        .lock()
-                        .expect("address tree lock")
-                        .item_for_uid(&folder, uid)
-                        .map(str::to_string)
+                    self.with_tree(&mailbox.name, |tree| {
+                        tree.item_for_uid(&folder, uid).map(str::to_string)
+                    })
                 };
                 let mut fetched_body: Option<Option<Vec<u8>>> = None;
                 let item_id =
@@ -955,12 +954,12 @@ impl Rinnsal {
             }
         }
 
-        // Replace the tree with the reconciled snapshot, so the fetch path keeps
-        // locating originals in O(1) from the addresses the reconcile just saw.
-        self.tree
-            .lock()
-            .expect("address tree lock")
-            .replace_all(present, folder_meta);
+        // Replace this mailbox's tree with the reconciled snapshot. Other
+        // mailboxes keep their own trees, so a later sync of those mailboxes
+        // still sees their own addresses.
+        self.with_tree_mut(&mailbox.name, |tree| {
+            tree.replace_all(present, folder_meta);
+        });
 
         Ok(MailboxSyncReport {
             mailbox: mailbox.name.clone(),
