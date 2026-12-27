@@ -22,11 +22,21 @@ Other team members (coordination, project managers, design, research) make no re
 
 Independent issues and PRs each move on their own. Hand one on as soon as your part is done and its CI is green, and keep working the others. An item that depends on another waits until that one has landed.
 
-**Before writing code:** fetch the remote (`git fetch <remote>`) and start from the repo's actual target branch. Do not assume `main`: an upstream fork or a Bespoke repo can use another branch. Check the scope against the issue body and its labels; if the scope does not fit, stop and ask instead of widening it.
+**At most 5 open PRs per repo** (Dependabot PRs not counted). With 5 open, nothing new is started in that repo; finish, review and merge the open ones first.
+
+**Branch names:** `<type>/<issue>-<keyword>`, with the Conventional Commits type and the issue number, e.g. `feat/103-render-quality`. Dependabot branches are exempt.
+
+**Before writing code:** fetch the remote (`git fetch <remote>`) and start from the repo's actual target branch, in a temporary worktree outside the main checkout — one per unit of work (an issue, a Dependabot bump, a docs fix), so two agents never fight over a working tree. Do not assume `main`: an upstream fork or a Bespoke repo can use another branch. Check the scope against the issue body and its labels; if the scope does not fit, stop and ask instead of widening it.
+
+**No stacked PRs:** start each PR's branch from the repo's actual target branch and open the PR against that branch. If the work depends on an unmerged PR, wait until that PR is merged, then start from the updated target branch; do not base a branch or a PR on another PR's branch.
+
+**Creating a PR:** when a PR skill is available in your environment, use it to create the pull request.
+
+**Watching a PR:** check whether PR Monitor or a similar dedicated monitoring tool is installed. If so, use that tool instead of polling subagents, automations or shell scripts.
 
 **Before `ready-for-qa`:** review the pushed SHA, not a local working copy (e.g. `git show <sha>:<file>` or `gh pr diff <n>`). Reproduce the commands and claims independently, and flag anything that could not be verified.
 
-**After merge or close:** check that the tree is clean, remove any temporary worktree and run `git worktree prune`. Delete the merged local branch with `git branch -D`: after a squash merge its commits are not ancestors of the target branch. Leave the main checkout clean and fast-forwarded on the target branch.
+**After merge or close:** remove the temporary worktree that PR was made in (`git worktree remove <path>`, then `git worktree prune`), in the same turn the PR is merged or closed and not later, whatever the PR's kind. Check that its tree is clean first; anything there is either committed or worth stopping for, so `--force` is not the default. Delete the merged local branch with `git branch -D`: after a squash merge its commits are not ancestors of the target branch. Leave the main checkout clean and fast-forwarded on the target branch. Leftovers are how a checkout ends up parked on a merged branch, so the next change starts from the wrong base.
 
 ### Labels and handover
 
@@ -37,19 +47,21 @@ Independent issues and PRs each move on their own. Hand one on as soon as your p
 | `ready-for-qa` | Ready for review and testing | QA | yellow `FBCA04` |
 | `needs-input` | Waiting for input or a decision from the owner | owner | orange `D93F0B` |
 | `ready-for-human` | Needs the owner to implement or decide | owner | orange `D93F0B` |
+| `in-progress` | Work has started; removed with the next handover label | the role working on it | light blue `C5DEF5` |
 
 **The label is the handover.** When your part of an issue or PR is done, remove your label on that item and set the next one. Each issue and each PR carries exactly one `ready-for-*` label.
 
 - **Only the label decides whether a PR is merged**, never messages between team members. If a PR must not be merged (e.g. a release PR that is not ready yet), Maintainer removes its `ready-for-qa` or `ready-for-human` label.
 - Setting a `ready-for-*` label removes every other `ready-for-*` label on that item in the same step; QA treats an item with two as not handed over.
 - When Dependabot PRs are consolidated into one PR, the maintainer removes the `ready-for-*` label from the individual Dependabot PRs and closes them with a comment linking the consolidated PR.
-- **A push invalidates `ready-for-qa`:** after pushing new commits to a PR, remove `ready-for-qa` right away, and set it again only once CI is green on the new head.
+- **`in-progress`:** set it on the issue or PR when you start working on it, and remove it in the same step as you set the next handover label. It is not a `ready-for-*` label.
+- **`ready-for-qa` only on green CI:** set `ready-for-qa` on a PR only after its CI is green for the current head. Until then the PR keeps `ready-for-maintainer` or `ready-for-development`. **A push invalidates `ready-for-qa`:** after pushing new commits to a PR, remove `ready-for-qa` right away, and set it again only once CI is green on the new head. Exception: a Dependabot PR that QA sends to `@dependabot rebase` keeps its `ready-for-qa` (see the rebase row below); QA merges it only once CI on the new head is green.
 - **Missing labels:** a new PR without its handover label gets it checked and set (exactly one `ready-for-*`, per the table below). Report only if a question remains.
 
 | When | Who | Sets |
 | --- | --- | --- |
 | Issue triaged: website, docs, smaller change / larger code work | owner or Maintainer | `ready-for-maintainer` / `ready-for-development` |
-| PR ready, CI green | Maintainer or Developer | `ready-for-qa` (Maintainer first checks author and file list) |
+| PR ready, CI green on the current head (never before) | Maintainer or Developer | `ready-for-qa` (Maintainer first checks author and file list) |
 | Problems found, including a rebase or conflict fix | QA | back to the role responsible for the ticket: Developer `ready-for-development`, Maintainer `ready-for-maintainer` (see Handing work back) |
 | Dependabot PR needs a rebase | QA | comment `@dependabot rebase`, keep `ready-for-qa`; `ready-for-maintainer` only if Dependabot cannot rebase |
 | Review passes | QA | merges, closes linked issues, removes `ready-for-qa` |
@@ -73,7 +85,7 @@ Independent issues and PRs each move on their own. Hand one on as soon as your p
 3. If it is fine, Maintainer sets `ready-for-qa` and removes `ready-for-maintainer`. QA then reviews and merges on its own.
 4. If it needs a decision (e.g. a breaking major update), Maintainer sets `ready-for-human` instead and informs the owner. A routine Nix lock bump that changes a release input needs no decision: it follows step 3 (`ready-for-qa`, QA merges); only the release PR that follows (where the release tool opens one) is merged by the owner (see Releases).
 5. During a release Dependabot PRs stay open and keep `ready-for-maintainer` (see Releases). Release PRs from 1.0.0 on are still merged only by the owner.
-6. **One release per Dependabot round:** the releasing (`fix(deps)`) PRs of one Dependabot round (the weekly Saturday run) go out together in one release, not one release per bump. Where every merge to `main` cuts a release, Maintainer consolidates them into one PR (see Labels and handover); where a release PR collects the changes, that release PR covers the whole round.
+6. **One release per Dependabot round:** the releasing (`fix(deps)`) PRs of one Dependabot round (the repo's weekly run, on the weekday set in its `.github/dependabot.yml`) go out together in one release, not one release per bump. Where every merge to `main` cuts a release, Maintainer consolidates them into one PR (see Labels and handover); where a release PR collects the changes, that release PR covers the whole round.
 7. **All lock files of a bump:** when a bump is bundled, Maintainer first searches the whole repo for every lock file and workspace in which the package appears (e.g. `fuzz/`, `bench/`, `nix/`) and takes all of them into the same PR, not only those Dependabot opened a PR for.
 8. **Versions already rejected:** a dependency version the owner already rejected is not ignored permanently in `.github/dependabot.yml`. The decisions already made are kept in an internal list (outside the repos). If Dependabot opens the same rejected version again, its PR is closed with a reference to that decision; a later version is evaluated anew and may change the decision.
 
@@ -97,7 +109,7 @@ Independent issues and PRs each move on their own. Hand one on as soon as your p
 
 ### Initiative
 
-Wanted: spot duplicate or redundant PRs, red CI on `main`, docs that no longer match the code; fix trivial things per `AGENTS.md`; update `AGENTS.md` and docs in the same PR as the change; bundle related small changes into one PR (in content repos with a high PR rate, bundle smaller changes where sensible, to avoid stacked PRs); one topic per PR.
+Wanted: spot duplicate or redundant PRs, red CI on `main` (including a startup failure or a failed Pages deployment), docs that no longer match the code; fix trivial things per `AGENTS.md`; update `AGENTS.md` and docs in the same PR as the change; bundle related small changes into one PR (in content repos with a high PR rate, bundle smaller changes where sensible, to avoid stacked PRs); one topic per PR.
 
 Not wanted: scope extensions or new work during a release; design decisions (design proposes, the owner decides); editing published releases or release notes; reopening issues the owner closed.
 
@@ -124,18 +136,19 @@ Applies only to repos explicitly classified as websites without a Nix environmen
 - Exactly one open release PR.
 - During a release no new PRs are started and Dependabot PRs stay open.
 - Versions only via the release PR or a `Release-As:` footer. Never tag, bump or edit published releases by hand.
-- **Release PRs from 1.0.0 on are approved and merged only by the owner** (the release tool's PR, e.g. `chore: release vX.Y.Z`). Neither QA nor Maintainer merges them. When the chain, CI and the release checks are clean, Maintainer always sets `ready-for-human` on the release PR (removing every other `ready-for-*` label) and informs the owner. A release PR never gets `ready-for-qa`; QA may at most check it beforehand. To hold a release PR back, Maintainer removes its label (see Labels and handover). Repos still below 1.0.0 follow this rule from their 1.0.0 release on.
+- **Release PRs from 1.0.0 on are approved and merged only by the owner** (the release tool's PR, e.g. `chore: release vX.Y.Z`). Neither QA nor Maintainer merges them. When the chain, CI and the release checks are clean, Maintainer always sets `ready-for-human` on the release PR (removing every other `ready-for-*` label) and informs the owner. A release PR never gets `ready-for-qa`; QA may check it beforehand and must perform the test spec check before a major release (see QA). To hold a release PR back, Maintainer removes its label (see Labels and handover). Repos still below 1.0.0 follow this rule from their 1.0.0 release on.
 
 ## Maintainer
 
 - Owns the website (GitHub Pages), docs fixes and smaller changes; repo settings and labels.
 - Ensures "Automatically delete head branches" is on in every repo, so merged branches are deleted automatically.
-- Before the first PR in a new repo, sets up the standard labels and both wake workflows (`label-wake`, `pr-result-wake`). Existing repos that lack the standard labels or a wake workflow are retrofitted as well.
+- Before the first PR in a new repo, sets up the standard labels. Existing repos that lack the standard labels are retrofitted as well.
 - Before setting `ready-for-qa`, checks the PR's author and file list.
 - No larger code work: label it `ready-for-development`.
 - Checks every Dependabot PR and hands it to QA or the owner (see Dependabot PRs).
 - Release owner: prepares the release PR and checks for duplicate release PRs before and after every merge.
 - Never merges.
+- **Red runs on `main`:** a failed run on `main` (including a startup failure or a failed Pages deployment) is handed to Maintainer manually. Maintainer then fixes it or hands it on (larger code work: `ready-for-development`), as with any other quick fix.
 - One quick fix is fine; if it does not solve the problem, report it to the coordination role first (not the owner) or open a PR with the root-cause fix, never try the next fix silently.
 
 **Post-release check:**
@@ -164,7 +177,8 @@ Applies only to repos explicitly classified as websites without a Nix environmen
 - Does not block a documentation-only PR on tests unrelated to the changed documentation. Relevant link checks and documentation lint stay required.
 - **The only role that merges:** all PRs (release PRs: see Releases), squash, after green CI and review. Closes the linked issues.
 - Squash-merge titles are Conventional Commits: a change that must ship needs `fix:` or `feat:`. With `release.py`, `chore:`/`docs:`/`ci:` do not release; a repo whose release tool also counts other types on a release path says so in `AGENTS.md` ("Versions and releases").
-- **Stacked PRs:** before squash-merging the lower PR of a stack, retarget the PRs above it onto `main`. Handing them back still follows the ticket's ownership.
+- **Existing stacked PRs:** new PRs are not stacked (see Work order). Before squash-merging the lower PR of an existing stack, retarget the PRs above it onto the repo's actual target branch. Handing them back still follows the ticket's ownership.
+- **Follow-up points:** every non-blocking follow-up point from a review becomes its own issue with `needs-triage`, linked in the PR (review comment or description). A point left only in a PR comment counts as lost. The closing round of the day goes through these issues.
 - Dependabot PRs keep their title and prefix from `.github/dependabot.yml`; never turn an update into `feat!:`.
 
 **Pre-release check (before the release PR is merged):**
@@ -174,3 +188,4 @@ Applies only to repos explicitly classified as websites without a Nix environmen
 - No duplicate release PRs.
 - No open PRs or issues blocking the release.
 - Dependabot PRs are held until the release is out.
+- Before a major release, QA verifies that every test case in the repo's test spec has a corresponding test and that all of these tests passed.
