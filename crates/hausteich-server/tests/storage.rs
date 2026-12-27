@@ -164,7 +164,8 @@ async fn tc_07_invalid_admin_edit_changes_nothing() {
         )
         .await
         .expect("request completes");
-    assert_eq!(invalid.status, 422);
+    assert_eq!(invalid.status, 200, "admin errors render the dashboard");
+    assert!(invalid.text().contains("source name must not be empty"));
 
     let answer = ts
         .client
@@ -184,5 +185,6 @@ async fn tc_07_invalid_admin_edit_changes_nothing() {
         )
         .await
         .expect("request completes");
-    assert_eq!(unknown.status, 404);
+    assert_eq!(unknown.status, 200, "decision errors render the dashboard");
+    assert!(unknown.text().contains("registration not found"));
 }
