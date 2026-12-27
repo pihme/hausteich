@@ -52,8 +52,8 @@ This file is generated from dependency metadata. Update it with every dependency
 | displaydoc | 0.2.7 | MIT OR Apache-2.0 |
 | either | 1.19.0 | MIT OR Apache-2.0 |
 | encode_unicode | 1.0.0 | Apache-2.0 OR MIT |
+| encodify | 1.0.4 | Apache-2.0 OR MIT |
 | encoding_rs | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause |
-| equivalent | 1.0.3 | Apache-2.0 OR MIT |
 | errno | 0.3.15 | MIT OR Apache-2.0 |
 | esaxx-rs | 0.1.10 | Apache-2.0 |
 | fallible-iterator | 0.3.0 | MIT/Apache-2.0 |
@@ -69,8 +69,7 @@ This file is generated from dependency metadata. Update it with every dependency
 | getrandom | 0.3.4 | MIT OR Apache-2.0 |
 | getrandom | 0.4.4 | MIT OR Apache-2.0 |
 | half | 2.7.1 | MIT OR Apache-2.0 |
-| hashbrown | 0.17.2 | MIT OR Apache-2.0 |
-| hashify | 0.2.9 | Apache-2.0 OR MIT |
+| hashify | 0.3.3 | Apache-2.0 OR MIT |
 | http | 1.6.0 | MIT OR Apache-2.0 |
 | http-body | 1.1.0 | MIT |
 | http-body-util | 0.1.5 | MIT |
@@ -80,7 +79,6 @@ This file is generated from dependency metadata. Update it with every dependency
 | hyper | 1.13.1 | MIT |
 | hyper-util | 0.1.22 | MIT |
 | ident_case | 1.0.1 | MIT/Apache-2.0 |
-| indexmap | 2.15.0 | Apache-2.0 OR MIT |
 | indicatif | 0.17.11 | MIT |
 | itertools | 0.14.0 | MIT OR Apache-2.0 |
 | itoa | 1.0.19 | MIT OR Apache-2.0 |
@@ -92,7 +90,7 @@ This file is generated from dependency metadata. Update it with every dependency
 | log | 0.4.35 | MIT OR Apache-2.0 |
 | macro_rules_attribute | 0.2.3 | Apache-2.0 OR MIT OR Zlib |
 | macro_rules_attribute-proc_macro | 0.2.3 | Apache-2.0 OR MIT OR Zlib |
-| mail-parser | 0.11.9 | Apache-2.0 OR MIT |
+| mail-parser | 1.1.2 | Apache-2.0 OR MIT |
 | matchit | 0.8.4 | MIT AND BSD-3-Clause |
 | memchr | 2.8.4 | Unlicense OR MIT |
 | mime | 0.3.18 | MIT OR Apache-2.0 |

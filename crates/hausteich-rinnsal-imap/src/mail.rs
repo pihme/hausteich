@@ -1,9 +1,7 @@
 //! Converts one RFC 5322 message into the item Hausteich receives.
 
 use hausteich_client::ItemPayload;
-use mail_parser::{
-    Addr, Address, DateTime, HeaderValue, Message, MessageParser, MimeHeaders, PartType,
-};
+use mail_parser::{AddressList, DateTime, Mailbox, Message, MessageParser, PartKind, TextList};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -44,11 +42,13 @@ pub fn parse_message(
         .map(str::to_string);
     let author = message
         .from()
+        .as_ref()
         .and_then(format_addresses)
         .filter(|author| !author.is_empty());
     let date = message
         .date()
         .filter(|date| date.is_valid())
+        .as_ref()
         .map(format_date_utc);
 
     let mut recipients = Vec::new();
@@ -96,7 +96,7 @@ pub fn parse_message(
         attachments.push(json!({
             "name": name,
             "media_type": media_type,
-            "size": part.len(),
+            "size": part.decoded_len(),
         }));
     }
 
@@ -128,21 +128,22 @@ pub fn parse_message(
 }
 
 fn select_body(message: &Message<'_>) -> (&'static str, String) {
-    if let Some(part) = message
-        .html_bodies()
-        .find(|part| matches!(part.body, PartType::Html(_)))
+    // RFC 8621 puts a plain-text part into `html_body` when the message has
+    // no HTML version, and `html_bodies` turns that text into HTML. Only a
+    // real `text/html` part is stored as text/html.
+    if let Some(html) = message
+        .html_body()
+        .find(|part| matches!(part.kind(), PartKind::Html))
+        .and_then(|part| part.text())
     {
-        if let PartType::Html(html) = &part.body {
-            return ("text/html", html.to_string());
-        }
+        return ("text/html", html.into_owned());
     }
-    if let Some(part) = message
-        .text_bodies()
-        .find(|part| matches!(part.body, PartType::Text(_)))
+    if let Some(text) = message
+        .text_body()
+        .find(|part| matches!(part.kind(), PartKind::Text))
+        .and_then(|part| part.text())
     {
-        if let PartType::Text(text) = &part.body {
-            return ("text/plain", text.to_string());
-        }
+        return ("text/plain", text.into_owned());
     }
     ("text/plain", String::new())
 }
@@ -184,49 +185,40 @@ fn normalize_message_id(raw: &str) -> Option<String> {
     (!normalized.is_empty()).then(|| normalized.to_string())
 }
 
-fn header_ids(value: &HeaderValue<'_>) -> Vec<String> {
-    value
-        .as_text_list()
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(|value| normalize_message_id(value))
-                .collect()
-        })
-        .unwrap_or_default()
+fn first_reference(ids: Option<TextList<'_>>) -> Option<String> {
+    ids.and_then(|list| list.iter().find_map(normalize_message_id))
 }
 
-fn first_reference(value: &HeaderValue<'_>) -> Option<String> {
-    header_ids(value).into_iter().next()
-}
-
-fn addresses(address: Option<&Address<'_>>) -> Vec<String> {
-    let Some(address) = address else {
+fn addresses(list: Option<AddressList<'_>>) -> Vec<String> {
+    let Some(list) = list else {
         return Vec::new();
     };
-    address
-        .iter()
-        .filter_map(|addr| addr.address.as_deref())
-        .map(str::trim)
-        .filter(|address| !address.is_empty())
-        .map(str::to_string)
+    list.mailboxes()
+        .filter_map(|mailbox| {
+            mailbox
+                .address()
+                .map(str::trim)
+                .filter(|address| !address.is_empty())
+                .map(str::to_string)
+        })
         .collect()
 }
 
-fn format_addresses(address: &Address<'_>) -> Option<String> {
-    let parts: Vec<String> = address.iter().filter_map(format_address).collect();
+fn format_addresses(list: &AddressList<'_>) -> Option<String> {
+    let parts: Vec<String> = list
+        .mailboxes()
+        .filter_map(|mailbox| format_mailbox(&mailbox))
+        .collect();
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
-fn format_address(addr: &Addr<'_>) -> Option<String> {
-    let name = addr
-        .name
-        .as_deref()
+fn format_mailbox(mailbox: &Mailbox<'_>) -> Option<String> {
+    let name = mailbox
+        .name()
         .map(str::trim)
         .filter(|name| !name.is_empty());
-    let address = addr
-        .address
-        .as_deref()
+    let address = mailbox
+        .address()
         .map(str::trim)
         .filter(|address| !address.is_empty());
     match (name, address) {
