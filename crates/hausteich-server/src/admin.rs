@@ -175,6 +175,7 @@ fn parse_edits(fields: &BTreeMap<String, String>) -> Result<Vec<SourceEdit>, Str
 fn storage_error_message(err: &StorageError) -> String {
     match err {
         StorageError::NotFound => "registration not found".to_string(),
+        StorageError::SourceNotFound => "source not found".to_string(),
         StorageError::Conflict => "registration is not pending".to_string(),
         StorageError::Validation(message) => message.clone(),
         StorageError::Busy => "database is busy; retry later".to_string(),
@@ -185,7 +186,9 @@ fn storage_error_message(err: &StorageError) -> String {
 fn storage_error_response(err: StorageError) -> Response {
     let message = storage_error_message(&err);
     match err {
-        StorageError::NotFound => (StatusCode::NOT_FOUND, message).into_response(),
+        StorageError::NotFound | StorageError::SourceNotFound => {
+            (StatusCode::NOT_FOUND, message).into_response()
+        }
         StorageError::Conflict => (StatusCode::CONFLICT, message).into_response(),
         StorageError::Validation(_) => (StatusCode::UNPROCESSABLE_ENTITY, message).into_response(),
         StorageError::Busy => (
