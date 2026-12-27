@@ -2,16 +2,163 @@
 
 use std::collections::BTreeMap;
 
-use axum::body::Bytes;
-use axum::extract::{Path, State};
-use axum::http::{header, StatusCode};
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Redirect, Response};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use http_body_util::BodyExt;
 
 use crate::storage::{
     DashboardData, DashboardRinnsal, DashboardSource, PendingRegistration, SourceEdit, StorageError,
 };
 use crate::tls::colon_fingerprint;
 use crate::AppState;
+
+const CSRF_FIELD: &str = "csrf_token";
+
+/// Mints the process-wide admin CSRF token. One token for the server process is enough
+/// for this first cut; the admin UI still has no login.
+pub(super) fn mint_csrf_token() -> Result<String, std::io::Error> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|err| std::io::Error::other(err.to_string()))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// Shared check for every admin UI POST. Runs before the handler, so a rejection
+/// does not change registration or source state. Not used for `/v1`.
+pub(super) async fn require_admin_post(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let bytes = match BodyExt::collect(body).await {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => {
+            return (StatusCode::BAD_REQUEST, "could not read admin request body").into_response();
+        }
+    };
+    if let Err(response) = authorize_admin_post(&state, &parts.headers, &bytes) {
+        return response;
+    }
+    next.run(Request::from_parts(parts, Body::from(bytes)))
+        .await
+}
+
+fn authorize_admin_post(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<(), Response> {
+    if admin_post_allowed(headers, body, &state.csrf_token) {
+        Ok(())
+    } else {
+        Err(forbidden())
+    }
+}
+
+fn forbidden() -> Response {
+    (StatusCode::FORBIDDEN, "forbidden").into_response()
+}
+
+/// `Sec-Fetch-Site: cross-site` is rejected. A present `Origin` is accepted only when
+/// it is `https` plus the request `Host` (trailing slash ignored). With no `Origin`,
+/// the body must include the minted `csrf_token`.
+fn admin_post_allowed(headers: &HeaderMap, body: &[u8], csrf_token: &str) -> bool {
+    if sec_fetch_site_is_cross_site(headers) {
+        return false;
+    }
+    let origins = match listed_origins(headers) {
+        Ok(origins) => origins,
+        Err(()) => return false,
+    };
+    if origins.is_empty() {
+        return submitted_csrf_matches(body, csrf_token);
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    origins.iter().all(|origin| origin_matches(origin, host))
+}
+
+fn sec_fetch_site_is_cross_site(headers: &HeaderMap) -> bool {
+    headers.get_all("sec-fetch-site").iter().any(|value| {
+        value
+            .to_str()
+            .ok()
+            .is_some_and(|text| text.trim().eq_ignore_ascii_case("cross-site"))
+    })
+}
+
+fn listed_origins(headers: &HeaderMap) -> Result<Vec<&str>, ()> {
+    let mut origins = Vec::new();
+    for value in headers.get_all(header::ORIGIN) {
+        let Ok(text) = value.to_str() else {
+            return Err(());
+        };
+        origins.push(text);
+    }
+    Ok(origins)
+}
+
+/// Compares an `Origin` value to `https://` plus the host the request was sent to.
+/// Scheme and host are compared case-insensitively. A trailing slash is ignored.
+fn origin_matches(origin: &str, host: &str) -> bool {
+    let origin = origin.trim().trim_end_matches('/');
+    let host = host.trim().trim_end_matches('/');
+    if host.is_empty() {
+        return false;
+    }
+    let Some(origin_host) = strip_ascii_prefix_ignore_case(origin, "https://") else {
+        return false;
+    };
+    !origin_host.is_empty() && origin_host.eq_ignore_ascii_case(host)
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    if value.len() < prefix.len() {
+        return None;
+    }
+    let (head, tail) = value.split_at(prefix.len());
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(tail)
+    } else {
+        None
+    }
+}
+
+fn submitted_csrf_matches(body: &[u8], expected: &str) -> bool {
+    let mut submitted = None;
+    for (key, value) in form_urlencoded::parse(body) {
+        if key == CSRF_FIELD {
+            submitted = Some(value.into_owned());
+        }
+    }
+    match submitted {
+        Some(value) => tokens_match(expected.as_bytes(), value.as_bytes()),
+        None => false,
+    }
+}
+
+fn tokens_match(expected: &[u8], provided: &[u8]) -> bool {
+    let mut diff = expected.len() ^ provided.len();
+    for (index, byte) in expected.iter().enumerate() {
+        let other = provided.get(index).copied().unwrap_or(0);
+        diff |= usize::from(*byte ^ other);
+    }
+    diff == 0
+}
+
+fn csrf_field(token: &str) -> String {
+    format!(
+        "<input type=\"hidden\" name=\"{CSRF_FIELD}\" value=\"{}\">",
+        escape_html(token)
+    )
+}
 
 pub(super) async fn index(State(state): State<AppState>) -> Response {
     render_admin_page(&state, None).await
@@ -26,9 +173,14 @@ async fn render_admin_page(state: &AppState, error: Option<&str>) -> Response {
     })
     .await;
     match result {
-        Ok(Ok((pending, dashboard))) => {
-            Html(render_page(&pending, &dashboard, &state.fingerprint, error)).into_response()
-        }
+        Ok(Ok((pending, dashboard))) => Html(render_page(
+            &pending,
+            &dashboard,
+            &state.fingerprint,
+            error,
+            &state.csrf_token,
+        ))
+        .into_response(),
         Ok(Err(err)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("could not load dashboard: {err}"),
@@ -207,6 +359,7 @@ fn render_page(
     dashboard: &DashboardData,
     fingerprint: &str,
     error: Option<&str>,
+    csrf_token: &str,
 ) -> String {
     let mut html = String::new();
     html.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
@@ -235,16 +388,16 @@ fn render_page(
         html.push_str("<p class=\"empty\">No pending registrations.</p>\n");
     }
     for registration in pending {
-        render_registration(&mut html, registration);
+        render_registration(&mut html, registration, csrf_token);
     }
 
     html.push_str("</section>\n");
-    render_dashboard(&mut html, dashboard);
+    render_dashboard(&mut html, dashboard, csrf_token);
     html.push_str("</body>\n</html>\n");
     html
 }
 
-fn render_dashboard(html: &mut String, dashboard: &DashboardData) {
+fn render_dashboard(html: &mut String, dashboard: &DashboardData, csrf_token: &str) {
     html.push_str("<section id=\"dashboard\">\n<h2>Dashboard</h2>\n");
     let average_latency_micros = dashboard
         .search_total_latency_micros
@@ -284,12 +437,12 @@ fn render_dashboard(html: &mut String, dashboard: &DashboardData) {
         html.push_str("<p class=\"empty\">No registered Rinnsale.</p>\n");
     }
     for rinnsal in &dashboard.rinnsale {
-        render_rinnsal(html, rinnsal);
+        render_rinnsal(html, rinnsal, csrf_token);
     }
     html.push_str("</section>\n</section>\n");
 }
 
-fn render_rinnsal(html: &mut String, rinnsal: &DashboardRinnsal) {
+fn render_rinnsal(html: &mut String, rinnsal: &DashboardRinnsal, csrf_token: &str) {
     let id = escape_html(&rinnsal.registration_id);
     let online = rinnsal.sources.iter().any(|source| source.online);
     let last_seen = rinnsal
@@ -311,9 +464,10 @@ fn render_rinnsal(html: &mut String, rinnsal: &DashboardRinnsal) {
         status_text(online),
         last_seen_html(last_seen)
     ));
+    let csrf = csrf_field(csrf_token);
     html.push_str(&format!(
         "<form method=\"post\" action=\"/admin/registrations/{id}/revoke\">\
-         <button type=\"submit\">Revoke Rinnsal</button></form>\n"
+         {csrf}<button type=\"submit\">Revoke Rinnsal</button></form>\n"
     ));
     html.push_str(
         "<table>\n<thead><tr><th>Source</th><th>Kind</th><th>Status</th>\
@@ -321,12 +475,12 @@ fn render_rinnsal(html: &mut String, rinnsal: &DashboardRinnsal) {
          <th>Action</th></tr></thead>\n<tbody>\n",
     );
     for source in &rinnsal.sources {
-        render_source_row(html, source);
+        render_source_row(html, source, csrf_token);
     }
     html.push_str("</tbody>\n</table>\n</article>\n");
 }
 
-fn render_source_row(html: &mut String, source: &DashboardSource) {
+fn render_source_row(html: &mut String, source: &DashboardSource, csrf_token: &str) {
     let id = escape_html(&source.id);
     let last_change = source
         .last_item_change_ms
@@ -340,12 +494,13 @@ fn render_source_row(html: &mut String, source: &DashboardSource) {
         source.item_count,
         source.chunk_count
     ));
+    let csrf = csrf_field(csrf_token);
     html.push_str(&format!(
         "<td>{}</td><td>{}</td><td class=\"status\">{}</td>\
          <td class=\"last-seen\">{}</td><td class=\"items\">{}</td>\
          <td class=\"chunks\">{}</td><td class=\"last-item-change\">{}</td>\
          <td class=\"actions\"><form method=\"post\" action=\"/admin/sources/{id}/revoke\">\
-         <button type=\"submit\">Revoke source</button></form></td>\n",
+         {csrf}<button type=\"submit\">Revoke source</button></form></td>\n",
         escape_html(&source.name),
         escape_html(&source.kind),
         status_text(source.online),
@@ -386,7 +541,7 @@ fn last_seen_html(last_seen: Option<i64>) -> String {
     }
 }
 
-fn render_registration(html: &mut String, registration: &PendingRegistration) {
+fn render_registration(html: &mut String, registration: &PendingRegistration, csrf_token: &str) {
     let id = escape_html(&registration.id);
     html.push_str(&format!(
         "<article class=\"registration\" data-registration-id=\"{id}\" \
@@ -400,6 +555,8 @@ fn render_registration(html: &mut String, registration: &PendingRegistration) {
     html.push_str(&format!(
         "<form method=\"post\" action=\"/admin/registrations/{id}\">\n"
     ));
+    html.push_str(&csrf_field(csrf_token));
+    html.push('\n');
     html.push_str("<table>\n<thead><tr><th>Source name</th><th>Kind</th></tr></thead>\n<tbody>\n");
     for source in &registration.sources {
         let position = source.position;
@@ -526,9 +683,14 @@ fn scaled(value: u64, divisor: u64, suffix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_bytes, format_count, format_datetime_ms_utc, format_datetime_utc,
-        format_duration_micros,
+        admin_post_allowed, format_bytes, format_count, format_datetime_ms_utc,
+        format_datetime_utc, format_duration_micros, origin_matches, render_page,
     };
+    use crate::storage::{
+        DashboardData, DashboardRinnsal, DashboardSource, PendingRegistration,
+        RegistrationSourceView,
+    };
+    use axum::http::{HeaderMap, HeaderValue};
 
     #[test]
     fn formats_datetime_in_utc() {
@@ -577,5 +739,150 @@ mod tests {
         assert_eq!(format_duration_micros(1_000_000), "1 s");
         assert_eq!(format_duration_micros(2_000_000), "2 s");
         assert_eq!(format_duration_micros(2_500_000), "2.5 s");
+    }
+
+    #[test]
+    fn origin_match_compares_https_scheme_and_host_and_ignores_a_trailing_slash() {
+        assert!(origin_matches("https://127.0.0.1:8443", "127.0.0.1:8443"));
+        assert!(origin_matches("https://127.0.0.1:8443/", "127.0.0.1:8443"));
+        assert!(origin_matches(
+            "https://127.0.0.1:8443///",
+            "127.0.0.1:8443"
+        ));
+        assert!(origin_matches("HTTPS://Example.test", "example.test"));
+        assert!(!origin_matches("http://127.0.0.1:8443", "127.0.0.1:8443"));
+        assert!(!origin_matches("https://evil.example", "127.0.0.1:8443"));
+        assert!(!origin_matches("https://evil.example/", "127.0.0.1:8443"));
+        assert!(!origin_matches(
+            "https://127.0.0.1:8443.evil.example",
+            "127.0.0.1:8443"
+        ));
+        assert!(!origin_matches(
+            "https://127.0.0.1:8443/admin",
+            "127.0.0.1:8443"
+        ));
+        assert!(!origin_matches("https://127.0.0.1:8443", ""));
+        assert!(!origin_matches("null", "127.0.0.1:8443"));
+    }
+
+    #[test]
+    fn admin_post_allows_same_origin_or_a_matching_token_only() {
+        let token = "token-value";
+        let host = "127.0.0.1:9";
+        let own_origin = "https://127.0.0.1:9";
+
+        assert!(admin_post_allowed(
+            &headers(&[("host", host), ("origin", own_origin)]),
+            b"action=approve",
+            token
+        ));
+        assert!(admin_post_allowed(
+            &headers(&[
+                ("host", host),
+                ("origin", "https://127.0.0.1:9/"),
+                ("sec-fetch-site", "same-origin")
+            ]),
+            b"action=approve&csrf_token=wrong",
+            token
+        ));
+        assert!(!admin_post_allowed(
+            &headers(&[
+                ("host", host),
+                ("origin", own_origin),
+                ("sec-fetch-site", "cross-site")
+            ]),
+            &form_token(token),
+            token
+        ));
+        assert!(!admin_post_allowed(
+            &headers(&[
+                ("host", host),
+                ("origin", "https://evil.example"),
+                ("sec-fetch-site", "cross-site")
+            ]),
+            &form_token(token),
+            token
+        ));
+        assert!(!admin_post_allowed(
+            &headers(&[("host", host), ("origin", "https://evil.example")]),
+            &form_token(token),
+            token
+        ));
+        assert!(!admin_post_allowed(
+            &headers(&[("host", host), ("origin", "http://127.0.0.1:9")]),
+            b"",
+            token
+        ));
+        assert!(!admin_post_allowed(
+            &headers(&[("host", host)]),
+            b"action=deny",
+            token
+        ));
+        assert!(!admin_post_allowed(
+            &headers(&[("host", host)]),
+            b"csrf_token=wrong",
+            token
+        ));
+        assert!(admin_post_allowed(
+            &headers(&[("host", host)]),
+            &form_token(token),
+            token
+        ));
+    }
+
+    #[test]
+    fn admin_forms_embed_the_csrf_token() {
+        let token = "tok\"en<value>";
+        let html = sample_page(token);
+        let escaped = "tok&quot;en&lt;value&gt;";
+        assert_eq!(html.matches("<form ").count(), 3);
+        assert_eq!(html.matches(&format!("value=\"{escaped}\"")).count(), 3);
+        assert!(html.contains("name=\"csrf_token\""));
+        assert!(!html.contains("value=\"tok\"en"));
+    }
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(*name, HeaderValue::from_str(value).expect("header value"));
+        }
+        headers
+    }
+
+    fn form_token(token: &str) -> Vec<u8> {
+        format!("csrf_token={token}").into_bytes()
+    }
+
+    fn sample_page(token: &str) -> String {
+        let pending = vec![PendingRegistration {
+            id: "reg_1".to_string(),
+            name: "imap".to_string(),
+            sources: vec![RegistrationSourceView {
+                position: 0,
+                name: "Inbox".to_string(),
+                kind: "mail".to_string(),
+            }],
+        }];
+        let dashboard = DashboardData {
+            rinnsale: vec![DashboardRinnsal {
+                registration_id: "reg_9".to_string(),
+                name: "approved".to_string(),
+                sources: vec![DashboardSource {
+                    id: "src_1".to_string(),
+                    name: "Inbox".to_string(),
+                    kind: "mail".to_string(),
+                    online: false,
+                    last_seen: None,
+                    item_count: 0,
+                    chunk_count: 0,
+                    last_item_change_ms: None,
+                }],
+            }],
+            database_size_bytes: 0,
+            search_count: 0,
+            search_total_latency_micros: 0,
+            failed_auth_attempts: 0,
+        };
+        render_page(&pending, &dashboard, "ab", None, token)
     }
 }
