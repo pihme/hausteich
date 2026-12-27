@@ -11,6 +11,7 @@ base64.workspace = true
 form_urlencoded.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
+http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 ragite.workspace = true

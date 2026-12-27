@@ -155,6 +155,8 @@ Implemented HTTPS endpoints:
 - `POST /admin/registrations/{registration}/revoke` — revoke a Rinnsal: delete all its sources, items, chunks/search documents and tokens atomically, and remove the registration. The Rinnsal may register again; old tokens stop working. (Aliases: `POST /admin/rinnsale/{registration}/revoke` and `POST /admin/rinnsale/{registration}`.)
 - `POST /admin/sources/{source}/revoke` — revoke one source of a multi-source Rinnsal: delete only that source's items, chunks/search documents and token atomically; the Rinnsal keeps its other sources and tokens. (Alias: `POST /admin/sources/{source}`.)
 
+Admin UI POST routes share one cross-site check. This check is not an owner login and does not apply to `/v1`. A request with `Sec-Fetch-Site: cross-site` is rejected. When `Origin` is present it is accepted only if it is `https` plus the host the request was sent to, ignoring a trailing slash. When `Origin` is absent, the form must submit the `csrf_token` hidden field that the server mints once at startup and embeds in each admin form. A rejected admin POST is HTTP 403 and does not change state.
+
 ### Admin dashboard and revocation
 
 The dashboard reads persisted source status from SQLite: a source is online while its `GET /v1/sources/{source}/fetches` long-poll is open, offline when the call ends or the connection drops, and every source is reset to offline on server restart while its last-seen timestamp is kept. Per source it shows the current item count, the chunk count through the search-core boundary, and the last item change (creation, update or deletion). The total SQLite database size is the main database file plus its `-wal` file; the transient `-shm` shared-memory index is not counted.

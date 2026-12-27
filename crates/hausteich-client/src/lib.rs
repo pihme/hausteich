@@ -198,6 +198,11 @@ impl PinnedClient {
         })
     }
 
+    /// `https://` plus the host this client sends in the `Host` header.
+    pub fn origin(&self) -> String {
+        format!("https://{}", self.authority)
+    }
+
     /// Sends one HTTP/1.1 request over a freshly pinned TLS connection.
     pub async fn send(
         &self,
@@ -205,6 +210,20 @@ impl PinnedClient {
         path: &str,
         bearer: Option<&str>,
         content_type: Option<&str>,
+        body: Option<&[u8]>,
+    ) -> Result<ClientResponse, ClientError> {
+        self.send_with_headers(method, path, bearer, content_type, &[], body)
+            .await
+    }
+
+    /// Sends one HTTP/1.1 request with extra headers over a freshly pinned TLS connection.
+    pub async fn send_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        content_type: Option<&str>,
+        extra_headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<ClientResponse, ClientError> {
         if !path.starts_with('/') {
@@ -234,6 +253,9 @@ impl PinnedClient {
         }
         if let Some(content_type) = content_type {
             builder = builder.header(CONTENT_TYPE, content_type);
+        }
+        for (name, value) in extra_headers {
+            builder = builder.header(*name, *value);
         }
         let request = builder
             .body(Full::new(Bytes::copy_from_slice(body.unwrap_or_default())))
@@ -274,6 +296,9 @@ impl PinnedClient {
             .await
     }
 
+    /// Posts an `application/x-www-form-urlencoded` body.
+    ///
+    /// Sets `Origin` to [`PinnedClient::origin`], as a browser does for a same-origin form.
     pub async fn post_form(
         &self,
         path: &str,
@@ -282,11 +307,13 @@ impl PinnedClient {
         let body = form_urlencoded::Serializer::new(String::new())
             .extend_pairs(fields.iter().copied())
             .finish();
-        self.send(
+        let origin = self.origin();
+        self.send_with_headers(
             "POST",
             path,
             None,
             Some("application/x-www-form-urlencoded"),
+            &[("origin", origin.as_str())],
             Some(body.as_bytes()),
         )
         .await

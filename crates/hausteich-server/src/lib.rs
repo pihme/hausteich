@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::DefaultBodyLimit;
+use axum::middleware;
 use axum::routing::{get, post, put};
 use axum::Router;
 use tokio::net::{TcpListener, TcpStream};
@@ -62,6 +63,8 @@ pub struct AppState {
     storage: Arc<Storage>,
     fetches: Arc<FetchBroker>,
     fingerprint: String,
+    /// Process-wide admin CSRF token minted at server start.
+    csrf_token: String,
 }
 
 /// A running HTTPS server.
@@ -142,10 +145,12 @@ pub async fn start_server_with_fetch_config(
         fetch_config.max_original_bytes,
     ));
     let fingerprint = identity.fingerprint.clone();
+    let csrf_token = admin::mint_csrf_token()?;
     let state = AppState {
         storage,
         fetches,
         fingerprint: fingerprint.clone(),
+        csrf_token,
     };
     let app = router(state);
 
@@ -178,8 +183,9 @@ pub async fn start_server_with_fetch_config(
 }
 
 fn router(state: AppState) -> Router {
+    // The cross-site check applies only to admin POST routes added above
+    // `route_layer`. `/` and `/v1`, added afterwards, are not checked.
     Router::new()
-        .route("/", get(admin::index))
         .route("/admin/registrations/{registration}", post(admin::decide))
         .route(
             "/admin/registrations/{registration}/revoke",
@@ -195,6 +201,11 @@ fn router(state: AppState) -> Router {
         )
         .route("/admin/sources/{source}/revoke", post(admin::revoke_source))
         .route("/admin/sources/{source}", post(admin::revoke_source))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            admin::require_admin_post,
+        ))
+        .route("/", get(admin::index))
         .route("/v1/registrations", post(api::register))
         .route("/v1/registrations/{registration}", get(api::poll))
         .route("/v1/tls-fingerprint", get(api::tls_fingerprint))
