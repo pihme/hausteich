@@ -1,6 +1,6 @@
 # RAGite requirements derived from Hausteich
 
-Status: consolidated. These requirements are recorded in RAGite's `SPEC.md` as `REQ-106` through `REQ-124`; the shape decisions are recorded as `REQ-125` through `REQ-144`. RAGite issues #108, #117, #156, #157 and #158 are closed; open issues are #154, #155, #168, #182 and #201.
+Status: consolidated. These requirements are recorded in RAGite's `SPEC.md` as `REQ-106` through `REQ-124`; the shape decisions are recorded as `REQ-125` through `REQ-144`. RAGite issues #108, #117, #156, #157 and #158 are closed, and so are #154, #155, #168, #182 and #201.
 
 Source documents: [SPEC.md](SPEC.md) and [STACK.md](STACK.md) in this repository.
 

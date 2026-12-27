@@ -28,7 +28,7 @@ Assumptions about how Hausteich is built. Each line says where it comes from: **
 
 ### What RAGite has to change for this
 
-The derived requirements are in [RAGITE.md](RAGITE.md) and are consolidated in RAGite's [SPEC.md](https://github.com/pihme/ragite/blob/main/SPEC.md) as `REQ-106` through `REQ-144`. RAGite issues #108, #117, #156, #157 and #158 are closed; open issues are #154, #155, #168, #182 and #201.
+The derived requirements are in [RAGITE.md](RAGITE.md) and are consolidated in RAGite's [SPEC.md](https://github.com/pihme/ragite/blob/main/SPEC.md) as `REQ-106` through `REQ-144`. RAGite issues #108, #117, #156, #157 and #158 are closed, and so are #154, #155, #168, #182 and #201.
 
 ### Consequences and risks
 
