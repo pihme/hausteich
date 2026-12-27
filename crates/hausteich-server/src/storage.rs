@@ -350,7 +350,6 @@ pub struct SearchHit {
 pub struct SourceEdit {
     pub position: i64,
     pub name: String,
-    pub kind: String,
 }
 
 /// A pending registration shown in the admin UI.
@@ -674,21 +673,6 @@ impl Storage {
                 pending.push(PendingRegistration { id, name, sources });
             }
             Ok(pending)
-        })
-    }
-
-    /// Saves edited proposed source names and kinds without deciding the registration.
-    pub fn update_proposed_sources(
-        &self,
-        registration_id: &str,
-        edits: &[SourceEdit],
-    ) -> Result<(), StorageError> {
-        self.with_write(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            require_pending(&tx, registration_id)?;
-            apply_edits(&tx, registration_id, edits)?;
-            tx.commit()?;
-            Ok(())
         })
     }
 
@@ -1515,11 +1499,11 @@ fn apply_edits(
     edits: &[SourceEdit],
 ) -> Result<(), StorageError> {
     for edit in edits {
-        validate_source(&edit.name, &edit.kind)?;
+        validate_source_name(&edit.name)?;
         let updated = tx.execute(
-            "UPDATE registration_sources SET name = ?3, kind = ?4
+            "UPDATE registration_sources SET name = ?3
              WHERE registration_id = ?1 AND position = ?2",
-            params![registration_id, edit.position, edit.name.trim(), edit.kind],
+            params![registration_id, edit.position, edit.name.trim()],
         )?;
         if updated == 0 {
             return Err(StorageError::Validation(format!(
@@ -1553,17 +1537,22 @@ fn load_approved_sources(
 }
 
 fn validate_source(name: &str, kind: &str) -> Result<(), StorageError> {
-    if name.trim().is_empty() {
-        return Err(StorageError::Validation(
-            "source name must not be empty".to_string(),
-        ));
-    }
+    validate_source_name(name)?;
     match kind {
         "mail" | "file" | "document" => Ok(()),
         other => Err(StorageError::Validation(format!(
             "unknown source kind {other:?}; expected mail, file or document"
         ))),
     }
+}
+
+fn validate_source_name(name: &str) -> Result<(), StorageError> {
+    if name.trim().is_empty() {
+        return Err(StorageError::Validation(
+            "source name must not be empty".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn random_b64(bytes: usize) -> Result<String, StorageError> {
