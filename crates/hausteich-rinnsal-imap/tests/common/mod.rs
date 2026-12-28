@@ -611,8 +611,12 @@ impl TestHausteich {
 pub struct DoclingBehavior {
     /// Keep answering `pending`, so the client has to stop at its own budget.
     pub poll_never_finishes: bool,
+    /// How many polls answer `pending` before the task reports `success`.
+    pub pending_polls: usize,
     /// The `status` in the result body.
     pub result_status: String,
+    /// The `document.text_content` in the result body: the OCR reading.
+    pub text_content: String,
     /// The `document.json_content` in the result body.
     pub json_content: serde_json::Value,
 }
@@ -621,7 +625,9 @@ impl Default for DoclingBehavior {
     fn default() -> Self {
         Self {
             poll_never_finishes: false,
+            pending_polls: 0,
             result_status: "success".to_string(),
+            text_content: String::new(),
             json_content: serde_json::json!({
                 "schema_name": "DoclingDocument",
                 "version": "1.0.0",
@@ -684,6 +690,31 @@ struct MockDoclingState {
     key: String,
     behavior: Mutex<DoclingBehavior>,
     requests: Mutex<Vec<DoclingRequest>>,
+    /// Conversion tasks the client has opened and not yet read the result of.
+    open_tasks: std::sync::atomic::AtomicUsize,
+    /// How many polls have been answered, for `pending_polls`.
+    polls: std::sync::atomic::AtomicUsize,
+    /// Whether a task was opened while another one was still open. The shared
+    /// queue forbids it: one file at a time, whether document or picture.
+    overlapped: std::sync::atomic::AtomicBool,
+}
+
+impl MockDoclingState {
+    fn note_task_opened(&self) {
+        use std::sync::atomic::Ordering;
+        if self.open_tasks.fetch_add(1, Ordering::SeqCst) > 0 {
+            self.overlapped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn note_task_finished(&self) {
+        use std::sync::atomic::Ordering;
+        let _ = self
+            .open_tasks
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |open| {
+                open.checked_sub(1)
+            });
+    }
 }
 
 pub struct MockDocling {
@@ -702,6 +733,9 @@ impl MockDocling {
             key: key.to_string(),
             behavior: Mutex::new(behavior),
             requests: Mutex::new(Vec::new()),
+            open_tasks: std::sync::atomic::AtomicUsize::new(0),
+            polls: std::sync::atomic::AtomicUsize::new(0),
+            overlapped: std::sync::atomic::AtomicBool::new(false),
         });
         let state_for_task = Arc::clone(&state);
         let handle = tokio::spawn(async move {
@@ -736,6 +770,12 @@ impl MockDocling {
             .into_iter()
             .filter(|request| request.method == "POST")
             .collect()
+    }
+
+    /// Whether a conversion task was opened while another was still open.
+    pub fn overlapped(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.state.overlapped.load(Ordering::SeqCst)
     }
 }
 
@@ -806,6 +846,7 @@ async fn serve_docling(stream: TcpStream, state: Arc<MockDoclingState>) -> std::
     let behavior = state.behavior.lock().expect("behavior lock").clone();
     match (method.as_str(), path.as_str()) {
         ("POST", "/v1/convert/file/async") => {
+            state.note_task_opened();
             write_docling_json(
                 &mut write_half,
                 200,
@@ -818,7 +859,11 @@ async fn serve_docling(stream: TcpStream, state: Arc<MockDoclingState>) -> std::
             .await
         }
         ("GET", "/v1/status/poll/task-1") => {
-            let status = if behavior.poll_never_finishes {
+            let polls = state
+                .polls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            let status = if behavior.poll_never_finishes || polls <= behavior.pending_polls {
                 "pending"
             } else {
                 "success"
@@ -835,11 +880,15 @@ async fn serve_docling(stream: TcpStream, state: Arc<MockDoclingState>) -> std::
             .await
         }
         ("GET", "/v1/result/task-1") => {
+            state.note_task_finished();
             write_docling_json(
                 &mut write_half,
                 200,
                 &serde_json::json!({
-                    "document": { "json_content": behavior.json_content },
+                    "document": {
+                        "json_content": behavior.json_content,
+                        "text_content": behavior.text_content
+                    },
                     "status": behavior.result_status,
                     "processing_time": 0.1
                 }),
