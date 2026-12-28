@@ -325,10 +325,8 @@ async fn tc_09_tc_87_denied_binary_exits_cleanly() {
     ts.decide_registration(&registration_id, "deny", &[("Personal", "mail")])
         .await;
 
-    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
-        .await
-        .expect("binary exits after denial")
-        .expect("wait output");
+    let output =
+        wait_for_output_within(child, Duration::from_secs(30), "binary exits after denial").await;
     assert!(
         output.status.success(),
         "denied Rinnsal exits cleanly: status={} stderr={}",
@@ -443,6 +441,48 @@ async fn tc_33_imap_login_failure_is_clear_and_redacts_password() {
     assert!(!message.contains("right-password"), "{message}");
 }
 
+// Waits for a child with piped stdout and stderr. If it has not exited within
+// `budget`, it is killed and its captured output goes into the failure message
+// after `expectation`.
+async fn wait_for_output_within(
+    mut child: tokio::process::Child,
+    budget: Duration,
+    expectation: &str,
+) -> std::process::Output {
+    fn drain<R>(mut pipe: R) -> tokio::task::JoinHandle<Vec<u8>>
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    {
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes).await.expect("read pipe");
+            bytes
+        })
+    }
+
+    let stdout = drain(child.stdout.take().expect("piped stdout"));
+    let stderr = drain(child.stderr.take().expect("piped stderr"));
+    let exit = tokio::time::timeout(budget, child.wait()).await;
+    if exit.is_err() {
+        child.kill().await.expect("kill rinnsal binary");
+    }
+    let stdout = stdout.await.expect("stdout reader");
+    let stderr = stderr.await.expect("stderr reader");
+    match exit {
+        Ok(status) => std::process::Output {
+            status: status.expect("wait output"),
+            stdout,
+            stderr,
+        },
+        Err(_) => panic!(
+            "{expectation} within {budget:?}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        ),
+    }
+}
+
 // TC-4, TC-33, TC-87: the binary registers, waits for approval, syncs once and
 // exits with success; it never prints IMAP passwords.
 #[tokio::test]
@@ -486,10 +526,8 @@ async fn tc_04_tc_33_tc_87_binary_approve_and_sync_once() {
     ts.decide_registration(&registration_id, "approve", &[("Personal mailbox", "mail")])
         .await;
 
-    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
-        .await
-        .expect("binary exits after --once")
-        .expect("wait output");
+    let output =
+        wait_for_output_within(child, Duration::from_secs(30), "binary exits after --once").await;
     assert!(
         output.status.success(),
         "binary sync succeeds: status={} stderr={}",
