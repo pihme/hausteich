@@ -1,4 +1,6 @@
 ## 2026-12-28
+* **Update** [2026-12-28T20:57:25Z]: Updated concept `history/2026-12-28-imap-implementation.md`. — Fixed the apostrophe in the disk section.
+* **Update** [2026-12-28T20:57:21Z]: Updated concept `history/2026-12-28-imap-implementation.md`. — Added the disk section: what started it, what made it worse, what helped.
 * **Relate** [2026-12-28T20:55:09Z]: Linked `history/2026-12-28-imap-implementation.md` to `history/recording.md` (This note follows the outline in history/recording.).
 * **Relate** [2026-12-28T20:55:09Z]: Linked `history/2026-12-28-imap-implementation.md` to `history/2026-12-28-imap-spec.md` (The implementation session carried out the six issues the spec session published.). — Linked the implementation note to the spec note it implements.
 * **Creation** [2026-12-28T20:55:06Z]: Documented concept `history/2026-12-28-imap-implementation.md` (IMAP first-cut implementation). — Recorded the implementation session for the IMAP first-cut spec.

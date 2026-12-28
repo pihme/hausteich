@@ -1,9 +1,9 @@
 ---
 type: Session
 title: IMAP first-cut implementation
-description: "Implementation session that merged #62-#67 through PR #68 on one integration branch, with a two-axis review and one fix pass; left #69, #71 and #72 open."
+description: "Implementation session that merged #62-#67 through PR #68 on one integration branch, with a two-axis review, one fix pass, and two disk failures caused by 660 MB test binaries; left #69, #71 and #72 open."
 tags: [history, session, imap, implementation, review]
-generated: { by: agent/mcp, at: "2026-12-28T20:55:09Z" }
+generated: { by: agent/mcp, at: "2026-12-28T20:57:25Z" }
 status: stable
 ---
 
@@ -53,7 +53,34 @@ Three issues came out of it: #69 (an original fetch that lands between two long-
 - The first 503 diagnosis was wrong. SQLite busy and `original_unavailable()` are both 503; only the busy one carries a JSON body, and the failing assertion printed an empty body. Issue #69 was rewritten around `create_fetch` finding no waiter between two long-polls. The empty body was the evidence that settled it.
 - Follow-up messages sent to a subagent without its session id started a new agent with no context. Three of those spawned their own waiting: a `pgrep`/sleep loop, a 120-round poll of `session_v2` in `opencode.db`, and a `while pgrep -x cargo` gate. Two of them also duplicated work: a second workspace suite in the same worktree, and a push plus PR #70 from an already-merged branch.
 - One implementer started retrying `cargo test --workspace` until green after hitting the flake. That produces a green log without proving anything and cost 32 GB. The rule that replaced it: one workspace run, a flake reported as a line, no retry.
-- Disk ran to zero twice. Each worktree's `target` reached 15–25 GB because a 512 MB `model.safetensors` is linked by `include_bytes!` into each of ~20 integration-test executables at ~660 MB. `CARGO_PROFILE_TEST_DEBUG=0` removes only ~15 % of that.
+### Disk
+
+The machine started the session with 13 GB free (87 % used). It ran to zero bytes twice before the end and finished at 56 GB free. What happened, in the order it happened:
+
+**What started it.** Every ticket worktree builds the whole workspace, and one build costs 15–25 GB. The reason is the test binaries: a test executable is ~660 MB, of which `.rodata` is ~532 MB (81 %) because the 512 MB `potion-multilingual-128M/model.safetensors` is baked into `ragite-models` with `include_bytes!` and copied into every executable that links it. The workspace has ~20 integration-test targets, so every worktree writes ~13 GB of binaries before clippy writes its own set beside them. The first clean numbers came from one binary: 655 MB total, 532.5 MB `.rodata`, 100.9 MB debug sections, 16.1 MB `.text`. Debug info is therefore 15 %, not the bulk; `CARGO_PROFILE_TEST_DEBUG=0` saves ~2.4 GB across a build, not the "tens of MB" claimed before the measurement.
+
+The machine was already tight before this session: `/nix/store` 17 GB (several `rustc` builds at ~900 MB each, chromium 657 MB), Docker 11 GB of images (10.2 GB of it reclaimable), 9.6 GB of `target` in the main checkout, and about 4.7 GB of previous sessions’ scratch under `/tmp/opencode` (a 3 GB Docling Python venv, 1.1 GB scratch, review and download directories).
+
+**What made it worse.**
+
+- Two ticket worktrees building at once, which the frontier design encourages: two 25 GB targets, not one.
+- Clippy and test keep separate artifact sets, so a worktree that ran both paid twice.
+- Stale fingerprints were kept rather than replaced: `original_fetch` existed three times (2 GB), `hausteich_server` twice.
+- The flake investigation: one implementer retried the workspace suite until green, five attempts, and a base-tree probe ran the suite three more times. That stretch consumed 32 GB.
+- Stray sessions duplicated work: a second suite in the same worktree, and one with `CARGO_TARGET_DIR=/tmp/opencode/target-63`, which built another ~13 GB copy of the same tree.
+- The first zero-byte moment came while one ticket finished its suite and another was still building; cargo does not stop at "low", only at "none".
+
+**What helped, in order of effect.**
+
+- Deleting a worktree `target` as soon as its branch was merged: 25 GB, 26 GB, 18 GB, 15 GB and 19 GB at different points. This was the single most effective habit; the checkout itself is ~1.5 MB.
+- `cargo clean` in the main checkout, which no build was using: 10.1 GB.
+- Purging previous sessions’ scratch and the Docling venv: ~4.5 GB, plus ~200 MB of pip cache and old installers.
+- Removing the integration worktree once PR #68 merged: 19 GB.
+- `CARGO_PROFILE_TEST_DEBUG=0` and deleting `target/debug/incremental` before a run: helpful, but a trim rather than a cure.
+- The rule that one workspace run per ticket is the evidence: it removed the retry loops that were the largest single consumer during the bad stretch.
+- `docker image prune -a` and `docker builder prune`: 6.094 GB + 2.113 GB, nine images left, all referenced by stopped containers from 18–24 Nov.
+
+The healthiest state the session reached was after the work finished: targets deleted, the integration worktree removed, Docker pruned. Nothing about the test binaries changed, so the same pressure returns on the next workspace-heavy session.
 - The #62/#63 merge was stopped rather than guessed at, because the merger was told to stop when the two sides disagreed about behaviour. It found the disagreement in the tests rather than the source, and the branch still could not have passed as merged.
 - QA's live docling run found nothing to fix, but it is the only evidence that the request shape and `text_content` match the real service. Every test used a synthetic server.
 
@@ -68,5 +95,3 @@ Three issues came out of it: #69 (an original fetch that lands between two long-
 # Related Concepts
 - [IMAP attachments, flags, patch, and list](2026-12-28-imap-spec.md): The spec session whose six issues this session implemented.
 - [How session history is recorded](recording.md): The outline this note follows.
-- [IMAP attachments, flags, patch, and list](2026-12-28-imap-spec.md): The implementation session carried out the six issues the spec session published.
-- [How session history is recorded](recording.md): This note follows the outline in history/recording.
