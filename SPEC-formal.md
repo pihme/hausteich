@@ -99,11 +99,11 @@ REST over HTTPS (TLS), JSON bodies, paths under `/v1`.
 
 **REQ-16** `format` is one Hausteich can cut: `text/plain`, `text/markdown`, `text/html`, and `application/vnd.docling.document+json` for documents converted with Docling.
 
-**REQ-17** This one call is the update mechanism. Same `version` as stored: nothing happens, answer `200`. New external id: `201`. Known external id with a new `version`: the stored text, all item fields (common and custom) and chunks are replaced as a whole, `200`. When and how often a Rinnsal looks for changes is its own business.
+**REQ-17** `PUT /v1/sources/{source}/items/{id}` replaces the whole item. Same `version` as stored: nothing happens, answer `200`. New external id: `201`. Known external id with a new `version`: the stored text, all item fields (common and custom) and chunks are replaced as a whole, `200`. When and how often a Rinnsal looks for changes is its own business.
 
-**REQ-119** IMAP flags are not part of an item's version. `PUT /v1/sources/{source}/items/{id}/flags` with `{"flags": ["\\Seen"]}` replaces `fields.flags` and leaves the version, the text and the chunks as they are. An unknown item answers `404`. The value is an array of strings. Hausteich stores them and does not interpret them.
+**REQ-119** `PATCH /v1/sources/{source}/items/{id}` updates one stored item. The caller is the source token. The body is any subset of the item attributes. An omitted attribute stays as stored. A present attribute replaces that value. `fields` merges one level: a present key replaces that custom field and the other custom fields stay. The call does not create an item. An unknown item answers `404`. A body that is not a JSON object answers `422` and changes nothing. Sending `text`, `format` or `title` rebuilds the chunks. Any other attribute, including `version` and `fields`, leaves the text and the chunks as they are. Hausteich stores a custom field as it is given and does not interpret it.
 
-**REQ-18** The call returns when the item is searchable. There is no queue in the first cut.
+**REQ-18** A delivery or a patch returns when the item is searchable. There is no queue in the first cut.
 
 **REQ-19** `privacy` is a label on the item, set by the Rinnsal. Its values are `default` and `sensitive`; the default is `default`. Hausteich stores it and returns it with the item and in search hits. It does not interpret it.
 
@@ -119,7 +119,7 @@ REST over HTTPS (TLS), JSON bodies, paths under `/v1`.
 
 ### 3.4 What does the pond have?
 
-**REQ-24** `GET /v1/sources/{source}/items?after={id}&limit={n}` lists ids and versions in id order, page by page. A Rinnsal compares this with each of its sources to find what is new, changed or gone, so it needs no state of its own.
+**REQ-24** `GET /v1/sources/{source}/items?after={id}&limit={n}` lists one source's items in id order, page by page. Each entry carries the stored attributes except `text` and `format`: `id`, `version`, `title`, `author`, `date`, `container`, `tags`, `privacy`, `role`, `parent`, `locator` and `fields`. Chunks are not included. A Rinnsal compares this list with each of its sources to find what is new, changed or gone, so it needs no state of its own. `GET /v1/sources/{source}/items/{id}` still returns the stored text and the format.
 
 ### 3.5 Hand out an original
 
@@ -169,9 +169,9 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 
 **REQ-103** A file or picture attachment item has no `fields`. Its title is the manifest name. Its author, date, container, tags and privacy are copied from the message the part belongs to. For a part taken from a forwarded message, author and date come from that forwarded message when it has them, and otherwise from the mailbox message; container, tags and privacy come from the mailbox message. The forwarded subject is not copied onto a file or picture.
 
-**REQ-104** The version of an attachment item is the SHA-256 of its decoded bytes. The same version stays in place, and Docling and OCR are not called again for it. Changed bytes are delivered again under the same id. A part that has no item yet is tried again the next time the message body is read, including a child whose parent's bytes are unchanged. A sync that sees the same folder does not fetch the body. A flag change writes `fields.flags` and does not fetch the body. The original of an attachment item is that part's decoded bytes and media type. A part larger than 50 MB stays in the list and is not sent to Docling or OCR.
+**REQ-104** The version of an attachment item is the SHA-256 of its decoded bytes. The same version stays in place, and Docling and OCR are not called again for it. Changed bytes are delivered again under the same id. A part that has no item yet is tried again the next time the message body is read, including a child whose parent's bytes are unchanged. A sync that sees the same folder does not fetch the body. A flag change patches `fields.flags` and does not fetch the body. The Rinnsal compares the mailbox flags with `fields.flags` on the pond list and sends that patch only when they differ, ignoring order. A restart uses that same comparison. The original of an attachment item is that part's decoded bytes and media type. A part larger than 50 MB stays in the list and is not sent to Docling or OCR.
 
-**REQ-105** The Rinnsal recomputes attachment ids from the mailbox. Message items are reconciled against the mailbox. Attachment items are reconciled against the attachments of their parent. An attachment that disappeared is deleted. A folder change that leaves the part bytes the same updates the message and leaves its attachment items in place. A flag change updates `fields.flags` and leaves the message and its attachment items in place.
+**REQ-105** The Rinnsal recomputes attachment ids from the mailbox. Message items are reconciled against the mailbox. Attachment items are reconciled against the attachments of their parent. An attachment that disappeared is deleted. A different version is a full delivery. A folder change that leaves the part bytes the same updates the message and leaves its attachment items in place. A flag change patches `fields.flags` and leaves the message and its attachment items in place.
 
 **REQ-106** A listed part becomes an attachment item as follows. `text/plain`, `text/markdown` and `text/html` keep that type. Any other `text/*` part is delivered as `text/plain`. A text part with no characters stays in the list. `application/pdf` and an office document type (Word, Excel, PowerPoint, OpenDocument, RTF) are sent to Docling and delivered only when Docling returns a document. A picture (`image/*`) is delivered only when OCR recognises at least 15 words, as `text/plain`. There is no deduplication across messages. Every other part stays in the list and is not sent to Docling.
 

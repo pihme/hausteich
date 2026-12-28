@@ -90,7 +90,7 @@ Unless a case says otherwise:
 
 ## REQ-18
 
-- **TC-18** The delivery call returns only after the item is searchable; no queue delays it.
+- **TC-18** A delivery or a patch returns only after the item is searchable; no queue delays it.
 
 ## REQ-19
 
@@ -114,7 +114,7 @@ Unless a case says otherwise:
 
 ## REQ-24
 
-- **TC-24** The item list returns ids and versions in id order with `after` and `limit`, page by page.
+- **TC-24** The item list returns one source's items in id order with `after` and `limit`, page by page. Each entry carries the stored attributes except `text` and `format`. Reading one item still returns the text and the format.
 
 ## REQ-25
 
@@ -434,11 +434,11 @@ Unless a case says otherwise:
 
 ## REQ-104
 
-- **TC-104** An attachment item's version is the hash of its decoded bytes; the same version skips conversion; changed bytes are delivered again under the same id; a part with no item is retried on the next body read; a part over 50 MB stays in the list; the original is the part's bytes and media type. (Later cut.)
+- **TC-104** An attachment item's version is the hash of its decoded bytes; the same version skips conversion; changed bytes are delivered again under the same id; a part with no item is retried on the next body read; a same-folder sync does not fetch the body; a flag change patches `fields.flags` without a body fetch, and only when the pond list differs, ignoring order; a restart uses that comparison; a part over 50 MB stays in the list; the original is the part's bytes and media type. (Later cut.)
 
 ## REQ-105
 
-- **TC-105** Attachment items are reconciled against their parent's current attachments; a disappeared attachment is deleted; a folder change that leaves the bytes the same leaves the attachment items in place, and a flag change updates `fields.flags` without moving those items. (Later cut.)
+- **TC-105** Attachment items are reconciled against their parent's current attachments; a disappeared attachment is deleted; a different version is a full delivery; a folder change that leaves the bytes the same leaves the attachment items in place, and a flag change patches `fields.flags` without moving those items. (Later cut.)
 
 ## REQ-106
 
@@ -494,4 +494,4 @@ Unless a case says otherwise:
 
 ## REQ-119
 
-- **TC-119** `PUT /v1/sources/{source}/items/{id}/flags` replaces `fields.flags` and leaves the version, the text and the chunks unchanged; an unknown item answers `404`.
+- **TC-119** `PATCH /v1/sources/{source}/items/{id}` applies the attributes it carries. An omitted attribute stays. `fields` merges one level. `text`, `format` or `title` rebuilds the chunks. `version` or `fields` alone leaves the text and the chunks unchanged. An unknown item answers `404`. A body that is not a JSON object answers `422` and changes nothing. The call does not create an item.
