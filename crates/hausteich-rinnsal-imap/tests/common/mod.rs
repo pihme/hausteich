@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 
 #[derive(Clone)]
 pub struct MockMessage {
@@ -56,6 +57,11 @@ struct MockState {
     active_connections: AtomicUsize,
     username: String,
     password: String,
+    /// When true, a `BODY.PEEK[]` / `BODY[]` waits until it is cleared.
+    body_hold: watch::Sender<bool>,
+    body_hold_rx: watch::Receiver<bool>,
+    /// Body fetches currently blocked on `body_hold`.
+    body_waiting: AtomicUsize,
 }
 
 pub struct MockImapServer {
@@ -90,6 +96,7 @@ impl MockImapServer {
             .iter()
             .map(|(name, _)| (name.clone(), 1u32))
             .collect();
+        let (body_hold, body_hold_rx) = watch::channel(false);
         let state = Arc::new(MockState {
             mailbox_list,
             mailboxes: Mutex::new(mailboxes),
@@ -98,6 +105,9 @@ impl MockImapServer {
             active_connections: AtomicUsize::new(0),
             username: username.to_string(),
             password: password.to_string(),
+            body_hold,
+            body_hold_rx,
+            body_waiting: AtomicUsize::new(0),
         });
         let state_for_task = Arc::clone(&state);
         let handle = tokio::spawn(async move {
@@ -132,6 +142,28 @@ impl MockImapServer {
         while self.state.active_connections.load(Ordering::SeqCst) != 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+    }
+
+    /// Makes the next full-body fetches wait until [`Self::release_body_fetches`].
+    pub fn hold_body_fetches(&self) {
+        self.state.body_waiting.store(0, Ordering::SeqCst);
+        self.state
+            .body_hold
+            .send(true)
+            .expect("body-hold receiver is kept");
+    }
+
+    /// Lets held full-body fetches continue.
+    pub fn release_body_fetches(&self) {
+        self.state
+            .body_hold
+            .send(false)
+            .expect("body-hold receiver is kept");
+    }
+
+    /// How many full-body fetches are blocked in [`Self::hold_body_fetches`].
+    pub fn body_fetches_waiting(&self) -> usize {
+        self.state.body_waiting.load(Ordering::SeqCst)
     }
 
     /// Replaces the messages in an existing mock mailbox between sync runs.
@@ -362,6 +394,16 @@ async fn serve_connection(stream: TcpStream, state: Arc<MockState>) -> std::io::
                             write_half.write_all(header).await?;
                             write_half.write_all(b")\r\n").await?;
                         } else if body_fetch {
+                            if *state.body_hold.borrow() {
+                                state.body_waiting.fetch_add(1, Ordering::SeqCst);
+                                let mut hold = state.body_hold.subscribe();
+                                while *hold.borrow() {
+                                    if hold.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                                state.body_waiting.fetch_sub(1, Ordering::SeqCst);
+                            }
                             write_half
                                 .write_all(
                                     format!(

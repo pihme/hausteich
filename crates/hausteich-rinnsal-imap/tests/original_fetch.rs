@@ -540,3 +540,197 @@ async fn tc_94_running_binary_serves_original_and_killed_process_goes_offline() 
     assert_eq!(stored.status, 200);
     assert!(stored.text().contains("binary stored searchable text"));
 }
+
+// A second original issued while the first delivery is still reading the
+// mailbox waits for the next long-poll and answers 200. It must not be the
+// empty 503 that means the source is offline.
+#[tokio::test]
+async fn original_fetch_during_delivery_waits_for_the_next_long_poll() {
+    let ts = TestHausteich::start().await;
+    let alpha = raw_message("Alpha", "alpha@example.test", "alpha body");
+    let beta = raw_message("Beta", "beta@example.test", "beta body");
+    let mut mail = BTreeMap::new();
+    mail.insert(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![
+            MockMessage::new(1, &["\\Seen"], alpha.clone()),
+            MockMessage::new(2, &["\\Seen"], beta.clone()),
+        ]),
+    );
+    let imap = MockImapServer::start(mail).await;
+    let source = approved_source(&ts, "Personal").await;
+    let state = state_for(source.clone());
+    let rinnsal = Rinnsal::new(config(
+        &ts,
+        ts.dir.path().join("state.json"),
+        vec![mailbox("Personal", imap.port(), &["INBOX"])],
+    ))
+    .expect("rinnsal");
+    rinnsal.sync_once(&state).await.expect("initial sync");
+
+    let list: Value = ts
+        .client
+        .get(&format!("/v1/sources/{}/items", source.id))
+        .await
+        .expect("list items")
+        .json()
+        .expect("list JSON");
+    let id_of = |title: &str| -> String {
+        list["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["title"] == title)
+            .unwrap_or_else(|| panic!("missing {title}"))["id"]
+            .as_str()
+            .expect("id")
+            .to_string()
+    };
+    let alpha_id = id_of("Alpha");
+    let beta_id = id_of("Beta");
+
+    imap.hold_body_fetches();
+    let service = tokio::spawn({
+        let rinnsal = rinnsal.clone();
+        let state = state.clone();
+        async move { rinnsal.serve_fetches(&state).await }
+    });
+    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+
+    let first = tokio::spawn({
+        let client = ts.client.clone();
+        let source_id = source.id.clone();
+        async move { client.get_original(&source_id, &alpha_id).await }
+    });
+    wait_until(Duration::from_secs(2), || imap.body_fetches_waiting() >= 1).await;
+    // The first long-poll has handed out its task and dropped. The source is
+    // online again only once the next long-poll is registered, which has to
+    // happen before this held body read finishes.
+    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+
+    let second = tokio::spawn({
+        let client = ts.client.clone();
+        let source_id = source.id.clone();
+        async move { client.get_original(&source_id, &beta_id).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !second.is_finished(),
+        "the second original answered before the held delivery finished"
+    );
+
+    imap.release_body_fetches();
+    let first = first.await.expect("first task").expect("first original");
+    let second = second.await.expect("second task").expect("second original");
+    assert_eq!(first.status, 200, "body: {}", first.text());
+    assert_eq!(first.body, alpha);
+    assert_eq!(second.status, 200, "body: {}", second.text());
+    assert_eq!(second.body, beta);
+    service.abort();
+}
+
+// A third original issued after the next long-poll has already taken a task,
+// while the first delivery is still reading the mailbox, still waits. It must
+// not be the empty 503 that means the source is offline.
+#[tokio::test]
+async fn a_third_original_during_one_delivery_waits_for_a_new_long_poll() {
+    let ts = TestHausteich::start().await;
+    let alpha = raw_message("Alpha", "alpha@example.test", "alpha body");
+    let beta = raw_message("Beta", "beta@example.test", "beta body");
+    let gamma = raw_message("Gamma", "gamma@example.test", "gamma body");
+    let mut mail = BTreeMap::new();
+    mail.insert(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![
+            MockMessage::new(1, &["\\Seen"], alpha.clone()),
+            MockMessage::new(2, &["\\Seen"], beta.clone()),
+            MockMessage::new(3, &["\\Seen"], gamma.clone()),
+        ]),
+    );
+    let imap = MockImapServer::start(mail).await;
+    let source = approved_source(&ts, "Personal").await;
+    let state = state_for(source.clone());
+    let rinnsal = Rinnsal::new(config(
+        &ts,
+        ts.dir.path().join("state.json"),
+        vec![mailbox("Personal", imap.port(), &["INBOX"])],
+    ))
+    .expect("rinnsal");
+    rinnsal.sync_once(&state).await.expect("initial sync");
+
+    let list: Value = ts
+        .client
+        .get(&format!("/v1/sources/{}/items", source.id))
+        .await
+        .expect("list items")
+        .json()
+        .expect("list JSON");
+    let id_of = |title: &str| -> String {
+        list["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["title"] == title)
+            .unwrap_or_else(|| panic!("missing {title}"))["id"]
+            .as_str()
+            .expect("id")
+            .to_string()
+    };
+    let alpha_id = id_of("Alpha");
+    let beta_id = id_of("Beta");
+    let gamma_id = id_of("Gamma");
+
+    imap.hold_body_fetches();
+    let service = tokio::spawn({
+        let rinnsal = rinnsal.clone();
+        let state = state.clone();
+        async move { rinnsal.serve_fetches(&state).await }
+    });
+    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+
+    let first = tokio::spawn({
+        let client = ts.client.clone();
+        let source_id = source.id.clone();
+        async move { client.get_original(&source_id, &alpha_id).await }
+    });
+    wait_until(Duration::from_secs(2), || imap.body_fetches_waiting() >= 1).await;
+    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+
+    let second = tokio::spawn({
+        let client = ts.client.clone();
+        let source_id = source.id.clone();
+        async move { client.get_original(&source_id, &beta_id).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !second.is_finished(),
+        "the second original answered before the held delivery finished"
+    );
+    // The second request took the long-poll that was open during delivery.
+    // The source is online again only once another long-poll is registered,
+    // which has to happen before this held body read finishes.
+    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+
+    let third = tokio::spawn({
+        let client = ts.client.clone();
+        let source_id = source.id.clone();
+        async move { client.get_original(&source_id, &gamma_id).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !third.is_finished(),
+        "the third original answered before the held delivery finished"
+    );
+
+    imap.release_body_fetches();
+    let first = first.await.expect("first task").expect("first original");
+    let second = second.await.expect("second task").expect("second original");
+    let third = third.await.expect("third task").expect("third original");
+    assert_eq!(first.status, 200, "body: {}", first.text());
+    assert_eq!(first.body, alpha);
+    assert_eq!(second.status, 200, "body: {}", second.text());
+    assert_eq!(second.body, beta);
+    assert_eq!(third.status, 200, "body: {}", third.text());
+    assert_eq!(third.body, gamma);
+    service.abort();
+}

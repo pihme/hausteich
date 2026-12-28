@@ -1,7 +1,9 @@
 //! Registration and incremental sync orchestration for the IMAP Rinnsal.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -273,6 +275,34 @@ pub struct Rinnsal {
     archive_counts: Option<crate::archive::ArchiveCounts>,
 }
 
+/// A long-poll result: a task to deliver, a transient failure to retry, or a
+/// rejection that ends the loop.
+fn take_poll_task(
+    source: &StoredSource,
+    result: Result<FetchTask, ClientError>,
+) -> Result<Option<FetchTask>, RinnsalError> {
+    match result {
+        Ok(task) => Ok(Some(task)),
+        Err(ClientError::UnexpectedStatus { status, body }) if matches!(status, 401 | 403) => {
+            Err(RinnsalError::SourceTokenRejected {
+                source_name: source.name.clone(),
+                source_id: source.id.clone(),
+                status,
+                body,
+            })
+        }
+        Err(ClientError::UnexpectedStatus { status, body }) => {
+            Err(RinnsalError::FetchPollRejected {
+                source_name: source.name.clone(),
+                source_id: source.id.clone(),
+                status,
+                body,
+            })
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 impl Rinnsal {
     /// Validates the config and prepares the pinned Hausteich client. When the
     /// config names a Docling conversion process, a part that needs it is sent
@@ -445,32 +475,61 @@ impl Rinnsal {
                 state_file: self.config.state_file.clone(),
             })?;
 
+        let mut poll: Pin<Box<dyn Future<Output = Result<FetchTask, ClientError>> + Send>> =
+            Box::pin(self.client.long_poll_fetch(&source.id, &source.token));
+        // Tasks whose long-poll completed while an earlier delivery was still
+        // running. Delivered in arrival order after that delivery finishes.
+        let mut queued: VecDeque<FetchTask> = VecDeque::new();
         loop {
-            match self.client.long_poll_fetch(&source.id, &source.token).await {
-                Ok(task) => self.deliver_fetch(&source, &mailbox, task).await?,
-                Err(ClientError::UnexpectedStatus { status, body })
-                    if matches!(status, 401 | 403) =>
-                {
-                    return Err(RinnsalError::SourceTokenRejected {
-                        source_name: source.name.clone(),
-                        source_id: source.id.clone(),
-                        status,
-                        body,
-                    });
+            let task = if let Some(task) = queued.pop_front() {
+                task
+            } else {
+                match take_poll_task(&source, poll.await)? {
+                    Some(task) => {
+                        poll = Box::pin(self.client.long_poll_fetch(&source.id, &source.token));
+                        task
+                    }
+                    None => {
+                        // The connection ended or Hausteich is temporarily
+                        // unreachable; retry to stay online while the process runs.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        poll = Box::pin(self.client.long_poll_fetch(&source.id, &source.token));
+                        continue;
+                    }
                 }
-                Err(ClientError::UnexpectedStatus { status, body }) => {
-                    return Err(RinnsalError::FetchPollRejected {
-                        source_name: source.name.clone(),
-                        source_id: source.id.clone(),
-                        status,
-                        body,
-                    });
+            };
+
+            // One long-poll stays open across the IMAP read and the original
+            // PUT. When that poll takes a task, it is queued and another poll
+            // is opened at once, so a later fetch still finds a waiter. The
+            // delivery future stays pinned: dropping it would cancel the read.
+            let delivery = self.deliver_fetch(&source, &mailbox, task);
+            tokio::pin!(delivery);
+            let mut fatal = None;
+            let delivered = loop {
+                let polled = tokio::select! {
+                    biased;
+                    result = delivery.as_mut() => break result,
+                    result = poll.as_mut(), if fatal.is_none() => result,
+                };
+                match take_poll_task(&source, polled) {
+                    Ok(Some(next_task)) => {
+                        queued.push_back(next_task);
+                        poll = Box::pin(self.client.long_poll_fetch(&source.id, &source.token));
+                    }
+                    Ok(None) => {
+                        // Retry without abandoning the delivery that is in progress.
+                        poll = Box::pin(async {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            self.client.long_poll_fetch(&source.id, &source.token).await
+                        });
+                    }
+                    Err(err) => fatal = Some(err),
                 }
-                Err(_) => {
-                    // The connection ended or Hausteich is temporarily
-                    // unreachable; retry to stay online while the process runs.
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
+            };
+            delivered?;
+            if let Some(err) = fatal {
+                return Err(err);
             }
         }
     }
