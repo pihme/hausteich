@@ -46,6 +46,21 @@ The **Item**'s title carried as the outermost heading-path entry of every **Chun
 **Custom fields**:
 Fields specific to a **Rinnsal** kind, stored in an **Item**'s `fields` object. Hausteich stores and returns them without interpreting them.
 
+**Attachment**:
+A part listed on an **Item**: a name, a media type, a size and the **External id** an **Attachment item** would have.
+_Avoid_: file
+
+**Attachment item**:
+An **Item** delivered for an **Attachment**. It has role `attachment` and a parent **Item**.
+_Avoid_: child
+
+**Forwarded message**:
+An **Attachment item** whose **Original** is a nested mail. Its parent is the message that carried it, and its attachments are its children.
+
+**Archive file**:
+An attached zip or tar, delivered as an **Attachment item** and opened one level deep.
+_Avoid_: archive
+
 **Docling conversion process**:
 A separate process that turns a PDF or office file into a Docling document for a **Rinnsal**.
 
