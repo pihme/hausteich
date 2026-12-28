@@ -1,4 +1,7 @@
 ## 2026-12-28
+* **Relate** [2026-12-28T20:55:09Z]: Linked `history/2026-12-28-imap-implementation.md` to `history/recording.md` (This note follows the outline in history/recording.).
+* **Relate** [2026-12-28T20:55:09Z]: Linked `history/2026-12-28-imap-implementation.md` to `history/2026-12-28-imap-spec.md` (The implementation session carried out the six issues the spec session published.). — Linked the implementation note to the spec note it implements.
+* **Creation** [2026-12-28T20:55:06Z]: Documented concept `history/2026-12-28-imap-implementation.md` (IMAP first-cut implementation). — Recorded the implementation session for the IMAP first-cut spec.
 * **Relate** [2026-12-28T17:26:51Z]: Linked `history/recording.md` to `convention/okf-folders.md` (How to add the history folder, or another folder like it, without a reserved id.). — Pointed the session-history process at the folder rules.
 * **Relate** [2026-12-28T17:26:51Z]: Linked `convention/okf-folders.md` to `history/recording.md` (Filing a session folder follows these bundle rules.). — Linked the folder rules to the session-history process.
 * **Creation** [2026-12-28T17:26:47Z]: Documented concept `convention/okf-folders.md` (How a knowledge folder is added). — Recorded how this bundle accepts a new folder.
