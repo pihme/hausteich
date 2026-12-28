@@ -468,8 +468,7 @@ impl ImapSession {
                 if !prefix.is_empty() {
                     segments.push(Segment::Text(prefix.to_vec()));
                 }
-                let mut literal = vec![0u8; literal_len];
-                self.reader.read_exact(&mut literal).await?;
+                let literal = read_literal(&mut self.reader, literal_len).await?;
                 segments.push(Segment::Literal(literal));
                 continue;
             }
@@ -566,6 +565,24 @@ fn build_tls_config() -> Result<ClientConfig, ImapError> {
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(config)
+}
+
+/// Reads one IMAP literal. The announced length is not trusted for an
+/// allocation: the buffer grows only with the bytes that actually arrive.
+async fn read_literal<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    len: usize,
+) -> Result<Vec<u8>, ImapError> {
+    let mut literal = Vec::with_capacity(len.min(64 * 1024));
+    reader.take(len as u64).read_to_end(&mut literal).await?;
+    if literal.len() != len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "IMAP connection closed inside a literal",
+        )
+        .into());
+    }
+    Ok(literal)
 }
 
 fn split_literal_marker(line: &[u8]) -> Option<(&[u8], usize)> {
@@ -711,4 +728,35 @@ fn parse_fetch_uid(text: &str) -> Option<u64> {
 fn quote_string(value: &str) -> String {
     let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{escaped}\"")
+}
+
+#[cfg(test)]
+mod literal_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_literal_is_read_exactly_and_leaves_the_following_bytes() {
+        let mut reader = &b"abcdeREST"[..];
+        assert_eq!(
+            read_literal(&mut reader, 5).await.expect("literal"),
+            b"abcde"
+        );
+        assert_eq!(reader, b"REST");
+        assert_eq!(
+            read_literal(&mut reader, 0).await.expect("empty literal"),
+            b""
+        );
+    }
+
+    #[tokio::test]
+    async fn a_literal_announcing_more_than_arrives_fails_without_preallocating() {
+        let mut reader = &b"abc"[..];
+        let error = read_literal(&mut reader, usize::MAX)
+            .await
+            .expect_err("truncated literal");
+        match error {
+            ImapError::Io(error) => assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof),
+            other => panic!("unexpected error: {other}"),
+        }
+    }
 }
