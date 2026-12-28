@@ -276,6 +276,7 @@ This file is generated from dependency metadata. Update it with every dependency
 | zlib-rs | 0.6.10 | Zlib |
 | zmij | 1.0.23 | MIT |
 | zopfli | 0.8.4 | Apache-2.0 |
+
 ## Bundled native components and model weights
 
 | Component | Version | License | Notes |
