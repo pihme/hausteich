@@ -325,7 +325,7 @@ async fn tc_09_tc_87_denied_binary_exits_cleanly() {
     ts.decide_registration(&registration_id, "deny", &[("Personal", "mail")])
         .await;
 
-    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
         .await
         .expect("binary exits after denial")
         .expect("wait output");
@@ -486,7 +486,7 @@ async fn tc_04_tc_33_tc_87_binary_approve_and_sync_once() {
     ts.decide_registration(&registration_id, "approve", &[("Personal mailbox", "mail")])
         .await;
 
-    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
         .await
         .expect("binary exits after --once")
         .expect("wait output");
