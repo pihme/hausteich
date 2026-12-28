@@ -327,11 +327,22 @@ pub enum PutItemOutcome {
     Unchanged(StoredItem),
 }
 
-/// One entry in the paged item list: the external id and its current version.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One entry in the paged item list: every stored attribute except `text` and
+/// `format`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ItemSummary {
     pub id: String,
     pub version: String,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub date: Option<String>,
+    pub container: Option<String>,
+    pub tags: Vec<String>,
+    pub privacy: String,
+    pub role: Option<String>,
+    pub parent: Option<String>,
+    pub locator: Option<String>,
+    pub fields: Map<String, Value>,
 }
 
 /// One passage of a grouped search hit.
@@ -1027,8 +1038,9 @@ impl Storage {
         })
     }
 
-    /// Lists one source's item ids and versions in id order, starting just
-    /// after `after` when given and returning at most `limit` entries.
+    /// Lists one source's items, without `text` or `format`, in id order,
+    /// starting just after `after` when given and returning at most `limit`
+    /// entries.
     pub fn list_items(
         &self,
         source_id: &str,
@@ -1052,16 +1064,30 @@ impl Storage {
                 return Err(StorageError::SourceNotFound);
             }
             let mut stmt = conn.prepare(
-                "SELECT external_id, version FROM items
+                "SELECT external_id, version, title, author, date, container,
+                        tags_json, privacy, role, parent, locator, fields_json
+                 FROM items
                  WHERE source_id = ?1 AND (?2 IS NULL OR external_id > ?2 COLLATE BINARY)
                  ORDER BY external_id COLLATE BINARY
                  LIMIT ?3",
             )?;
             let rows = stmt
                 .query_map(params![source_id, after, limit as i64], |row| {
+                    let tags_json: String = row.get(6)?;
+                    let fields_json: String = row.get(11)?;
                     Ok(ItemSummary {
                         id: row.get(0)?,
                         version: row.get(1)?,
+                        title: row.get(2)?,
+                        author: row.get(3)?,
+                        date: row.get(4)?,
+                        container: row.get(5)?,
+                        tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+                        privacy: row.get(7)?,
+                        role: row.get(8)?,
+                        parent: row.get(9)?,
+                        locator: row.get(10)?,
+                        fields: serde_json::from_str(&fields_json).unwrap_or_default(),
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
