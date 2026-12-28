@@ -368,12 +368,78 @@ fn scan_zip(
     walk.finish()
 }
 
+/// Bytes a tar stream may carry beyond the summed member bytes: headers,
+/// padding, directories, links and extension records (PAX, GNU long names and
+/// long links).
+const TAR_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Bounds every byte read from a tar stream, including the extension records
+/// the tar crate buffers before it returns an entry, and the payloads skipped
+/// between members.
+struct TarStream<R> {
+    inner: R,
+    remaining: u64,
+    exceeded: bool,
+}
+
+impl<R: Read> Read for TarStream<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let exceeded = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "tar stream exceeds its byte limit",
+            )
+        };
+        if self.exceeded {
+            return Err(exceeded());
+        }
+        if self.remaining == 0 {
+            // A stream that ends exactly at the limit is still a valid end.
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe)? {
+                0 => Ok(0),
+                _ => {
+                    self.exceeded = true;
+                    Err(exceeded())
+                }
+            };
+        }
+        let len = usize::try_from(self.remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let read = self.inner.read(&mut buf[..len])?;
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}
+
 fn scan_tar<R, F>(reader: R, limits: &ArchiveLimits, mut choose: F) -> Vec<Member>
 where
     R: Read,
     F: FnMut(&str) -> Scan,
 {
-    let mut archive = tar::Archive::new(reader);
+    let stream_limit = limits.max_total_bytes.saturating_add(TAR_METADATA_BYTES);
+    scan_tar_within(reader, limits, stream_limit, &mut choose)
+}
+
+fn scan_tar_within<R, F>(
+    reader: R,
+    limits: &ArchiveLimits,
+    stream_limit: u64,
+    mut choose: F,
+) -> Vec<Member>
+where
+    R: Read,
+    F: FnMut(&str) -> Scan,
+{
+    let mut archive = tar::Archive::new(TarStream {
+        inner: reader,
+        remaining: stream_limit,
+        exceeded: false,
+    });
     let mut walk = Walk::new(limits);
     let Ok(entries) = archive.entries() else {
         return walk.finish();
@@ -987,5 +1053,110 @@ mod tests {
             consumed: 0,
         };
         assert_eq!(read_member(&walk, &mut reader, 10), None);
+    }
+
+    #[test]
+    fn tar_extension_records_are_bounded_by_the_whole_stream_limit() {
+        let big = vec![b'x'; 20_000];
+        let limits = ArchiveLimits {
+            max_member_bytes: 1_000,
+            max_total_bytes: 10_000,
+            ..ArchiveLimits::default()
+        };
+        for kind in [
+            tar::EntryType::GNULongName,
+            tar::EntryType::GNULongLink,
+            tar::EntryType::XHeader,
+            tar::EntryType::XGlobalHeader,
+            tar::EntryType::Directory,
+        ] {
+            let mut tar = Vec::new();
+            raw_tar_entry(&mut tar, tar::EntryType::Regular, "a.log", 5, b"aaaaa");
+            raw_tar_entry(&mut tar, kind, "extension", big.len() as u64, &big);
+            raw_tar_entry(&mut tar, tar::EntryType::Regular, "c.log", 5, b"ccccc");
+            tar.extend_from_slice(&[0; 1024]);
+            let mut reader = Cursor::new(tar.clone());
+            let members = scan_tar_within(&mut reader, &limits, 4_096, |_| Scan::Keep);
+            assert_eq!(
+                listing(&members),
+                [("a.log", Some(&b"aaaaa"[..]))],
+                "{kind:?}"
+            );
+            assert!(
+                reader.position() <= 4_097,
+                "{kind:?}: {}",
+                reader.position()
+            );
+            let named = scan_tar_within(&mut Cursor::new(tar), &limits, 4_096, |name| {
+                if name == "c.log" {
+                    Scan::Take
+                } else {
+                    Scan::Pass
+                }
+            });
+            assert!(named.is_empty(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn compressed_tar_extension_records_above_the_stream_limit_keep_earlier_members() {
+        let limits = ArchiveLimits {
+            max_member_bytes: 1_000,
+            max_total_bytes: 10_000,
+            ..ArchiveLimits::default()
+        };
+        let big = vec![b'x'; (limits.max_total_bytes + TAR_METADATA_BYTES) as usize];
+        let mut tar = Vec::new();
+        raw_tar_entry(&mut tar, tar::EntryType::Regular, "a.log", 5, b"aaaaa");
+        raw_tar_entry(
+            &mut tar,
+            tar::EntryType::GNULongName,
+            "././@LongLink",
+            big.len() as u64,
+            &big,
+        );
+        raw_tar_entry(&mut tar, tar::EntryType::Regular, "c.log", 5, b"ccccc");
+        tar.extend_from_slice(&[0; 1024]);
+        for (kind, bytes) in tar_formats(&tar) {
+            let members = open(kind, &bytes, &limits);
+            assert_eq!(
+                listing(&members),
+                [("a.log", Some(&b"aaaaa"[..]))],
+                "{kind:?}"
+            );
+            assert_eq!(
+                read_named_member(kind, &bytes, &limits, |name| name == "c.log"),
+                None,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_tar_extension_records_and_long_names_are_still_read() {
+        let long = format!("{}.log", "n".repeat(180));
+        let tar = tar_with_files(&[("a.log", b"aaaaa"), (long.as_str(), b"long")]);
+        for (kind, bytes) in tar_formats(&tar) {
+            let members = open(kind, &bytes, &ArchiveLimits::default());
+            assert_eq!(
+                listing(&members),
+                [
+                    ("a.log", Some(&b"aaaaa"[..])),
+                    (long.as_str(), Some(&b"long"[..]))
+                ],
+                "{kind:?}"
+            );
+        }
+
+        let mut exact = TarStream {
+            inner: Cursor::new(vec![1u8, 2, 3]),
+            remaining: 3,
+            exceeded: false,
+        };
+        let mut data = Vec::new();
+        exact
+            .read_to_end(&mut data)
+            .expect("a stream ending at the limit");
+        assert_eq!(data, [1, 2, 3]);
     }
 }
