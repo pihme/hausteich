@@ -213,6 +213,7 @@ fn router(state: AppState) -> Router {
         .route(
             "/v1/sources/{source}/items/{id}",
             put(api::put_item)
+                .patch(api::patch_item)
                 .get(api::get_item)
                 .delete(api::delete_item),
         )

@@ -60,6 +60,26 @@ async fn put_item(
         .expect("PUT request completes")
 }
 
+async fn patch_item(
+    ts: &TestServer,
+    source: &ApprovedSource,
+    id: &str,
+    body: &Value,
+) -> ClientResponse {
+    let path = format!("/v1/sources/{}/items/{id}", source.id);
+    let bytes = serde_json::to_vec(body).expect("JSON body serializes");
+    ts.client
+        .send(
+            "PATCH",
+            &path,
+            Some(&source.token),
+            Some("application/json"),
+            Some(&bytes),
+        )
+        .await
+        .expect("PATCH request completes")
+}
+
 async fn get_item(ts: &TestServer, source: &ApprovedSource, id: &str) -> ClientResponse {
     let path = format!("/v1/sources/{}/items/{id}", source.id);
     ts.client.get(&path).await.expect("GET request completes")
@@ -974,6 +994,401 @@ async fn tc_12_tc_17_same_version_noop_and_new_version_replaces_item() {
 
     // A different external id is created, not updated.
     assert_eq!(put_item(&ts, &source, "msg-2", &v2).await.status, 201);
+}
+
+// TC-18, TC-119: a patch of `title`, `format` or `text` rebuilds the chunks
+// from the stored item, replaces the old passages, keeps every other attribute
+// and is searchable when the call returns; a script body cut away by a format
+// change is no longer in any passage.
+#[tokio::test]
+async fn tc_18_tc_119_patch_title_format_and_text_rebuild_chunks() {
+    let ts = TestServer::start().await;
+    let source = approve_source(&ts, "Archive", "document").await;
+
+    let delivered = json!({
+        "version": "v1",
+        "format": "text/plain",
+        "title": "OldTitleContext",
+        "author": "Alice",
+        "container": "Folder",
+        "tags": ["filing"],
+        "text": "The oldpassageword sits beside <script>scriptonlyword</script> in the body.",
+        "fields": {"thread": "t-1"}
+    });
+    assert_eq!(
+        put_item(&ts, &source, "doc-1", &delivered).await.status,
+        201
+    );
+
+    // A title patch is a new cut: the title is context on every chunk.
+    let response = patch_item(
+        &ts,
+        &source,
+        "doc-1",
+        &json!({"title": "RenewedTitleContext"}),
+    )
+    .await;
+    assert_eq!(response.status, 200, "body: {}", response.text());
+    let item: Value = get_item(&ts, &source, "doc-1")
+        .await
+        .json()
+        .expect("item JSON");
+    assert_eq!(item["title"], "RenewedTitleContext");
+    assert_eq!(item["text"], delivered["text"]);
+    assert_eq!(item["format"], "text/plain");
+    let title_hit = search(&ts, &json!({"query": "RenewedTitleContext", "limit": 10})).await;
+    assert_eq!(title_hit.status, 200);
+    let title_hit: Value = title_hit.json().expect("search JSON");
+    let hit = title_hit["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["id"] == "doc-1")
+        .unwrap_or_else(|| panic!("patched title must find the item: {title_hit}"));
+    assert_eq!(hit["title"], "RenewedTitleContext");
+    assert!(
+        hit["passages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|passage| !passage["text"]
+                .as_str()
+                .unwrap()
+                .contains("RenewedTitleContext")),
+        "the title is chunk context and not returned passage text"
+    );
+
+    // A format patch is a new cut: the HTML cutter drops the script body.
+    let response = patch_item(&ts, &source, "doc-1", &json!({"format": "text/html"})).await;
+    assert_eq!(response.status, 200, "body: {}", response.text());
+    let item: Value = get_item(&ts, &source, "doc-1")
+        .await
+        .json()
+        .expect("item JSON");
+    assert_eq!(item["format"], "text/html");
+    assert_eq!(item["title"], "RenewedTitleContext");
+    let script = search(&ts, &json!({"query": "scriptonlyword", "limit": 10})).await;
+    assert_eq!(script.status, 200);
+    let script: Value = script.json().expect("search JSON");
+    for hit in script["hits"].as_array().unwrap() {
+        for passage in hit["passages"].as_array().unwrap() {
+            let text = passage["text"].as_str().unwrap();
+            assert!(
+                !text.contains("scriptonlyword"),
+                "a format patch must cut the stored text again: {text:?}"
+            );
+        }
+    }
+
+    // A text patch is a new cut: the new words are searchable as soon as the
+    // call returns and the old passage is gone.
+    let response = patch_item(
+        &ts,
+        &source,
+        "doc-1",
+        &json!({"text": "The newpassageword replaces the old body."}),
+    )
+    .await;
+    assert_eq!(response.status, 200, "body: {}", response.text());
+    let item: Value = get_item(&ts, &source, "doc-1")
+        .await
+        .json()
+        .expect("item JSON");
+    assert_eq!(item["text"], "The newpassageword replaces the old body.");
+    assert_eq!(item["format"], "text/html");
+    assert_eq!(item["title"], "RenewedTitleContext");
+    assert_eq!(item["author"], "Alice");
+    assert_eq!(item["container"], "Folder");
+    assert_eq!(item["tags"], json!(["filing"]));
+    assert_eq!(item["fields"], json!({"thread": "t-1"}));
+
+    let fresh = search(&ts, &json!({"query": "newpassageword", "limit": 10})).await;
+    assert_eq!(fresh.status, 200);
+    let fresh: Value = fresh.json().expect("search JSON");
+    let hits = fresh["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "the patched text is searchable at once");
+    assert_eq!(hits[0]["id"], "doc-1");
+    assert!(hits[0]["passages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|passage| passage["text"]
+            .as_str()
+            .unwrap()
+            .contains("newpassageword replaces the old body")));
+
+    let stale = search(&ts, &json!({"query": "oldpassageword", "limit": 10})).await;
+    assert_eq!(stale.status, 200);
+    let stale: Value = stale.json().expect("search JSON");
+    for hit in stale["hits"].as_array().unwrap() {
+        for passage in hit["passages"].as_array().unwrap() {
+            let text = passage["text"].as_str().unwrap();
+            assert!(
+                !text.contains("oldpassageword"),
+                "a text patch must replace the old passages: {text:?}"
+            );
+        }
+    }
+}
+
+// TC-119: a patch never creates an item, needs the source's own token, refuses
+// a body that is not an object, refuses a value a delivery would refuse, an
+// unheld parent and a patch that would strip an attachment item's role or
+// parent, and leaves the stored item unchanged when it refuses.
+#[tokio::test]
+async fn tc_119_patch_refusals_leave_the_item_unchanged() {
+    let ts = TestServer::start().await;
+    let source = approve_source(&ts, "INBOX", "mail").await;
+    let other_source = approve_source(&ts, "Archive", "document").await;
+
+    let parent_body = json!({
+        "version": "p1",
+        "format": "text/plain",
+        "text": "The parent message body.",
+        "title": "Parent",
+        "author": "Alice"
+    });
+    assert_eq!(
+        put_item(&ts, &source, "parent-msg", &parent_body)
+            .await
+            .status,
+        201
+    );
+    let attachment_body = json!({
+        "version": "a1",
+        "format": "text/plain",
+        "text": "The attachment body.",
+        "role": "attachment",
+        "parent": "parent-msg"
+    });
+    assert_eq!(
+        put_item(&ts, &source, "att-1", &attachment_body)
+            .await
+            .status,
+        201
+    );
+    let other_body = json!({
+        "version": "o1",
+        "format": "text/plain",
+        "text": "Another source's item."
+    });
+    assert_eq!(
+        put_item(&ts, &other_source, "other-1", &other_body)
+            .await
+            .status,
+        201
+    );
+
+    let before: Value = get_item(&ts, &source, "parent-msg")
+        .await
+        .json()
+        .expect("parent JSON");
+    let attachment_before: Value = get_item(&ts, &source, "att-1")
+        .await
+        .json()
+        .expect("attachment JSON");
+
+    // An unknown id answers 404 and is never created.
+    let response = patch_item(&ts, &source, "never-delivered", &json!({"title": "x"})).await;
+    assert_eq!(response.status, 404, "body: {}", response.text());
+    assert_eq!(
+        get_item(&ts, &source, "never-delivered").await.status,
+        404,
+        "a patch must not create an item"
+    );
+
+    // A body that is not a JSON object answers 422 and changes nothing.
+    let response = patch_item(&ts, &source, "parent-msg", &json!(["not", "an", "object"])).await;
+    assert_eq!(response.status, 422, "body: {}", response.text());
+    assert_eq!(
+        get_item(&ts, &source, "parent-msg")
+            .await
+            .json::<Value>()
+            .expect("item JSON"),
+        before
+    );
+
+    // The source token is required and must belong to this source.
+    let path = format!("/v1/sources/{}/items/parent-msg", source.id);
+    let bytes = serde_json::to_vec(&json!({"title": "Refused"})).expect("body serializes");
+    let response = ts
+        .client
+        .send("PATCH", &path, None, Some("application/json"), Some(&bytes))
+        .await
+        .expect("PATCH without a token completes");
+    assert_eq!(response.status, 401, "body: {}", response.text());
+    let response = ts
+        .client
+        .send(
+            "PATCH",
+            &path,
+            Some(&other_source.token),
+            Some("application/json"),
+            Some(&bytes),
+        )
+        .await
+        .expect("PATCH with another source's token completes");
+    assert_eq!(response.status, 403, "body: {}", response.text());
+    assert_eq!(
+        get_item(&ts, &source, "parent-msg")
+            .await
+            .json::<Value>()
+            .expect("item JSON"),
+        before
+    );
+
+    // A present value a delivery would refuse answers 422.
+    for refused in [
+        json!({"format": "application/pdf"}),
+        json!({"format": ""}),
+        json!({"privacy": "secret"}),
+        json!({"version": "  "}),
+        json!({"tags": "not-a-list"}),
+        json!({"fields": "not-an-object"}),
+        json!({"text": 42}),
+    ] {
+        let response = patch_item(&ts, &source, "parent-msg", &refused).await;
+        assert_eq!(
+            response.status,
+            422,
+            "patch {refused} must be refused: {}",
+            response.text()
+        );
+    }
+    assert_eq!(
+        get_item(&ts, &source, "parent-msg")
+            .await
+            .json::<Value>()
+            .expect("item JSON"),
+        before
+    );
+
+    // An attachment's parent must be held by the source.
+    let response = patch_item(&ts, &source, "att-1", &json!({"parent": "does-not-exist"})).await;
+    assert_eq!(response.status, 422, "body: {}", response.text());
+    assert_eq!(
+        get_item(&ts, &source, "att-1")
+            .await
+            .json::<Value>()
+            .expect("attachment JSON"),
+        attachment_before
+    );
+
+    // A patch cannot turn an attachment item into an orphan.
+    for stripping in [json!({"role": null}), json!({"parent": null})] {
+        let response = patch_item(&ts, &source, "att-1", &stripping).await;
+        assert_eq!(
+            response.status,
+            422,
+            "patch {stripping} must be refused: {}",
+            response.text()
+        );
+        assert_eq!(
+            get_item(&ts, &source, "att-1")
+                .await
+                .json::<Value>()
+                .expect("attachment JSON"),
+            attachment_before
+        );
+    }
+}
+
+// TC-18, TC-119: a patch of `fields.flags` or `version` alone changes the
+// stored metadata, merges custom fields one level, and leaves the text and the
+// search passages in place; omitted attributes survive, the patch is
+// searchable when it returns, and the next read and search hit show the new
+// values.
+#[tokio::test]
+async fn tc_18_tc_119_patch_flags_and_version_leave_text_and_chunks() {
+    let ts = TestServer::start().await;
+    let source = approve_source(&ts, "INBOX", "mail").await;
+
+    let delivered = json!({
+        "version": "INBOX/1",
+        "format": "text/plain",
+        "text": "The flagshipword appears in the message body.",
+        "title": "Quarterly report",
+        "author": "Alice",
+        "date": "2026-03-14T09:26:53Z",
+        "container": "INBOX",
+        "tags": ["work"],
+        "privacy": "sensitive",
+        "locator": "imap://INBOX/1",
+        "fields": {
+            "recipients": ["bob@example.org"],
+            "thread": "t-1",
+            "flags": ["\\Seen", "\\Flagged"]
+        }
+    });
+    assert_eq!(
+        put_item(&ts, &source, "msg-1", &delivered).await.status,
+        201
+    );
+
+    // Flags and version in one patch: only those change.
+    let response = patch_item(
+        &ts,
+        &source,
+        "msg-1",
+        &json!({"version": "INBOX/2", "fields": {"flags": []}}),
+    )
+    .await;
+    assert_eq!(response.status, 200, "body: {}", response.text());
+
+    let item: Value = get_item(&ts, &source, "msg-1")
+        .await
+        .json()
+        .expect("item JSON");
+    assert_eq!(item["id"], "msg-1");
+    assert_eq!(item["version"], "INBOX/2");
+    assert_eq!(item["text"], delivered["text"]);
+    assert_eq!(item["title"], "Quarterly report");
+    assert_eq!(item["author"], "Alice");
+    assert_eq!(item["date"], "2026-03-14T09:26:53Z");
+    assert_eq!(item["container"], "INBOX");
+    assert_eq!(item["tags"], json!(["work"]));
+    assert_eq!(item["privacy"], "sensitive");
+    assert_eq!(item["locator"], "imap://INBOX/1");
+    assert_eq!(
+        item["fields"],
+        json!({
+            "recipients": ["bob@example.org"],
+            "thread": "t-1",
+            "flags": []
+        }),
+        "fields merge one level and leave the other custom fields"
+    );
+
+    // The text and its passage are still searchable as stored.
+    let found = search(&ts, &json!({"query": "flagshipword", "limit": 10})).await;
+    assert_eq!(found.status, 200);
+    let found: Value = found.json().expect("search JSON");
+    let hits = found["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "flag and version patches keep the chunks");
+    assert_eq!(hits[0]["id"], "msg-1");
+    assert_eq!(hits[0]["version"], "INBOX/2");
+    assert_eq!(
+        hits[0]["fields"],
+        json!({
+            "recipients": ["bob@example.org"],
+            "thread": "t-1",
+            "flags": []
+        }),
+        "the search hit carries the patched custom fields"
+    );
+    assert!(
+        hits[0]["passages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|passage| {
+                passage["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("flagshipword appears in the message body")
+            }),
+        "the stored passage survives a metadata patch: {found}"
+    );
 }
 
 // TC-17, TC-92: QA replacement regression. Replacing an item drops the old
