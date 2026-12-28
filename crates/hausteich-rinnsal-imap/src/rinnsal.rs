@@ -1,7 +1,9 @@
 //! Registration and incremental sync orchestration for the IMAP Rinnsal.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -263,6 +265,34 @@ pub struct Rinnsal {
     converter: Arc<dyn Converter>,
 }
 
+/// A long-poll result: a task to deliver, a transient failure to retry, or a
+/// rejection that ends the loop.
+fn take_poll_task(
+    source: &StoredSource,
+    result: Result<FetchTask, ClientError>,
+) -> Result<Option<FetchTask>, RinnsalError> {
+    match result {
+        Ok(task) => Ok(Some(task)),
+        Err(ClientError::UnexpectedStatus { status, body }) if matches!(status, 401 | 403) => {
+            Err(RinnsalError::SourceTokenRejected {
+                source_name: source.name.clone(),
+                source_id: source.id.clone(),
+                status,
+                body,
+            })
+        }
+        Err(ClientError::UnexpectedStatus { status, body }) => {
+            Err(RinnsalError::FetchPollRejected {
+                source_name: source.name.clone(),
+                source_id: source.id.clone(),
+                status,
+                body,
+            })
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 impl Rinnsal {
     /// Validates the config and prepares the pinned Hausteich client. When the
     /// config names a Docling conversion process, a part that needs it is sent
@@ -417,33 +447,43 @@ impl Rinnsal {
                 state_file: self.config.state_file.clone(),
             })?;
 
+        let mut poll: Pin<Box<dyn Future<Output = Result<FetchTask, ClientError>> + Send>> =
+            Box::pin(self.client.long_poll_fetch(&source.id, &source.token));
         loop {
-            match self.client.long_poll_fetch(&source.id, &source.token).await {
-                Ok(task) => self.deliver_fetch(&source, &mailbox, task).await?,
-                Err(ClientError::UnexpectedStatus { status, body })
-                    if matches!(status, 401 | 403) =>
-                {
-                    return Err(RinnsalError::SourceTokenRejected {
-                        source_name: source.name.clone(),
-                        source_id: source.id.clone(),
-                        status,
-                        body,
-                    });
-                }
-                Err(ClientError::UnexpectedStatus { status, body }) => {
-                    return Err(RinnsalError::FetchPollRejected {
-                        source_name: source.name.clone(),
-                        source_id: source.id.clone(),
-                        status,
-                        body,
-                    });
-                }
-                Err(_) => {
+            let task = match take_poll_task(&source, poll.await)? {
+                Some(task) => task,
+                None => {
                     // The connection ended or Hausteich is temporarily
                     // unreachable; retry to stay online while the process runs.
                     tokio::time::sleep(Duration::from_millis(100)).await;
+                    poll = Box::pin(self.client.long_poll_fetch(&source.id, &source.token));
+                    continue;
                 }
-            }
+            };
+
+            // Register the next long-poll before the IMAP read and the original
+            // PUT. The waiter that just returned a task is already gone, so a
+            // fetch that arrives during delivery has to find this one. Both run
+            // together: dropping the delivery future would cancel the read.
+            let mut next: Pin<Box<dyn Future<Output = Result<FetchTask, ClientError>> + Send>> =
+                Box::pin(self.client.long_poll_fetch(&source.id, &source.token));
+            let delivery = self.deliver_fetch(&source, &mailbox, task);
+            tokio::pin!(delivery);
+            let mut early = None;
+            let delivered = loop {
+                tokio::select! {
+                    biased;
+                    result = delivery.as_mut() => break result,
+                    result = next.as_mut(), if early.is_none() => {
+                        early = Some(result);
+                    }
+                }
+            };
+            delivered?;
+            poll = match early {
+                Some(result) => Box::pin(std::future::ready(result)),
+                None => next,
+            };
         }
     }
 
