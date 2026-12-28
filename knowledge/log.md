@@ -1,4 +1,9 @@
 ## 2026-12-28
+* **Relate** [2026-12-28T21:07:59Z]: Linked `convention/labels.md` to `history/2026-12-28-imap-implementation.md` (This session tried to set the in-progress label on six issues and failed, confirming the fact.). — Connected the label fact to the session that exercised it, clearing the bundle's last orphan.
+* **Relate** [2026-12-28T21:07:55Z]: Linked `convention/two-kinds-of-503.md` to `history/2026-12-28-imap-implementation.md` (The session first misread the two 503s and corrected the diagnosis.).
+* **Relate** [2026-12-28T21:07:55Z]: Linked `convention/workspace-build-disk-cost.md` to `history/2026-12-28-imap-implementation.md` (Measured during that session, which hit zero bytes free twice.).
+* **Creation** [2026-12-28T21:07:52Z]: Documented concept `convention/two-kinds-of-503.md` (The pond has two different 503s). — Recorded how to tell the two 503 answers apart.
+* **Creation** [2026-12-28T21:07:52Z]: Documented concept `convention/workspace-build-disk-cost.md` (A workspace build costs 15-25 GB). — Recorded the measured cost of a workspace build and the habits that keep it manageable.
 * **Relate** [2026-12-28T21:03:39Z]: Linked `retros/2026-12-28-imap-implementation.md` to `history/2026-12-28-imap-implementation.md` (The retro candidates come from the implementation session it links to.). — Linked the retro to its session note.
 * **Creation** [2026-12-28T21:03:37Z]: Documented concept `retros/2026-12-28-imap-implementation.md` (Retro of the IMAP first-cut implementation). — Filed the retro candidates for the IMAP implementation session.
 * **Update** [2026-12-28T20:57:25Z]: Updated concept `history/2026-12-28-imap-implementation.md`. — Fixed the apostrophe in the disk section.
