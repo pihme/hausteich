@@ -5,16 +5,18 @@
 //! the Rinnsal delivers becomes a child item: text as itself, a forwarded
 //! message or an archive file as an item of its own with its own children, and
 //! a PDF, an office file or a picture only once a conversion process answers.
-//! Every other part stays listed and becomes no item (4.1).
+//! Every other part stays listed and becomes no item (4.1). [`pond_item`] is
+//! the item the sync puts, and the only place the role `attachment` is set.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use hausteich_client::ItemPayload;
 use mail_parser::{MessagePart, MessageRef};
 use serde_json::{json, Map, Value};
 
 use crate::archive::{self, ArchiveKind, ArchiveLimits};
-use crate::conversion::ConversionKind;
+use crate::conversion::{ConversionKind, ConversionRequest, ConvertedPart, Converter};
 use crate::hash::sha256_hex;
 use crate::headers;
 
@@ -93,6 +95,42 @@ pub struct PlannedAttachments {
 /// lowercase hex SHA-256 of its disambiguated name.
 pub fn attachment_id(parent_id: &str, name: &str) -> String {
     format!("{parent_id}~{}", sha256_hex(name.as_bytes()))
+}
+
+/// The pond item for one planned attachment item.
+///
+/// Text is always a payload. A part that needs a conversion process is a
+/// payload only when that process returns text; `None` leaves the part listed.
+/// The role `attachment` is set here.
+pub async fn pond_item(item: &PlannedItem, converter: &dyn Converter) -> Option<ItemPayload> {
+    let (format, text) = match &item.content {
+        PlannedContent::Text { format, text } => (format.to_string(), text.clone()),
+        PlannedContent::Convert(kind) => {
+            let request = ConversionRequest {
+                kind: *kind,
+                name: &item.title,
+                media_type: &item.original_media_type,
+                bytes: &item.original,
+            };
+            let ConvertedPart { format, text } = converter.convert(request).await?;
+            (format, text)
+        }
+    };
+    Some(ItemPayload {
+        version: item.version.clone(),
+        format,
+        text,
+        title: Some(item.title.clone()),
+        author: item.author.clone(),
+        date: item.date.clone(),
+        container: item.container.clone(),
+        tags: item.tags.clone(),
+        privacy: item.privacy.clone(),
+        role: Some("attachment".to_string()),
+        parent: Some(item.parent.clone()),
+        locator: Some(item.locator.clone()),
+        fields: item.fields.clone(),
+    })
 }
 
 /// Plans every attachment of one message under `parent_id`.
@@ -561,8 +599,16 @@ impl NameSet {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use serde_json::Map;
+
     use super::*;
     use crate::archive::ArchiveLimits;
+    use crate::conversion::{
+        ConversionFuture, ConversionKind, ConversionRequest, ConvertedPart, Converter,
+        NotConfigured,
+    };
     use crate::mail::parse_message_with_limits;
 
     /// A message with a plain body and the given parts.
@@ -726,5 +772,110 @@ mod tests {
             parsed.attachments.is_empty(),
             "the archive stays in the list and becomes no item"
         );
+    }
+
+    /// A conversion process that refuses every part.
+    struct ReturnsNone;
+
+    impl Converter for ReturnsNone {
+        fn convert<'a>(&'a self, _request: ConversionRequest<'a>) -> ConversionFuture<'a> {
+            Box::pin(async { None })
+        }
+    }
+
+    /// A conversion process that returns one fixed part.
+    struct FixedPart(ConvertedPart);
+
+    impl Converter for FixedPart {
+        fn convert<'a>(&'a self, _request: ConversionRequest<'a>) -> ConversionFuture<'a> {
+            let part = self.0.clone();
+            Box::pin(async move { Some(part) })
+        }
+    }
+
+    fn text_item() -> PlannedItem {
+        let mut fields = Map::new();
+        fields.insert("attachments".to_string(), json!([]));
+        PlannedItem {
+            id: "root~notes".to_string(),
+            version: "version-a".to_string(),
+            parent: "root-message".to_string(),
+            locator: "root-message".to_string(),
+            title: "notes.txt".to_string(),
+            author: Some("Alice <alice@example.test>".to_string()),
+            date: Some("2026-03-14T10:26:53Z".to_string()),
+            container: Some("INBOX".to_string()),
+            tags: Vec::new(),
+            privacy: None,
+            fields,
+            content: PlannedContent::Text {
+                format: "text/plain",
+                text: "planned text\n".to_string(),
+            },
+            original: Arc::new(b"planned text\n".to_vec()),
+            original_media_type: "text/plain".to_string(),
+        }
+    }
+
+    fn convert_item() -> PlannedItem {
+        let mut item = text_item();
+        item.id = "root~doc".to_string();
+        item.title = "doc.pdf".to_string();
+        item.original_media_type = "application/pdf".to_string();
+        item.original = Arc::new(b"%PDF-1.4".to_vec());
+        item.content = PlannedContent::Convert(ConversionKind::Document);
+        item.fields = Map::new();
+        item
+    }
+
+    // A text attachment item is a pond item with role, parent and the planned text.
+    #[tokio::test]
+    async fn pond_item_for_text_carries_the_attachment_role_parent_and_text() {
+        let item = text_item();
+        let payload = pond_item(&item, &NotConfigured)
+            .await
+            .expect("text is a payload");
+        assert_eq!(payload.role.as_deref(), Some("attachment"));
+        assert_eq!(payload.parent.as_deref(), Some(item.parent.as_str()));
+        assert_eq!(payload.locator.as_deref(), Some(item.locator.as_str()));
+        assert_eq!(payload.fields, item.fields);
+        assert_eq!(payload.text, "planned text\n");
+        assert_eq!(payload.format, "text/plain");
+        assert_eq!(payload.version, item.version);
+        assert_eq!(payload.title.as_deref(), Some("notes.txt"));
+        assert_eq!(payload.author, item.author);
+        assert_eq!(payload.date, item.date);
+        assert_eq!(payload.container, item.container);
+        assert_eq!(payload.tags, item.tags);
+        assert_eq!(payload.privacy, item.privacy);
+    }
+
+    // A conversion that returns nothing produces no payload.
+    #[tokio::test]
+    async fn pond_item_is_absent_when_conversion_returns_nothing() {
+        let item = convert_item();
+        assert!(pond_item(&item, &NotConfigured).await.is_none());
+        assert!(pond_item(&item, &ReturnsNone).await.is_none());
+    }
+
+    // A conversion that returns text produces a payload with that text and role.
+    #[tokio::test]
+    async fn pond_item_carries_converted_text_and_the_attachment_role() {
+        let item = convert_item();
+        let converter = FixedPart(ConvertedPart {
+            format: "text/plain".to_string(),
+            text: "words the conversion process read".to_string(),
+        });
+        let payload = pond_item(&item, &converter)
+            .await
+            .expect("converted text is a payload");
+        assert_eq!(payload.text, "words the conversion process read");
+        assert_eq!(payload.format, "text/plain");
+        assert_eq!(payload.role.as_deref(), Some("attachment"));
+        assert_eq!(payload.parent.as_deref(), Some(item.parent.as_str()));
+        assert_eq!(payload.locator.as_deref(), Some(item.locator.as_str()));
+        assert_eq!(payload.fields, item.fields);
+        assert_eq!(payload.version, item.version);
+        assert_eq!(payload.title.as_deref(), Some("doc.pdf"));
     }
 }
