@@ -168,11 +168,7 @@ pub fn open(kind: ArchiveKind, bytes: &[u8], limits: &ArchiveLimits) -> Vec<Memb
             limits,
             |_| Scan::Keep,
         ),
-        ArchiveKind::TarXz => scan_tar(
-            lzma_rust2::XzReader::new(Cursor::new(bytes), false),
-            limits,
-            |_| Scan::Keep,
-        ),
+        ArchiveKind::TarXz => scan_tar(xz_reader(bytes), limits, |_| Scan::Keep),
     }
 }
 
@@ -206,13 +202,18 @@ where
             limits,
             |name| scan_of(&mut want, name),
         ),
-        ArchiveKind::TarXz => scan_tar(
-            lzma_rust2::XzReader::new(Cursor::new(bytes), false),
-            limits,
-            |name| scan_of(&mut want, name),
-        ),
+        ArchiveKind::TarXz => scan_tar(xz_reader(bytes), limits, |name| scan_of(&mut want, name)),
     };
     members.into_iter().next()
+}
+
+/// Memory the xz decoder may use for its dictionary. All standard xz presets
+/// (up to -9, a 64 MiB dictionary) fit; a header asking for more is refused
+/// before the dictionary is allocated.
+const XZ_MEMORY_LIMIT_KIB: u32 = 128 * 1024;
+
+fn xz_reader(bytes: &[u8]) -> lzma_rust2::XzReader<Cursor<&[u8]>> {
+    lzma_rust2::XzReader::new_mem_limit(Cursor::new(bytes), false, XZ_MEMORY_LIMIT_KIB)
 }
 
 fn scan_of(want: &mut impl FnMut(&str) -> bool, name: &str) -> Scan {
@@ -1158,5 +1159,69 @@ mod tests {
             .read_to_end(&mut data)
             .expect("a stream ending at the limit");
         assert_eq!(data, [1, 2, 3]);
+    }
+
+    #[test]
+    fn an_xz_archive_asking_for_an_excessive_dictionary_is_not_opened() {
+        use std::io::Write;
+        let tar = tar_with_files(&[("a.log", b"aaaaa")]);
+        let encode = |dict_size: u32| {
+            let mut options = lzma_rust2::XzOptions::with_preset(1);
+            options.lzma_options.dict_size = dict_size;
+            let mut xz = lzma_rust2::XzWriter::new(Vec::new(), options).expect("xz writer");
+            xz.write_all(&tar).expect("xz write");
+            xz.finish().expect("xz")
+        };
+        let normal = encode(1 << 20);
+        assert_eq!(
+            listing(&open(
+                ArchiveKind::TarXz,
+                &normal,
+                &ArchiveLimits::default()
+            )),
+            [("a.log", Some(&b"aaaaa"[..]))]
+        );
+
+        // Rewrite the dictionary property of the LZMA2 filter to 256 MiB and
+        // repair the block header's CRC32.
+        let mut excessive = normal;
+        let header_len = (usize::from(excessive[12]) + 1) * 4;
+        let crc_at = 12 + header_len - 4;
+        let filter = (14..crc_at - 2)
+            .find(|&i| excessive[i] == 0x21 && excessive[i + 1] == 1)
+            .expect("LZMA2 filter");
+        excessive[filter + 2] = 32;
+        let mut crc = u32::MAX;
+        for &byte in &excessive[12..crc_at] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        excessive[crc_at..crc_at + 4].copy_from_slice(&(!crc).to_le_bytes());
+
+        let mut decoder = xz_reader(&excessive);
+        let mut data = Vec::new();
+        let error = decoder
+            .read_to_end(&mut data)
+            .expect_err("dictionary limit");
+        assert!(
+            error.to_string().contains("mem_limit"),
+            "unexpected error: {error}"
+        );
+        assert!(open(ArchiveKind::TarXz, &excessive, &ArchiveLimits::default()).is_empty());
+        assert_eq!(
+            read_named_member(
+                ArchiveKind::TarXz,
+                &excessive,
+                &ArchiveLimits::default(),
+                |name| name == "a.log"
+            ),
+            None
+        );
     }
 }
