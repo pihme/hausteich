@@ -20,6 +20,9 @@ use super::{
 
 const TABLE_NAME: &str = "hausteich";
 
+/// The format a Docling document is delivered as.
+const DOCLING_FORMAT: &str = "application/vnd.docling.document+json";
+
 /// Hausteich's calibrated maximum cosine distance for `potion-multilingual-128M`.
 ///
 /// RAGite's built-in descriptor leaves the cutoff at the model default `1.0`,
@@ -158,6 +161,9 @@ impl SearchCore for RagiteSearchCore {
             format: format.clone(),
             text: document.text.clone(),
         };
+        if format == DOCLING_FORMAT {
+            warn_unknown_docling_schema(document);
+        }
         let chunks = context.prepare(&chunk_context).map_err(map_ragite_error)?;
         let embedder = self.embedder()?;
         let mut prepared_chunks = Vec::with_capacity(chunks.len());
@@ -430,9 +436,34 @@ fn map_ragite_error(err: ragite::Error) -> SearchError {
     }
 }
 
+/// The schema-version warnings a stored Docling document raises for this build
+/// (REQ-50). RAGite cuts Docling documents and knows the schema versions it
+/// reads, so it reads the `version` the document carries and reports an unknown
+/// one as a warning. The document is still cut and stored, and its own JSON
+/// keeps the version, so Hausteich records nothing extra. A text that is not a
+/// Docling document yields no warning here: the cutter reports that error.
+fn docling_schema_warnings(text: &str) -> Vec<String> {
+    ragite::read_docling(text)
+        .map(|document| document.warnings)
+        .unwrap_or_default()
+}
+
+/// Logs one line per delivered Docling document whose schema version this build
+/// does not know. Called from the place that cuts the document, so an item is
+/// warned about once, when it is indexed, and never blocks the delivery.
+fn warn_unknown_docling_schema(document: &IndexDocument) {
+    for warning in docling_schema_warnings(&document.text) {
+        eprintln!(
+            "hausteich: Docling document {:?} from source {}: {warning}",
+            document.title.as_deref().unwrap_or_default(),
+            document.source
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::RagiteSearchCore;
+    use super::{docling_schema_warnings, RagiteSearchCore, DOCLING_FORMAT};
     use crate::search::{IndexDocument, SearchCore, SearchError, SearchFilters, SearchRequest};
     use rusqlite::{params, Connection};
     use serde_json::json;
@@ -507,9 +538,13 @@ mod tests {
     }
 
     fn docling_fixture() -> String {
+        docling_fixture_with_version("1.7.0")
+    }
+
+    fn docling_fixture_with_version(version: &str) -> String {
         json!({
             "schema_name": "DoclingDocument",
-            "version": "1.7.0",
+            "version": version,
             "name": "fixture",
             "body": {
                 "self_ref": "#/body",
@@ -592,6 +627,45 @@ mod tests {
         assert!(matches!(
             core.prepare(&index_document(
                 "application/vnd.docling.document+json",
+                None,
+                "not a Docling document"
+            )),
+            Err(SearchError::InvalidDocument(_))
+        ));
+    }
+
+    // TC-50: the search core accepts any DoclingDocument and warns when its
+    // schema version is one this build does not know. The document still goes
+    // through: the warning never fails the delivery.
+    #[test]
+    fn tc_50_an_unknown_docling_schema_version_warns_and_still_indexes() {
+        let known = docling_fixture_with_version("1.13.0");
+        assert!(
+            docling_schema_warnings(&known).is_empty(),
+            "the newest schema this build reads raises no warning"
+        );
+        assert!(docling_schema_warnings(&docling_fixture()).is_empty());
+
+        let unknown = docling_fixture_with_version("2.0.0");
+        let warnings = docling_schema_warnings(&unknown);
+        assert_eq!(warnings.len(), 1, "one warning per document: {warnings:?}");
+        assert!(
+            warnings[0].contains("unknown Docling schema version 2.0.0"),
+            "the warning names the version: {warnings:?}"
+        );
+
+        let core = RagiteSearchCore::new().expect("RAGite core");
+        let prepared = core
+            .prepare(&index_document(DOCLING_FORMAT, Some("Fixture"), &unknown))
+            .expect("an unknown schema version is not a failure");
+        assert_eq!(prepared.chunks.len(), 3, "the document is still cut");
+
+        // A text that is not a Docling document raises no version warning; the
+        // cutter reports the error.
+        assert!(docling_schema_warnings("not a Docling document").is_empty());
+        assert!(matches!(
+            core.prepare(&index_document(
+                DOCLING_FORMAT,
                 None,
                 "not a Docling document"
             )),
