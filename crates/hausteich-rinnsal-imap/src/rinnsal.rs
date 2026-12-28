@@ -1004,10 +1004,12 @@ impl Rinnsal {
                     .get(&item_id)
                     .filter(|item| item.version == folder_version)
                 {
-                    if same_flags(&flags, &stored_flags(stored_item)) {
-                        unchanged += 1;
-                    } else {
-                        to_patch.push((item_id.clone(), flags));
+                    // An item that carries no `fields.flags` yet is patched even
+                    // when the mailbox has no flags: "not written yet" and "no
+                    // flags" must not look the same on the next sync.
+                    match stored_flags(stored_item) {
+                        Some(stored) if same_flags(&flags, &stored) => unchanged += 1,
+                        _ => to_patch.push((item_id.clone(), flags)),
                     }
                     present.insert(
                         item_id,
@@ -1322,10 +1324,12 @@ impl Rinnsal {
     }
 }
 
-/// The flags Hausteich stores for one item in `fields.flags`, empty when the
-/// entry carries none. Hausteich stores a custom field as it is given, so a
-/// value that is not a list of strings counts as no flags.
-fn stored_flags(item: &ItemSummary) -> Vec<String> {
+/// The flags Hausteich stores for one item in `fields.flags`, or `None` when the
+/// item carries no usable flag list: the key is absent, so the item predates the
+/// field, or its value is not a list of strings. Hausteich stores a custom field
+/// as it is given and does not interpret it, so only a list of strings counts as
+/// flags and anything else is written over.
+fn stored_flags(item: &ItemSummary) -> Option<Vec<String>> {
     item.fields
         .get("flags")
         .and_then(|value| value.as_array())
@@ -1335,7 +1339,6 @@ fn stored_flags(item: &ItemSummary) -> Vec<String> {
                 .filter_map(|value| value.as_str().map(str::to_string))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// Whether two flag lists are the same set: the order and repeats do not

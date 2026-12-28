@@ -15,6 +15,7 @@ use common::{
     DoclingBehavior, MockDocling, MockImapServer, MockMailbox, MockMessage, TestHausteich,
 };
 use hausteich_client::ItemSummary;
+use hausteich_rinnsal_imap::attachment::attachment_id;
 use hausteich_rinnsal_imap::config::{DoclingConfig, MailboxConfig, RinnsalConfig};
 use hausteich_rinnsal_imap::conversion::{
     ConversionKind, ConversionRequest, ConvertedPart, Converter,
@@ -43,10 +44,6 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(&mut output, "{byte:02x}");
     }
     output
-}
-
-fn attachment_id(parent: &str, name: &str) -> String {
-    format!("{parent}~{}", hex(&Sha256::digest(name.as_bytes())))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

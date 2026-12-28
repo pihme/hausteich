@@ -788,7 +788,6 @@ fn parse_item_patch(value: Value) -> Result<ItemPatch, String> {
     };
     let tags = match object.get("tags") {
         None => None,
-        Some(Value::Null) => Some(Vec::new()),
         Some(Value::Array(values)) => Some(
             values
                 .iter()
@@ -804,7 +803,6 @@ fn parse_item_patch(value: Value) -> Result<ItemPatch, String> {
     };
     let fields = match object.get("fields") {
         None => None,
-        Some(Value::Null) => Some(Map::new()),
         Some(Value::Object(fields)) => Some(fields.clone()),
         Some(_) => return Err("fields must be an object".to_string()),
     };
@@ -813,29 +811,27 @@ fn parse_item_patch(value: Value) -> Result<ItemPatch, String> {
         version,
         format,
         text,
-        title: patch_optional_string(&object, "title")?,
-        author: patch_optional_string(&object, "author")?,
-        date: patch_optional_string(&object, "date")?,
-        container: patch_optional_string(&object, "container")?,
+        title: patch_string(&object, "title")?,
+        author: patch_string(&object, "author")?,
+        date: patch_string(&object, "date")?,
+        container: patch_string(&object, "container")?,
         tags,
         privacy,
-        role: patch_optional_string(&object, "role")?,
-        parent: patch_optional_string(&object, "parent")?,
-        locator: patch_optional_string(&object, "locator")?,
+        role: patch_string(&object, "role")?,
+        parent: patch_string(&object, "parent")?,
+        locator: patch_string(&object, "locator")?,
         fields,
     })
 }
 
-/// Distinguishes an absent optional attribute (`None`) from a present `null`
-/// (`Some(None)`), which clears the stored value.
-fn patch_optional_string(
-    object: &Map<String, Value>,
-    key: &str,
-) -> Result<Option<Option<String>>, String> {
+/// An attribute a patch may carry: absent (`None`) keeps the stored value, a
+/// string replaces it, and `null` is refused. A patch never clears an
+/// attribute, so `null` is not a second way to mean "absent" (REQ-119).
+fn patch_string(object: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
     match object.get(key) {
         None => Ok(None),
-        Some(Value::Null) => Ok(Some(None)),
-        Some(Value::String(value)) => Ok(Some(Some(value.clone()))),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(Value::Null) => Err(format!("{key} must be a string, not null")),
         Some(_) => Err(format!("{key} must be a string")),
     }
 }

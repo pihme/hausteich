@@ -85,10 +85,11 @@ pub struct Member {
 ///
 /// Directories and links are omitted and links are not followed. Opening stops
 /// at the member cap and at the summed declared size cap; the member that would
-/// cross either and every member after it are not listed. An archive that cannot
-/// be read yields an empty listing.
+/// cross either and every member after it are not listed. A member that cannot
+/// be read ends the walk and the members listed before it are kept; an archive
+/// that cannot be opened at all yields an empty listing.
 pub fn open(kind: ArchiveKind, bytes: &[u8], limits: &ArchiveLimits) -> Vec<Member> {
-    let members = match kind {
+    match kind {
         ArchiveKind::Zip => open_zip(bytes, limits),
         ArchiveKind::Tar => open_tar(Cursor::new(bytes), limits),
         ArchiveKind::TarGzip => open_tar(flate2::read::GzDecoder::new(Cursor::new(bytes)), limits),
@@ -96,8 +97,7 @@ pub fn open(kind: ArchiveKind, bytes: &[u8], limits: &ArchiveLimits) -> Vec<Memb
         ArchiveKind::TarXz => {
             open_tar(lzma_rust2::XzReader::new(Cursor::new(bytes), false), limits)
         }
-    };
-    members.unwrap_or_default()
+    }
 }
 
 /// A member path as a name: backslashes become slashes and a leading slash is
@@ -144,11 +144,15 @@ impl<'a> Walk<'a> {
     }
 }
 
-fn open_zip(bytes: &[u8], limits: &ArchiveLimits) -> Option<Vec<Member>> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+fn open_zip(bytes: &[u8], limits: &ArchiveLimits) -> Vec<Member> {
+    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes)) else {
+        return Vec::new();
+    };
     let mut walk = Walk::new(limits);
     for index in 0..archive.len() {
-        let mut file = archive.by_index(index).ok()?;
+        let Ok(mut file) = archive.by_index(index) else {
+            break;
+        };
         if file.is_dir() || file.is_symlink() {
             continue;
         }
@@ -162,27 +166,38 @@ fn open_zip(bytes: &[u8], limits: &ArchiveLimits) -> Option<Vec<Member>> {
         }
         let bytes = if walk.wants_bytes(size) {
             let mut data = Vec::new();
-            file.read_to_end(&mut data).ok()?;
+            if file.read_to_end(&mut data).is_err() {
+                break;
+            }
             Some(data)
         } else {
             None
         };
         walk.push(name, size, bytes);
     }
-    Some(walk.finish())
+    walk.finish()
 }
 
-fn open_tar<R: Read>(reader: R, limits: &ArchiveLimits) -> Option<Vec<Member>> {
+fn open_tar<R: Read>(reader: R, limits: &ArchiveLimits) -> Vec<Member> {
     let mut archive = tar::Archive::new(reader);
     let mut walk = Walk::new(limits);
-    for entry in archive.entries().ok()? {
-        let mut entry = entry.ok()?;
+    let Ok(entries) = archive.entries() else {
+        return walk.finish();
+    };
+    for entry in entries {
+        let Ok(mut entry) = entry else {
+            break;
+        };
         let entry_type = entry.header().entry_type();
         if !entry_type.is_file() {
             continue;
         }
-        let size = entry.header().size().ok()?;
-        let path = entry.path().ok()?;
+        let Ok(size) = entry.header().size() else {
+            break;
+        };
+        let Ok(path) = entry.path() else {
+            break;
+        };
         let name = match member_name(&path.to_string_lossy()) {
             Some(name) => name,
             None => continue,
@@ -192,14 +207,16 @@ fn open_tar<R: Read>(reader: R, limits: &ArchiveLimits) -> Option<Vec<Member>> {
         }
         let bytes = if walk.wants_bytes(size) {
             let mut data = Vec::new();
-            entry.read_to_end(&mut data).ok()?;
+            if entry.read_to_end(&mut data).is_err() {
+                break;
+            }
             Some(data)
         } else {
             None
         };
         walk.push(name, size, bytes);
     }
-    Some(walk.finish())
+    walk.finish()
 }
 
 #[cfg(test)]
@@ -294,6 +311,57 @@ mod tests {
             &ArchiveLimits::default(),
         );
         assert!(members.is_empty());
+    }
+
+    /// Yields the archive bytes until `readable` bytes have been read, then
+    /// fails, the way a truncated or damaged archive file does mid-walk.
+    struct FailingReader {
+        data: Vec<u8>,
+        position: usize,
+        readable: usize,
+    }
+
+    impl Read for FailingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.position >= self.readable {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unreadable member",
+                ));
+            }
+            let end = (self.position + buf.len())
+                .min(self.readable)
+                .min(self.data.len());
+            let read = end - self.position;
+            buf[..read].copy_from_slice(&self.data[self.position..end]);
+            self.position = end;
+            Ok(read)
+        }
+    }
+
+    // REQ-110: one unreadable member must not throw away what was already
+    // listed. The walk stops there and the archive is still delivered.
+    #[test]
+    fn an_unreadable_member_keeps_the_members_listed_before_it() {
+        let bytes = tar_with_files(&[
+            ("a.log", b"aaaaa"),
+            ("b.log", b"bbbbb"),
+            ("c.log", b"ccccc"),
+        ]);
+        // Each member is a 512-byte header plus its data padded to 512 bytes, so
+        // "b.log"'s data starts at 1536. Failing inside it leaves "a.log" whole.
+        let reader = FailingReader {
+            data: bytes,
+            position: 0,
+            readable: 1538,
+        };
+        let members = open_tar(reader, &ArchiveLimits::default());
+        assert_eq!(
+            members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["a.log"],
+            "the member listed before the failure is kept and the walk stops"
+        );
+        assert_eq!(members[0].bytes.as_deref(), Some(&b"aaaaa"[..]));
     }
 
     #[test]

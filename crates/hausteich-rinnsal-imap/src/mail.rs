@@ -6,6 +6,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::attachment::{self, AttachmentLimits, FileContext, PlannedItem};
+use crate::hash::{hex, sha256_hex};
 use crate::headers;
 
 /// Error while decoding a mail message.
@@ -154,17 +155,4 @@ pub fn version(folder: &str) -> String {
     hasher.update(b"mail-item-version-v2\0");
     hasher.update(folder.as_bytes());
     format!("v2-{}", hex(&hasher.finalize()))
-}
-
-fn sha256_hex(input: &[u8]) -> String {
-    hex(&Sha256::digest(input))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut output, "{byte:02x}");
-    }
-    output
 }

@@ -606,6 +606,79 @@ async fn tc_34_tc_104_flag_change_patches_fields_flags_without_body_fetch() {
     );
 }
 
+// TC-104, #62 story 5: an item stored without `fields.flags` is patched even
+// when the mailbox reports no flags. "No flag list stored yet" and "stored with
+// no flags" must not look the same, or an item stored before the field existed
+// would never get its empty list written.
+#[tokio::test]
+async fn tc_104_item_without_a_stored_flag_list_is_patched_with_an_empty_list() {
+    let ts = TestHausteich::start().await;
+    let raw = raw_message("NoFlags", "noflags@example.test", "noflags stored body");
+    let mut mail = BTreeMap::new();
+    mail.insert(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![MockMessage::new(1, &[], raw.clone())]),
+    );
+    let imap = MockImapServer::start(mail).await;
+    let source = approved_source(&ts, "Personal").await;
+    let state = state_for(source.clone());
+    let item_id =
+        hausteich_rinnsal_imap::mail::item_id_of(&raw).expect("the message has a Message-ID");
+
+    // The item as an earlier build stored it: the current folder version, but no
+    // `fields.flags` at all.
+    let earlier = hausteich_client::ItemPayload {
+        version: hausteich_rinnsal_imap::mail::version("INBOX"),
+        format: "text/plain".to_string(),
+        text: "noflags stored body\r\n".to_string(),
+        title: Some("NoFlags".to_string()),
+        container: Some("INBOX".to_string()),
+        ..Default::default()
+    };
+    assert!(earlier.fields.is_empty(), "the earlier item has no fields");
+    let put = ts
+        .client
+        .put_item(&source.id, &item_id, &source.token, &earlier)
+        .await
+        .expect("earlier delivery");
+    assert_eq!(put.status, 201, "body: {}", put.text());
+    let before = item_detail(&ts, &source.id, &item_id).await;
+    assert_eq!(
+        before["fields"].get("flags"),
+        None,
+        "the earlier item carries no flag list"
+    );
+
+    let rinnsal = Rinnsal::new(config(
+        &ts,
+        ts.dir.path().join("state.json"),
+        vec![mailbox("Personal", imap.port(), &["INBOX"])],
+    ))
+    .expect("rinnsal");
+    let sync = rinnsal.sync_once(&state).await.expect("flag reconcile");
+    assert_eq!(
+        sync.mailboxes[0].delivered, 0,
+        "the version is unchanged, so nothing is delivered"
+    );
+    assert_eq!(
+        sync.mailboxes[0].patched, 1,
+        "the missing flag list is written even though the mailbox has none"
+    );
+
+    let after = item_detail(&ts, &source.id, &item_id).await;
+    assert_eq!(after["version"], before["version"]);
+    assert_eq!(
+        after["fields"]["flags"],
+        json!([]),
+        "the item now carries an empty flag list"
+    );
+
+    // From here the same folder and the same flags compare equal.
+    let second = rinnsal.sync_once(&state).await.expect("second sync");
+    assert_eq!(second.mailboxes[0].patched, 0);
+    assert_eq!(second.mailboxes[0].unchanged, 1);
+}
+
 // TC-104, TC-119: the mailbox flags are compared with `fields.flags` ignoring
 // order. An equal set sends nothing, so the source's last-item-change marker
 // stays where it was and the stored flag order stays as delivered.
