@@ -1,4 +1,6 @@
 ## 2026-12-28
+* **Relate** [2026-12-28T21:03:39Z]: Linked `retros/2026-12-28-imap-implementation.md` to `history/2026-12-28-imap-implementation.md` (The retro candidates come from the implementation session it links to.). — Linked the retro to its session note.
+* **Creation** [2026-12-28T21:03:37Z]: Documented concept `retros/2026-12-28-imap-implementation.md` (Retro of the IMAP first-cut implementation). — Filed the retro candidates for the IMAP implementation session.
 * **Update** [2026-12-28T20:57:25Z]: Updated concept `history/2026-12-28-imap-implementation.md`. — Fixed the apostrophe in the disk section.
 * **Update** [2026-12-28T20:57:21Z]: Updated concept `history/2026-12-28-imap-implementation.md`. — Added the disk section: what started it, what made it worse, what helped.
 * **Relate** [2026-12-28T20:55:09Z]: Linked `history/2026-12-28-imap-implementation.md` to `history/recording.md` (This note follows the outline in history/recording.).
