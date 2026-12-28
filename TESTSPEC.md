@@ -2,7 +2,7 @@
 
 Status: version 1 draft. The cases in this file are the planned acceptance tests. Cases carry stable IDs (`TC-n`). Tests cite these IDs in the test name or a comment. A test may cite more than one case. New cases get the next free number. Removed numbers are not reused.
 
-Each case checks the requirement in its heading. Headings follow [SPEC-formal.md](SPEC-formal.md). Terms are in [GLOSSARY.md](GLOSSARY.md). This file does not add requirements. The case IDs are TC-1 through TC-118.
+Each case checks the requirement in its heading. Headings follow [SPEC-formal.md](SPEC-formal.md). Terms are in [GLOSSARY.md](GLOSSARY.md). This file does not add requirements. The case IDs are TC-1 through TC-119.
 
 Cases for later-cut requirements (`REQ-37` through `REQ-58`, `REQ-99` through `REQ-100`, and `REQ-101` through `REQ-118`) are reserved for those cuts and are not part of the first-cut acceptance.
 
@@ -154,11 +154,11 @@ Unless a case says otherwise:
 
 ## REQ-34
 
-- **TC-34** An IMAP item id stays stable across folder moves; its version changes when flags or folder change.
+- **TC-34** An IMAP item id stays stable across folder moves; its version changes when the folder changes and stays the same when only the flags change.
 
 ## REQ-35
 
-- **TC-35** IMAP items use the HTML part as `text/html` when present and the plain part as `text/plain` otherwise; quoted replies and signatures stay unchanged; title, author, date, container, message-id locator, flags and custom fields are delivered.
+- **TC-35** IMAP items use the HTML part as `text/html` when present and the plain part as `text/plain` otherwise; quoted replies and signatures stay unchanged; title, author, date, container, message-id locator and custom fields are delivered, with the IMAP flags in `fields.flags` and not in tags.
 
 ## REQ-36
 
@@ -438,7 +438,7 @@ Unless a case says otherwise:
 
 ## REQ-105
 
-- **TC-105** Attachment items are reconciled against their parent's current attachments; a disappeared attachment is deleted; a flag or folder change that leaves the bytes the same leaves the attachment items in place. (Later cut.)
+- **TC-105** Attachment items are reconciled against their parent's current attachments; a disappeared attachment is deleted; a folder change that leaves the bytes the same leaves the attachment items in place, and a flag change updates `fields.flags` without moving those items. (Later cut.)
 
 ## REQ-106
 
@@ -491,3 +491,7 @@ Unless a case says otherwise:
 ## REQ-118
 
 - **TC-118** An archive file attached to a mail can be fetched as itself, and a log, PDF or picture one level inside it is found by the attachment rules. (Later cut.)
+
+## REQ-119
+
+- **TC-119** `PUT /v1/sources/{source}/items/{id}/flags` replaces `fields.flags` and leaves the version, the text and the chunks unchanged; an unknown item answers `404`.

@@ -95,11 +95,13 @@ REST over HTTPS (TLS), JSON bodies, paths under `/v1`.
 
 **REQ-14** `parent` is stored on the child item. The children of an item are the items whose `parent` is its external id; no separate `children` field is sent or stored.
 
-**REQ-15** `fields` is an object of custom fields for the Rinnsal kind. Its keys and values are defined by that Rinnsal; Hausteich stores and returns them and does not interpret them. For the IMAP Rinnsal, `fields` holds `recipients`, `thread` and `attachments`.
+**REQ-15** `fields` is an object of custom fields for the Rinnsal kind. Its keys and values are defined by that Rinnsal; Hausteich stores and returns them and does not interpret them. For the IMAP Rinnsal, `fields` holds `recipients`, `thread`, `attachments` and `flags`.
 
 **REQ-16** `format` is one Hausteich can cut: `text/plain`, `text/markdown`, `text/html`, and `application/vnd.docling.document+json` for documents converted with Docling.
 
 **REQ-17** This one call is the update mechanism. Same `version` as stored: nothing happens, answer `200`. New external id: `201`. Known external id with a new `version`: the stored text, all item fields (common and custom) and chunks are replaced as a whole, `200`. When and how often a Rinnsal looks for changes is its own business.
+
+**REQ-119** IMAP flags are not part of an item's version. `PUT /v1/sources/{source}/items/{id}/flags` with `{"flags": ["\\Seen"]}` replaces `fields.flags` and leaves the version, the text and the chunks as they are. An unknown item answers `404`. The value is an array of strings. Hausteich stores them and does not interpret them.
 
 **REQ-18** The call returns when the item is searchable. There is no queue in the first cut.
 
@@ -147,9 +149,9 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 
 **REQ-33** One source per mailbox. A single IMAP Rinnsal process may register several mailboxes as several sources. Reads only; it never changes, moves or deletes a message.
 
-**REQ-34** Item id: stable across folder moves. Version: changes when the message's flags or folder change.
+**REQ-34** Item id: stable across folder moves. Version: changes when the folder changes. IMAP flags do not change it.
 
-**REQ-35** Text: the HTML part as `text/html` when present, otherwise the plain-text part as `text/plain`; quoted replies and signatures are kept unchanged. Title: the subject. Author: from the headers, date: from the headers, container: the folder, locator: the message id, tags: the flags. Custom fields: `recipients` from the headers, `thread` from the reference headers, and `attachments`.
+**REQ-35** Text: the HTML part as `text/html` when present, otherwise the plain-text part as `text/plain`; quoted replies and signatures are kept unchanged. Title: the subject. Author: from the headers, date: from the headers, container: the folder, locator: the message id. Custom fields: `recipients` from the headers, `thread` from the reference headers, `attachments`, and `flags` (the IMAP flags). Tags are not the flags.
 
 **REQ-36** The parts `mail-parser` lists as attachments are the attachment set. The part chosen as the message body is not one of them. Every attachment is listed in `fields.attachments` with its name, media type and size. The first cut delivers no attachment items.
 
@@ -167,9 +169,9 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 
 **REQ-103** A file or picture attachment item has no `fields`. Its title is the manifest name. Its author, date, container, tags and privacy are copied from the message the part belongs to. For a part taken from a forwarded message, author and date come from that forwarded message when it has them, and otherwise from the mailbox message; container, tags and privacy come from the mailbox message. The forwarded subject is not copied onto a file or picture.
 
-**REQ-104** The version of an attachment item is the SHA-256 of its decoded bytes. The same version stays in place, and Docling and OCR are not called again for it. Changed bytes are delivered again under the same id. A part that has no item yet is tried again the next time the message body is read, including a child whose parent's bytes are unchanged. A sync that sees the same folder and flags does not fetch the body. The original of an attachment item is that part's decoded bytes and media type. A part larger than 50 MB stays in the list and is not sent to Docling or OCR.
+**REQ-104** The version of an attachment item is the SHA-256 of its decoded bytes. The same version stays in place, and Docling and OCR are not called again for it. Changed bytes are delivered again under the same id. A part that has no item yet is tried again the next time the message body is read, including a child whose parent's bytes are unchanged. A sync that sees the same folder does not fetch the body. A flag change writes `fields.flags` and does not fetch the body. The original of an attachment item is that part's decoded bytes and media type. A part larger than 50 MB stays in the list and is not sent to Docling or OCR.
 
-**REQ-105** The Rinnsal recomputes attachment ids from the mailbox. Message items are reconciled against the mailbox. Attachment items are reconciled against the attachments of their parent. An attachment that disappeared is deleted. A folder or flag change that leaves the part bytes the same updates the message and leaves its attachment items in place.
+**REQ-105** The Rinnsal recomputes attachment ids from the mailbox. Message items are reconciled against the mailbox. Attachment items are reconciled against the attachments of their parent. An attachment that disappeared is deleted. A folder change that leaves the part bytes the same updates the message and leaves its attachment items in place. A flag change updates `fields.flags` and leaves the message and its attachment items in place.
 
 **REQ-106** A listed part becomes an attachment item as follows. `text/plain`, `text/markdown` and `text/html` keep that type. Any other `text/*` part is delivered as `text/plain`. A text part with no characters stays in the list. `application/pdf` and an office document type (Word, Excel, PowerPoint, OpenDocument, RTF) are sent to Docling and delivered only when Docling returns a document. A picture (`image/*`) is delivered only when OCR recognises at least 15 words, as `text/plain`. There is no deduplication across messages. Every other part stays in the list and is not sent to Docling.
 
