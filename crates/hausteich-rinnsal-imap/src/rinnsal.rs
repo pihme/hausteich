@@ -1357,6 +1357,19 @@ fn has_stored_ancestor_in(
     false
 }
 
+/// The folders a mailbox reads: the configured list, or every selectable
+/// mailbox from `LIST` when no folders are configured.
+async fn configured_folders(
+    session: &mut ImapSession,
+    mailbox: &MailboxConfig,
+) -> Result<Vec<String>, ImapError> {
+    if mailbox.folders.is_empty() {
+        session.list_folders().await
+    } else {
+        Ok(mailbox.folders.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1478,18 +1491,5 @@ mod tests {
             .expect("a refusal is not a delivery error");
         assert!(!delivered);
         assert_eq!(converter.calls.load(Ordering::SeqCst), 1);
-    }
-}
-
-/// The folders a mailbox reads: the configured list, or every selectable
-/// mailbox from `LIST` when no folders are configured.
-async fn configured_folders(
-    session: &mut ImapSession,
-    mailbox: &MailboxConfig,
-) -> Result<Vec<String>, ImapError> {
-    if mailbox.folders.is_empty() {
-        session.list_folders().await
-    } else {
-        Ok(mailbox.folders.clone())
     }
 }
