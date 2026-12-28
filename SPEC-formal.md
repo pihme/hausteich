@@ -36,6 +36,10 @@ paperless-ngx   ──> Rinnsal for paperless ─┘
 | Privacy level | A label on an item, either `default` or `sensitive`; the default is `default`. Stored and returned; nothing acts on it yet. |
 | Title context | The item's title carried as the outermost heading-path entry of every chunk. |
 | Custom fields | Fields specific to a Rinnsal kind, sent in the item's `fields` object. Hausteich stores and returns them; it does not interpret them. |
+| Attachment | One listed part of an item: a name, a media type, a size and the external id an attachment item would have. |
+| Attachment item | An item delivered for an attachment. It carries `role: attachment` and a parent. |
+| Forwarded message | An attachment item whose original is a nested mail (`message/rfc822` or `message/global`). |
+| Archive file | An attached zip or tar, delivered as an attachment item and opened one level deep. The word archive alone remains the paperless-ngx source. |
 
 ## 3. Intake: Rinnsal to Hausteich
 
@@ -75,19 +79,19 @@ REST over HTTPS (TLS), JSON bodies, paths under `/v1`.
   "tags": ["labels the source has for the item"],
   "privacy": "a label for this item",
   "role": "attachment",
-  "parent": "the external id of the item this one belongs to: for an attachment, the mail it came with",
+  "parent": "the external id of the item this one belongs to: the message, forwarded message or archive file",
   "locator": "a URL or path that lets this Rinnsal find the original again",
   "fields": {
     "recipients": ["…"],
     "thread": "an id shared by items that belong together",
-    "attachments": [{"name": "offer.pdf", "media_type": "application/pdf", "size": 48211}]
+    "attachments": [{"name": "offer.pdf", "media_type": "application/pdf", "size": 48211, "id": "the attachment item's external id"}]
   }
 }
 ```
 
 **REQ-12** `id` is the external id. The Rinnsal makes it up, and it stays the same for the life of the item, so that a later delivery of the same item replaces the earlier one. For mail it has to survive a move between folders.
 
-**REQ-13** `version`, `format` and `text` are required. Everything else is optional, with one exception: an item that is a mail attachment carries `"role": "attachment"` and must carry `parent`. Hausteich refuses an attachment without `parent`, or with a `parent` it does not hold, with `422`. A Rinnsal therefore delivers the message before its attachments.
+**REQ-13** `version`, `format` and `text` are required. Everything else is optional, with one exception: an attachment item carries `"role": "attachment"` and must carry `parent`. Hausteich refuses an attachment item without `parent`, or with a `parent` it does not hold, with `422`. A Rinnsal therefore delivers a message before its attachment items, and a forwarded message or archive file before its own children.
 
 **REQ-14** `parent` is stored on the child item. The children of an item are the items whose `parent` is its external id; no separate `children` field is sent or stored.
 
@@ -109,7 +113,7 @@ REST over HTTPS (TLS), JSON bodies, paths under `/v1`.
 
 ### 3.3 Remove an item
 
-**REQ-23** `DELETE /v1/sources/{source}/items/{id}` removes the item and its chunks. Removing an unknown id answers `204` as well. Removing an item removes the items that name it as `parent`.
+**REQ-23** `DELETE /v1/sources/{source}/items/{id}` removes the item and its chunks. Removing an unknown id answers `204` as well. Removing an item removes every descendant: the items that name it as `parent`, and the items that name those as `parent`, to any depth.
 
 ### 3.4 What does the pond have?
 
@@ -145,17 +149,39 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 
 **REQ-34** Item id: stable across folder moves. Version: changes when the message's flags or folder change.
 
-**REQ-35** Text: the HTML part as `text/html` when present, otherwise the plain-text part as `text/plain`; quoted replies and signatures are kept unchanged. Title: the subject. Author: from the headers, date: from the headers, container: the folder, locator: the message id, tags: the flags. Custom fields: `recipients` from the headers, `thread` from the reference headers, `attachments` with name, type and size.
+**REQ-35** Text: the HTML part as `text/html` when present, otherwise the plain-text part as `text/plain`; quoted replies and signatures are kept unchanged. Title: the subject. Author: from the headers, date: from the headers, container: the folder, locator: the message id, tags: the flags. Custom fields: `recipients` from the headers, `thread` from the reference headers, and `attachments`.
 
-**REQ-36** Every attachment is listed in `fields.attachments`. Once the Docling conversion process and OCR process are in place (4.4, 4.5), supported attachments are also delivered as items of their own by default; each carries `role: "attachment"` and names the message as `parent` (3.2).
+**REQ-36** The parts `mail-parser` lists as attachments are the attachment set. The part chosen as the message body is not one of them. Every attachment is listed in `fields.attachments` with its name, media type and size. The first cut delivers no attachment items.
 
-**REQ-37** A PDF or office file attachment is delivered when Docling conversion succeeds (4.4); a text file is delivered as it is.
+**REQ-37** A PDF or office file attachment is delivered when Docling conversion succeeds (4.4, REQ-113). A text attachment is delivered in a format Hausteich cuts (REQ-106).
 
-**REQ-38** A picture, attached or embedded, is delivered only when OCR recognises at least 15 words of text (4.5). The 15-word rule is the only relevance rule in the first cut; a more sophisticated classifier is future work.
+**REQ-38** A picture, attached or embedded, is delivered only when OCR recognises at least 15 words of text (4.5, REQ-115). The 15-word rule is the only relevance rule; a more sophisticated classifier is future work.
 
-**REQ-39** Any other attachment stays in `fields.attachments` only. It may become supported later.
+**REQ-39** Any other attachment stays in `fields.attachments` only and is not sent to Docling.
 
 **REQ-40** A picture the message only links to is never loaded.
+
+**REQ-101** Once Docling and OCR are in place, an attachment item carries `role: attachment` and names its parent: the mailbox message, the forwarded message, or the archive file it belongs to.
+
+**REQ-102** Each attachment list entry has `name`, `media_type`, `size` and `id`. The name is the filename, otherwise the Content-Id, otherwise `attachment-N`. A second sibling with the same name gets `-2`, then `-3`, in MIME order for a message and in archive order for an archive file. The `id` is the parent's external id, then `~`, then the lowercase hex SHA-256 of the disambiguated name. It is written when the parent is delivered. A missing item means the attachment stayed in the list only. The parent is not written again after conversion.
+
+**REQ-103** A file or picture attachment item has no `fields`. Its title is the manifest name. Its author, date, container, tags and privacy are copied from the message the part belongs to. For a part taken from a forwarded message, author and date come from that forwarded message when it has them, and otherwise from the mailbox message; container, tags and privacy come from the mailbox message. The forwarded subject is not copied onto a file or picture.
+
+**REQ-104** The version of an attachment item is the SHA-256 of its decoded bytes. The same version stays in place, and Docling and OCR are not called again for it. Changed bytes are delivered again under the same id. A part that has no item yet is tried again the next time the message body is read, including a child whose parent's bytes are unchanged. A sync that sees the same folder and flags does not fetch the body. The original of an attachment item is that part's decoded bytes and media type. A part larger than 50 MB stays in the list and is not sent to Docling or OCR.
+
+**REQ-105** The Rinnsal recomputes attachment ids from the mailbox. Message items are reconciled against the mailbox. Attachment items are reconciled against the attachments of their parent. An attachment that disappeared is deleted. A folder or flag change that leaves the part bytes the same updates the message and leaves its attachment items in place.
+
+**REQ-106** A listed part becomes an attachment item as follows. `text/plain`, `text/markdown` and `text/html` keep that type. Any other `text/*` part is delivered as `text/plain`. A text part with no characters stays in the list. `application/pdf` and an office document type (Word, Excel, PowerPoint, OpenDocument, RTF) are sent to Docling and delivered only when Docling returns a document. A picture (`image/*`) is delivered only when OCR recognises at least 15 words, as `text/plain`. There is no deduplication across messages. Every other part stays in the list and is not sent to Docling.
+
+**REQ-107** A `message/rfc822` or `message/global` part is delivered as an attachment item even when its body is empty. Its parent is the message item that carried it. Its text is chosen like a mailbox message, and is empty when the nested message has no body. Its title is the forwarded subject, or the wrapper's list name when there is no subject. Author and date come from its own headers. It carries `recipients`, `thread` and `attachments` from the nested message. Its original is the nested-message part. Its attachments are its children. The walk stops where the parser stops: nesting depth 64, 10,000 parts, or 3 transfer-encoded nested messages. A wrapper the parser did not open is not delivered. It is one list entry and is not walked, and the parts inside it are not items.
+
+**REQ-108** An archive file is a zip, a tar, or a tar compressed with gzip, bzip2 or xz, recognized by a case-insensitive filename suffix: `.zip`, `.tar`, `.tgz`, `.tar.gz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, `.txz`. A lone `.gz` is not an archive file. 7z and rar are not opened. It is an attachment item whose parent is the message it was attached to. Its original is the file bytes and the part's media type. Its text is `text/plain`, one member path per line, in archive order. It carries `fields.attachments` for those members and no other custom fields. Author, date, container, tags and privacy are copied the same way as for any other attachment of that message. A delivered member's parent is the archive file, and the member copies the archive file's author, date, container, tags and privacy.
+
+**REQ-109** Only one level of an archive file is opened. A `.tar.gz` is one archive file. A member that is itself an archive file is listed and is not opened and not delivered. A mail file inside an archive file is not walked. A member's name is its path, with `\` stored as `/` and a leading `/` dropped. Directory entries and links are omitted, links are not followed, and the name is never used as a filesystem path.
+
+**REQ-110** A member is typed by its filename extension, compared case-insensitively. `.txt`, `.log`, `.csv`, `.json` and `.xml` are `text/plain`. `.md` is `text/markdown`. `.html` and `.htm` are `text/html`. A name with no extension is `text/plain` when the bytes contain no NUL byte, and stays listed otherwise. Text members are decoded as UTF-8, with the Unicode replacement character where the bytes are not UTF-8. A text member with no characters stays listed. `.pdf`, `.doc`, `.docx`, `.xls`, `.xlsx`, `.ppt`, `.pptx`, `.odt`, `.ods`, `.odp` and `.rtf` go to Docling. `.png`, `.jpg`, `.jpeg`, `.gif`, `.tif`, `.tiff`, `.webp` and `.bmp` go through the 15-word rule. Every other member stays listed. Opening stops after 1000 file members, or when the next member's declared size would make the sum exceed 200 MB; that member and every member after it are not listed. Above 50 MB, the archive file or the member stays listed and is not opened and not delivered. An archive file that cannot be read, including an encrypted one, is still delivered, with an empty listing.
+
+**REQ-111** Attachment items, forwarded messages and archive files belong to the mail source. A search filtered with kind `mail` returns them together with messages. No role filter is added.
 
 ### 4.2 Folders on a computer (later cut, outline)
 
@@ -181,11 +207,17 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 
 ### 4.4 Docling conversion process (later cut, outline)
 
-**REQ-50** Docling conversion is a separate process, not part of a Rinnsal or Hausteich: it runs on the home server, takes a document and returns a Docling document. It is pinned to docling-serve v1.43.0. The search core accepts any `DoclingDocument`, records its schema version, and warns on an unknown version.
+**REQ-50** Docling conversion is a separate process, not part of a Rinnsal or Hausteich: it runs on the home server, takes a document and returns a Docling document. It is pinned to docling-serve v1.43.0, the CPU image. The search core accepts any `DoclingDocument`, records its schema version, and warns on an unknown version.
 
-**REQ-51** A Rinnsal sends a PDF or office file there and delivers the result with the format `application/vnd.docling.document+json`. Text files are delivered as they are. Pictures go to the OCR process (4.5).
+**REQ-51** A Rinnsal sends a PDF or office file there and delivers the result with the format `application/vnd.docling.document+json` (REQ-113). Text files are delivered as they are and are not sent there. Pictures go to the OCR process (4.5, REQ-115).
 
-**REQ-52** If the process is not reachable, the Rinnsal skips those files and delivers them on a later run.
+**REQ-52** If the process is not reachable, returns an error, or does not finish within its budget (REQ-114), the Rinnsal leaves that part in the list. It tries again the next time it reads the message body and the part has no item yet (REQ-104).
+
+**REQ-112** The Rinnsal submits one file to `POST /v1/convert/file/async` and polls until the task finishes. The home server sets `DOCLING_SERVE_API_KEY`. The Rinnsal sends it as `X-Api-Key`, keeps it with its source credentials, and never logs it. Hausteich never sees it. Remote services stay disabled, and callbacks stay disabled.
+
+**REQ-113** A PDF or office file is requested with `to_formats=json`, `image_export_mode=placeholder`, `include_images=false`, `do_ocr=true`, `force_ocr=false`, `ocr_preset=auto`, `ocr_lang` of `en`, `de`, `es` and `pt`, `pipeline=standard`, `do_pdf_heading_hierarchy=true` and `table_mode=accurate`. Picture description, picture classification, chart extraction, formula enrichment and Docling's own chunker stay off. The PDF backend stays the server default. The delivered text is `document.json_content` when `status` is `success`. Any other status is a failure.
+
+**REQ-114** The Rinnsal sets `document_timeout` for that call and stops waiting at the same moment. The budget is 30 seconds per page, at least 1 minute, and at most 20 minutes. A PDF contributes the `/Count` of its page tree, read without rendering. The Rinnsal does not look inside pages for embedded images. An image contributes one page. PowerPoint and ODP contribute one page per slide, counted from the slides in the file. Word, ODT and RTF contribute the page count stored in the file. A spreadsheet contributes one page per 500 used rows, and at least one page for each non-empty sheet. When a count or used range cannot be read, or a stored page count is missing or zero, the budget is the 20-minute ceiling.
 
 **REQ-53** The archive's documents do not need Docling conversion: paperless-ngx has their text already.
 
@@ -193,11 +225,13 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 
 **REQ-54** No picture data goes into the pond. A Docling document can carry its pictures as embedded data. A Rinnsal removes them before it delivers the document. The Docling conversion process may also drop pictures it finds in a PDF. The pond holds text only.
 
-**REQ-55** OCR is a separate process, not part of a Rinnsal or Hausteich. A Rinnsal sends pictures to it and receives the recognised text. The Docling conversion process uses it for scanned pages and pictures inside documents. The first implementation uses docling-serve's OCR, configured for English, German, Spanish and Portuguese.
+**REQ-55** OCR is a separate process, not part of a Rinnsal or Hausteich. A Rinnsal sends pictures to it and receives the recognised text. The Docling conversion process uses it for scanned pages and pictures inside documents. The first implementation uses the same docling-serve call as REQ-112, with `to_formats=text` and the same OCR settings (REQ-115).
 
 **REQ-56** Text in a picture inside a document is read by OCR and is part of that document's text. The original of the document, with its pictures, is fetched through the Rinnsal as for any item (3.5).
 
-**REQ-57** A picture by itself is a picture file in a folder, or a picture attached to or embedded in a mail. The Rinnsal sends it to the OCR process. If OCR recognises at least 15 words of text, it becomes an item of its own: its text is what was read, its `parent` is the mail it came with (required for every mail attachment, 3.2), and its original is the picture, which the Rinnsal hands out like any other original. A picture below that threshold is not delivered.
+**REQ-57** A picture by itself is a picture file in a folder, or a picture attached to or embedded in a mail, a forwarded message or an archive file. The Rinnsal sends it to the OCR process. If OCR recognises at least 15 words of text, it becomes an item of its own: its text is what was read, its `parent` is the item it belongs to (REQ-101), and its original is the picture. A picture below that threshold is not delivered. An OCR error leaves the picture in the list (REQ-52).
+
+**REQ-115** A picture on its own uses the same async call as REQ-112 with `to_formats=text` and the same OCR settings. The 15-word count is on `text_content`. That Docling document is not stored. Its budget is the one-page budget (REQ-114).
 
 **REQ-58** A Rinnsal uses the pictures a message or file contains. It never loads a picture from an address a mail links to.
 
@@ -235,7 +269,7 @@ How an AI uses the pond:
 }
 ```
 
-**REQ-64** `POST /v1/search` takes a query, filters and a limit. The filters are `sources`, `kinds`, `author`, `after`, `before` and `container`. All six narrow candidates before ranking. `sources`, `kinds`, `author` and `container` use equality or `IN`; `after` is inclusive and `before` exclusive, both ISO-8601 UTC dates.
+**REQ-64** `POST /v1/search` takes a query, filters and a limit. The filters are `sources`, `kinds`, `author`, `after`, `before` and `container`. All six narrow candidates before ranking. `sources`, `kinds`, `author` and `container` use equality or `IN`; `after` is inclusive and `before` exclusive, both ISO-8601 UTC dates. `kinds` is the source kind, so `mail` includes a mailbox's messages, forwarded messages, archive files and other attachment items.
 
 **REQ-65** The answer is a list of hits, best first. A search returns one hit per item, with up to three best passages ordered by score; the item score is its best chunk score. Thread grouping is not done in the first cut. Hausteich uses RAGite's grouped document-level search surface for this answer. Each hit has the chunk text, a score, and the item it belongs to with all its metadata fields, common and custom: source, id, version, format, title, author, date, container, tags, privacy, role, parent, locator and custom fields.
 
@@ -331,3 +365,9 @@ For the first cut:
 **REQ-99** Once the Docling conversion process and OCR process are in place, a PDF or office file in a listed folder is found by its content, and no picture data is in the pond.
 
 **REQ-100** Once the Docling conversion process and OCR process are in place, a picture with at least 15 words of recognised text, in a folder or in a mail, is found by words that are on it, and the picture comes back as the original.
+
+**REQ-116** Once Docling and OCR are in place, a text attachment, a converted PDF or office attachment, and a picture attachment with at least 15 words are found by their content, and the original that comes back is that part.
+
+**REQ-117** Once Docling and OCR are in place, a forwarded message is found by its own text, and an attachment inside it is found the same way with the forwarded message as parent.
+
+**REQ-118** Once Docling and OCR are in place, an archive file attached to a mail can be fetched as itself, and a log, PDF or picture inside it, one level deep, is found by the same attachment rules.

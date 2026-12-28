@@ -58,7 +58,7 @@ _Avoid_: child
 An **Attachment item** whose **Original** is a nested mail. Its parent is the message that carried it, and its attachments are its children.
 
 **Archive file**:
-An attached zip or tar, delivered as an **Attachment item** and opened one level deep.
+An attached zip or tar delivered as an **Attachment item**.
 _Avoid_: archive
 
 **Docling conversion process**:

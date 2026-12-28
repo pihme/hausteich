@@ -2,9 +2,9 @@
 
 Status: version 1 draft. The cases in this file are the planned acceptance tests. Cases carry stable IDs (`TC-n`). Tests cite these IDs in the test name or a comment. A test may cite more than one case. New cases get the next free number. Removed numbers are not reused.
 
-Each case checks the requirement in its heading. Headings follow [SPEC-formal.md](SPEC-formal.md). Terms are in [GLOSSARY.md](GLOSSARY.md). This file does not add requirements. The case IDs are TC-1 through TC-100.
+Each case checks the requirement in its heading. Headings follow [SPEC-formal.md](SPEC-formal.md). Terms are in [GLOSSARY.md](GLOSSARY.md). This file does not add requirements. The case IDs are TC-1 through TC-118.
 
-Cases for later-cut requirements (`REQ-37` through `REQ-58`, and `REQ-99` through `REQ-100`) are reserved for those cuts and are not part of the first-cut acceptance.
+Cases for later-cut requirements (`REQ-37` through `REQ-58`, `REQ-99` through `REQ-100`, and `REQ-101` through `REQ-118`) are reserved for those cuts and are not part of the first-cut acceptance.
 
 The mapping from the RAGite requirements RAGITE-1 through RAGITE-19 to Hausteich tests and RAGite contract tests is in [RAGITE.md](RAGITE.md#test-coverage).
 
@@ -110,7 +110,7 @@ Unless a case says otherwise:
 
 ## REQ-23
 
-- **TC-23** Deleting an item removes it and its chunks; deleting an unknown id returns `204`; deleting a parent removes the items that name it as `parent`.
+- **TC-23** Deleting an item removes it and its chunks; deleting an unknown id returns `204`; deleting a parent removes every descendant that names it through `parent`, to any depth.
 
 ## REQ-24
 
@@ -162,11 +162,11 @@ Unless a case says otherwise:
 
 ## REQ-36
 
-- **TC-36** Every attachment is listed in `fields.attachments`; supported attachments become child items when Docling and OCR exist, with `role: attachment` and the message as `parent`.
+- **TC-36** The parts `mail-parser` lists as attachments, and not the chosen body, are listed in `fields.attachments` with name, media type and size. The first cut delivers no attachment items.
 
 ## REQ-37
 
-- **TC-37** A PDF or office attachment is delivered as an item when Docling conversion succeeds; a text attachment is delivered as it is. (Later cut.)
+- **TC-37** A PDF or office attachment is delivered as an item when Docling conversion succeeds; a text attachment is delivered in a format Hausteich cuts. (Later cut.)
 
 ## REQ-38
 
@@ -174,7 +174,7 @@ Unless a case says otherwise:
 
 ## REQ-39
 
-- **TC-39** An unsupported attachment stays in `fields.attachments` only. (Later cut.)
+- **TC-39** An unsupported attachment stays in `fields.attachments` only and is not sent to Docling. (Later cut.)
 
 ## REQ-40
 
@@ -226,7 +226,7 @@ Unless a case says otherwise:
 
 ## REQ-52
 
-- **TC-52** If Docling conversion is unreachable, the Rinnsal skips those files and delivers them on a later run. (Later cut.)
+- **TC-52** If Docling conversion is unreachable, returns an error, or exceeds its budget, the part stays in the list and is tried again the next time the message body is read and the part has no item yet. (Later cut.)
 
 ## REQ-53
 
@@ -238,7 +238,7 @@ Unless a case says otherwise:
 
 ## REQ-55
 
-- **TC-55** OCR runs in a separate process using docling-serve OCR configured for English, German, Spanish and Portuguese. (Later cut.)
+- **TC-55** OCR runs in a separate process using the docling-serve call with `to_formats=text` and the same OCR settings as document conversion. (Later cut.)
 
 ## REQ-56
 
@@ -246,7 +246,7 @@ Unless a case says otherwise:
 
 ## REQ-57
 
-- **TC-57** A standalone picture becomes an item when OCR recognises at least 15 words, with the mail as `parent` and the picture as original; below the threshold it is not delivered. (Later cut.)
+- **TC-57** A standalone picture becomes an item when OCR recognises at least 15 words, with the item it belongs to as `parent` and the picture as original; below the threshold, or on an OCR error, it is not delivered. (Later cut.)
 
 ## REQ-58
 
@@ -274,7 +274,7 @@ Unless a case says otherwise:
 
 ## REQ-64
 
-- **TC-64** `POST /v1/search` takes query, filters and limit; all six filters narrow candidates before ranking; equality/`IN` and inclusive/exclusive ISO-8601 UTC dates behave as specified.
+- **TC-64** `POST /v1/search` takes query, filters and limit; all six filters narrow candidates before ranking; equality/`IN` and inclusive/exclusive ISO-8601 UTC dates behave as specified. Kind `mail` includes messages and attachment items of a mail source.
 
 ## REQ-65
 
@@ -419,3 +419,75 @@ Unless a case says otherwise:
 ## REQ-100
 
 - **TC-100** With Docling conversion and OCR in place, a picture with at least 15 words of recognised text in a folder or mail is found by its words and comes back as the original. (Later cut.)
+
+## REQ-101
+
+- **TC-101** An attachment item carries `role: attachment` and names the mailbox message, forwarded message or archive file it belongs to. (Later cut.)
+
+## REQ-102
+
+- **TC-102** An attachment list entry has name, media type, size and id; the id is the parent id, `~`, and the hash of the disambiguated name; a missing item means the part stayed in the list. (Later cut.)
+
+## REQ-103
+
+- **TC-103** A file or picture attachment item has no custom fields; its title is the manifest name; author, date, container, tags and privacy are copied as specified, and the forwarded subject is not copied onto the file. (Later cut.)
+
+## REQ-104
+
+- **TC-104** An attachment item's version is the hash of its decoded bytes; the same version skips conversion; changed bytes are delivered again under the same id; a part with no item is retried on the next body read; a part over 50 MB stays in the list; the original is the part's bytes and media type. (Later cut.)
+
+## REQ-105
+
+- **TC-105** Attachment items are reconciled against their parent's current attachments; a disappeared attachment is deleted; a flag or folder change that leaves the bytes the same leaves the attachment items in place. (Later cut.)
+
+## REQ-106
+
+- **TC-106** Text attachments keep or become a cuttable text type; an empty text part stays listed; PDF and office parts are delivered only when Docling returns a document; pictures need 15 words; every other part stays listed and is not sent to Docling. (Later cut.)
+
+## REQ-107
+
+- **TC-107** A forwarded message is an attachment item even with an empty body; its parent is the message that carried it; its text, title, author, date and custom fields come from the nested message; its attachments are its children; an unopened wrapper is not delivered and is not walked. (Later cut.)
+
+## REQ-108
+
+- **TC-108** A zip or tar attachment, including a compressed tar, is an archive-file item whose text lists member paths; it copies the carrying message's author, date, container, tags and privacy; a delivered member's parent is the archive file; a lone `.gz`, 7z and rar are not opened. (Later cut.)
+
+## REQ-109
+
+- **TC-109** An archive file is opened one level deep; a nested archive and a mail file inside it stay listed; member paths are names, and directories and links are omitted. (Later cut.)
+
+## REQ-110
+
+- **TC-110** Archive members are typed by extension, including extensionless text without a NUL byte; opening stops at 1000 file members or 200 MB; a part over 50 MB stays listed and is not opened; an unreadable archive file is still delivered with an empty listing. (Later cut.)
+
+## REQ-111
+
+- **TC-111** A search filtered by kind `mail` returns messages, forwarded messages, archive files and other attachment items, with role and parent on each hit. (Later cut.)
+
+## REQ-112
+
+- **TC-112** The Rinnsal submits one file to the async Docling file endpoint and sends the API key; remote services and callbacks stay disabled; the key is not logged and Hausteich never sees it. (Later cut.)
+
+## REQ-113
+
+- **TC-113** A PDF or office conversion requests JSON, placeholder images, OCR in `auto` for English, German, Spanish and Portuguese, the standard pipeline, heading levels and accurate tables; only `status: success` delivers `json_content`. (Later cut.)
+
+## REQ-114
+
+- **TC-114** The Docling wait is 30 seconds per page, at least 1 minute and at most 20 minutes, counted from PDF pages, slides, stored Word pages or 500 spreadsheet rows, and the ceiling when the count cannot be read. PDF pages are not inspected for embedded images. (Later cut.)
+
+## REQ-115
+
+- **TC-115** A standalone picture uses the async call with `to_formats=text`; the 15-word count is on that text; the Docling document is not stored; the budget is one page. (Later cut.)
+
+## REQ-116
+
+- **TC-116** A text attachment, a converted PDF or office attachment, and a picture attachment with at least 15 words are found by their content, and the fetched original is that part. (Later cut.)
+
+## REQ-117
+
+- **TC-117** A forwarded message is found by its own text, and an attachment inside it is found with the forwarded message as parent. (Later cut.)
+
+## REQ-118
+
+- **TC-118** An archive file attached to a mail can be fetched as itself, and a log, PDF or picture one level inside it is found by the attachment rules. (Later cut.)
