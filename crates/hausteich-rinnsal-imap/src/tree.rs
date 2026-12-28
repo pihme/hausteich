@@ -212,6 +212,16 @@ impl AddressTree {
         }
         self.folders
             .insert(folder.to_string(), FolderState { meta, by_uid });
+        // A place follows its mailbox message. One whose message left this
+        // rebuild is dropped. The UID index is still only mailbox messages.
+        self.places
+            .retain(|_, place| self.by_item.contains_key(&place.root_id));
+        for place in self.places.values_mut() {
+            if let Some(address) = self.by_item.get(&place.root_id) {
+                place.folder = address.folder.clone();
+                place.uid = address.uid;
+            }
+        }
     }
 }
 
@@ -310,6 +320,61 @@ mod tests {
         assert_eq!(tree.uidnext("INBOX"), Some(31));
         // Archive is untouched.
         assert_eq!(tree.get("b"), Some(&address("Archive", 9)));
+        assert_eq!(tree.len(), 2);
+    }
+
+    #[test]
+    fn rebuild_folder_follows_an_attachment_place_and_drops_a_departed_one() {
+        let mut tree = AddressTree::new();
+        let mut folders = HashMap::new();
+        folders.insert("INBOX".to_string(), FolderMeta::default());
+        folders.insert("Archive".to_string(), FolderMeta::default());
+        tree.replace_all(
+            vec![
+                ("a".to_string(), address("INBOX", 3)),
+                ("gone".to_string(), address("INBOX", 4)),
+                ("b".to_string(), address("Archive", 9)),
+            ],
+            folders,
+        );
+        tree.record_attachment_places(
+            "a",
+            "INBOX",
+            3,
+            vec![("a~file".to_string(), vec!["notes.txt".to_string()])],
+        );
+        tree.record_attachment_places(
+            "gone",
+            "INBOX",
+            4,
+            vec![("gone~file".to_string(), vec!["old.txt".to_string()])],
+        );
+        tree.record_attachment_places(
+            "b",
+            "Archive",
+            9,
+            vec![("b~file".to_string(), vec!["keep.txt".to_string()])],
+        );
+
+        tree.rebuild_folder(
+            "INBOX",
+            FolderMeta {
+                uidvalidity: Some("2".to_string()),
+                uidnext: Some(31),
+            },
+            vec![(30, "a".to_string())],
+        );
+
+        let place = tree.attachment_place("a~file").expect("place followed");
+        assert_eq!(place.uid, 30);
+        assert_eq!(place.folder, "INBOX");
+        assert_eq!(place.path, ["notes.txt"]);
+        assert!(tree.attachment_place("gone~file").is_none());
+        assert_eq!(
+            tree.attachment_place("b~file").expect("other folder").uid,
+            9
+        );
+        assert_eq!(tree.item_for_uid("INBOX", 30), Some("a"));
         assert_eq!(tree.len(), 2);
     }
 

@@ -7,40 +7,60 @@
 //! that cannot be read, including an encrypted one, yields an empty listing so
 //! that the file itself can still be delivered and fetched.
 
+use std::future::Future;
 use std::io::{Cursor, Read};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-/// How many archive files have been opened in this process.
+/// Opens and member reads observed on one fetch task.
 ///
-/// Sync plans every archive file. A fetch of one attachment item opens only
-/// the archive file on that item's path. Tests read this counter.
-static ARCHIVE_OPENS: AtomicU64 = AtomicU64::new(0);
-
-/// How many archive members have had their bytes read in this process.
-static MEMBER_READS: AtomicU64 = AtomicU64::new(0);
-
+/// Sync plans every archive file, on a different task from the fetch loop.
+/// A test shares these counters with the Rinnsal that serves fetches, so a
+/// neighbour test opening an archive does not change this count.
+#[derive(Clone, Debug, Default)]
 #[doc(hidden)]
-pub fn archive_open_count() -> u64 {
-    ARCHIVE_OPENS.load(Ordering::Relaxed)
+pub struct ArchiveCounts {
+    opens: Arc<AtomicU64>,
+    reads: Arc<AtomicU64>,
 }
 
-#[doc(hidden)]
-pub fn archive_member_read_count() -> u64 {
-    MEMBER_READS.load(Ordering::Relaxed)
+impl ArchiveCounts {
+    /// Counters that start at zero.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Archive files opened while these counters were in scope.
+    pub fn opens(&self) -> u64 {
+        self.opens.load(Ordering::Relaxed)
+    }
+
+    /// Archive members whose bytes were read while these counters were in scope.
+    pub fn member_reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
+    }
 }
 
+tokio::task_local! {
+    static ARCHIVE_COUNTS: ArchiveCounts;
+}
+
+/// Runs `future` on this task with `counts` visible to [`open`] and to a
+/// one-member read.
 #[doc(hidden)]
-pub fn reset_archive_counters() {
-    ARCHIVE_OPENS.store(0, Ordering::Relaxed);
-    MEMBER_READS.store(0, Ordering::Relaxed);
+pub async fn counting_scope<F>(counts: ArchiveCounts, future: F) -> F::Output
+where
+    F: Future,
+{
+    ARCHIVE_COUNTS.scope(counts, future).await
 }
 
 fn note_archive_open() {
-    ARCHIVE_OPENS.fetch_add(1, Ordering::Relaxed);
+    let _ = ARCHIVE_COUNTS.try_with(|counts| counts.opens.fetch_add(1, Ordering::Relaxed));
 }
 
 fn note_member_read() {
-    MEMBER_READS.fetch_add(1, Ordering::Relaxed);
+    let _ = ARCHIVE_COUNTS.try_with(|counts| counts.reads.fetch_add(1, Ordering::Relaxed));
 }
 
 /// Whether one listed member's bytes are read.

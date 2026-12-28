@@ -269,6 +269,8 @@ pub struct Rinnsal {
     /// The conversion processes the attachment tree asks about. Without one,
     /// every part that needs a conversion stays in the list.
     converter: Arc<dyn Converter>,
+    /// Set by a test that wants to count archive opens on the fetch task.
+    archive_counts: Option<crate::archive::ArchiveCounts>,
 }
 
 impl Rinnsal {
@@ -299,7 +301,18 @@ impl Rinnsal {
             trees: Arc::new(Mutex::new(HashMap::new())),
             caches: Arc::new(Mutex::new(HashMap::new())),
             converter,
+            archive_counts: None,
         })
+    }
+
+    /// Counts archive opens and member reads on this Rinnsal's fetch task.
+    ///
+    /// The address tree and the content cache stay shared with `self`.
+    #[doc(hidden)]
+    pub fn with_archive_counts(&self, counts: crate::archive::ArchiveCounts) -> Self {
+        let mut rinnsal = self.clone();
+        rinnsal.archive_counts = Some(counts);
+        rinnsal
     }
 
     /// Runs `f` against one mailbox's address tree, creating it on first use.
@@ -414,6 +427,13 @@ impl Rinnsal {
     }
 
     async fn fetch_source_loop(&self, source: StoredSource) -> Result<(), RinnsalError> {
+        if let Some(counts) = self.archive_counts.clone() {
+            return crate::archive::counting_scope(counts, self.drive_fetches(source)).await;
+        }
+        self.drive_fetches(source).await
+    }
+
+    async fn drive_fetches(&self, source: StoredSource) -> Result<(), RinnsalError> {
         let mailbox = self
             .config
             .mailboxes

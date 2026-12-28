@@ -1809,9 +1809,10 @@ async fn attachment_place_second_fetch_does_not_open_the_archive_again() {
     );
     let h = harness(raw, "report@example.test").await;
     h.sync().await;
-    hausteich_rinnsal_imap::archive::reset_archive_counters();
+    let counts = hausteich_rinnsal_imap::archive::ArchiveCounts::new();
+    let fetching = h.rinnsal.with_archive_counts(counts.clone());
 
-    let service = spawn_fetches(&h.rinnsal, &h.state);
+    let service = spawn_fetches(&fetching, &h.state);
     wait_until_online(&h.ts, &h.source.id).await;
 
     let member_id = attachment_id(&attachment_id(&h.message_id, "logs.tar"), "wanted.log");
@@ -1821,12 +1822,12 @@ async fn attachment_place_second_fetch_does_not_open_the_archive_again() {
     assert_eq!(first.content_type.as_deref(), Some("text/plain"));
     h.imap.wait_idle().await;
     assert_eq!(
-        hausteich_rinnsal_imap::archive::archive_open_count(),
+        counts.opens(),
         1,
         "the first fetch opens the archive file once"
     );
     assert_eq!(
-        hausteich_rinnsal_imap::archive::archive_member_read_count(),
+        counts.member_reads(),
         1,
         "only the requested member is read"
     );
@@ -1837,14 +1838,11 @@ async fn attachment_place_second_fetch_does_not_open_the_archive_again() {
     assert_eq!(second.body, wanted);
     h.imap.wait_idle().await;
     assert_eq!(
-        hausteich_rinnsal_imap::archive::archive_open_count(),
+        counts.opens(),
         1,
         "a second fetch does not open the archive again"
     );
-    assert_eq!(
-        hausteich_rinnsal_imap::archive::archive_member_read_count(),
-        1
-    );
+    assert_eq!(counts.member_reads(), 1);
     assert_eq!(
         full_body_fetches(&h.imap.commands()),
         peeks,
@@ -1870,9 +1868,10 @@ async fn attachment_place_a_sibling_archive_is_not_opened() {
     );
     let h = harness(raw, "report@example.test").await;
     h.sync().await;
-    hausteich_rinnsal_imap::archive::reset_archive_counters();
+    let counts = hausteich_rinnsal_imap::archive::ArchiveCounts::new();
+    let fetching = h.rinnsal.with_archive_counts(counts.clone());
 
-    let service = spawn_fetches(&h.rinnsal, &h.state);
+    let service = spawn_fetches(&fetching, &h.state);
     wait_until_online(&h.ts, &h.source.id).await;
 
     let member_id = attachment_id(&attachment_id(&h.message_id, "wanted.tar"), "wanted.log");
@@ -1880,13 +1879,9 @@ async fn attachment_place_a_sibling_archive_is_not_opened() {
     assert_eq!(response.status, 200, "{}", response.text());
     assert_eq!(response.body, wanted);
     h.imap.wait_idle().await;
+    assert_eq!(counts.opens(), 1, "the sibling archive file is not opened");
     assert_eq!(
-        hausteich_rinnsal_imap::archive::archive_open_count(),
-        1,
-        "the sibling archive file is not opened"
-    );
-    assert_eq!(
-        hausteich_rinnsal_imap::archive::archive_member_read_count(),
+        counts.member_reads(),
         1,
         "the other member of the requested archive file is not read"
     );
@@ -1908,9 +1903,10 @@ async fn attachment_place_a_new_uid_does_not_serve_cached_bytes() {
     );
     let h = harness(raw.clone(), "report@example.test").await;
     h.sync().await;
-    hausteich_rinnsal_imap::archive::reset_archive_counters();
+    let counts = hausteich_rinnsal_imap::archive::ArchiveCounts::new();
+    let fetching = h.rinnsal.with_archive_counts(counts.clone());
 
-    let service = spawn_fetches(&h.rinnsal, &h.state);
+    let service = spawn_fetches(&fetching, &h.state);
     wait_until_online(&h.ts, &h.source.id).await;
 
     let member_id = attachment_id(&attachment_id(&h.message_id, "logs.tar"), "wanted.log");
@@ -1918,7 +1914,7 @@ async fn attachment_place_a_new_uid_does_not_serve_cached_bytes() {
     assert_eq!(first.status, 200, "{}", first.text());
     assert_eq!(first.body, wanted);
     h.imap.wait_idle().await;
-    assert_eq!(hausteich_rinnsal_imap::archive::archive_open_count(), 1);
+    assert_eq!(counts.opens(), 1);
 
     // Same folder, new UID. The version is the folder, so the body is not read.
     h.imap
@@ -1958,11 +1954,7 @@ async fn attachment_place_a_new_uid_does_not_serve_cached_bytes() {
             .any(|line| line.contains("UID FETCH 2 (BODY.PEEK[])")),
         "cached bytes for the old UID are not served: {fetch_delta:?}"
     );
-    assert_eq!(
-        hausteich_rinnsal_imap::archive::archive_open_count(),
-        2,
-        "the miss walks the archive file again"
-    );
+    assert_eq!(counts.opens(), 2, "the miss walks the archive file again");
     service.abort();
 }
 
@@ -1983,8 +1975,10 @@ async fn attachment_place_without_a_recorded_place_is_gone() {
     h.sync().await;
     let member_id = attachment_id(&attachment_id(&h.message_id, "logs.tar"), "wanted.log");
 
-    let restarted = Rinnsal::new(h.rinnsal.config().clone()).expect("restart");
-    hausteich_rinnsal_imap::archive::reset_archive_counters();
+    let counts = hausteich_rinnsal_imap::archive::ArchiveCounts::new();
+    let restarted = Rinnsal::new(h.rinnsal.config().clone())
+        .expect("restart")
+        .with_archive_counts(counts.clone());
     let before = h.imap.commands().len();
     let service = spawn_fetches(&restarted, &h.state);
     wait_until_online(&h.ts, &h.source.id).await;
@@ -1992,11 +1986,7 @@ async fn attachment_place_without_a_recorded_place_is_gone() {
     let response = h.original(&member_id).await;
     assert_eq!(response.status, 410, "{}", response.text());
     h.imap.wait_idle().await;
-    assert_eq!(
-        hausteich_rinnsal_imap::archive::archive_open_count(),
-        0,
-        "no recorded place is not a full re-plan"
-    );
+    assert_eq!(counts.opens(), 0, "no recorded place is not a full re-plan");
     let delta = h
         .imap
         .commands()
