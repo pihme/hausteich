@@ -1,9 +1,9 @@
 //! The Docling conversion client (4.4, 4.5).
 //!
 //! One file is sent to docling-serve's async file endpoint and the task is
-//! polled until it finishes, while the wait budget from [`crate::pagecount`] is
-//! also the moment this client stops. A document is delivered only when a
-//! `success` result carries `document.json_content`, and picture data is
+//! polled until it finishes. The wait is the budget on the conversion request,
+//! and that is also the moment this client stops. A document is delivered only
+//! when a `success` result carries `document.json_content`, and picture data is
 //! removed before the document leaves this process. A standalone picture uses
 //! the same call asking for `text`: the reading in `document.text_content` is
 //! delivered when it holds at least [`MIN_PICTURE_WORDS`] words, and the
@@ -30,7 +30,6 @@ use crate::config::DoclingConfig;
 use crate::conversion::{
     ConversionFuture, ConversionKind, ConversionRequest, ConvertedPart, Converter,
 };
-use crate::pagecount;
 
 /// The format a converted document is delivered as.
 pub const DOCLING_FORMAT: &str = "application/vnd.docling.document+json";
@@ -332,7 +331,9 @@ impl DoclingConverter {
 impl Converter for DoclingConverter {
     fn convert<'a>(&'a self, request: ConversionRequest<'a>) -> ConversionFuture<'a> {
         Box::pin(async move {
-            let seconds = pagecount::budget_seconds(request.media_type, request.bytes);
+            // The Rinnsal counted pages before the call. Counting them again
+            // would ignore the budget on the request.
+            let seconds = request.budget_seconds;
             // One file at a time, pictures included: a picture call waits while
             // a document conversion is open and the other way round (REQ-55).
             let _permit = self.queue.lock().await;
@@ -415,7 +416,7 @@ fn multipart(
         ("include_images", "false"),
         ("do_ocr", "true"),
         ("force_ocr", "false"),
-        ("ocr_preset", "auto"),
+        ("ocr_preset", "easyocr"),
         ("ocr_lang", "en"),
         ("ocr_lang", "de"),
         ("ocr_lang", "es"),

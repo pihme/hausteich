@@ -21,6 +21,7 @@ use hausteich_rinnsal_imap::conversion::{
     ConversionKind, ConversionRequest, ConvertedPart, Converter,
 };
 use hausteich_rinnsal_imap::docling::DoclingConverter;
+use hausteich_rinnsal_imap::pagecount;
 use hausteich_rinnsal_imap::rinnsal::Rinnsal;
 use hausteich_rinnsal_imap::state::{RinnsalState, StoredSource};
 use serde_json::{json, Value};
@@ -511,7 +512,7 @@ fn assert_ocr_request(request: &common::DoclingRequest) {
     assert_eq!(request.field("to_formats"), Some("text"));
     assert_eq!(request.field("do_ocr"), Some("true"));
     assert_eq!(request.field("force_ocr"), Some("false"));
-    assert_eq!(request.field("ocr_preset"), Some("auto"));
+    assert_eq!(request.field("ocr_preset"), Some("easyocr"));
     assert_eq!(request.field_values("ocr_lang"), ["en", "de", "es", "pt"]);
     assert_eq!(
         request.field("document_timeout"),
@@ -1009,6 +1010,7 @@ async fn convert(
             name,
             media_type,
             bytes,
+            budget_seconds: pagecount::budget_seconds(media_type, bytes),
         })
         .await
 }

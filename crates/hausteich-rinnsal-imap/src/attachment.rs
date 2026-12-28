@@ -10,13 +10,14 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use mail_parser::{MessagePart, MessageRef};
+use mail_parser::{MessageParser, MessagePart, MessageRef};
 use serde_json::{json, Map, Value};
 
 use crate::archive::{self, ArchiveKind, ArchiveLimits};
 use crate::conversion::ConversionKind;
 use crate::hash::sha256_hex;
 use crate::headers;
+use crate::pagecount;
 
 /// A part above this size stays in the list and is not opened or delivered.
 pub const MAX_PART_BYTES: usize = 50 * 1024 * 1024;
@@ -65,6 +66,8 @@ pub struct PlannedItem {
     pub parent: String,
     /// The mailbox message the tree hangs from, enough to find the part again.
     pub locator: String,
+    /// Disambiguated part names from the mailbox message down to this item.
+    pub path: Vec<String>,
     pub title: String,
     pub author: Option<String>,
     pub date: Option<String>,
@@ -106,6 +109,17 @@ pub fn plan(
     context: &FileContext,
     limits: &AttachmentLimits,
 ) -> PlannedAttachments {
+    plan_prefixed(message, parent_id, root_id, context, limits, &[])
+}
+
+fn plan_prefixed(
+    message: MessageRef<'_>,
+    parent_id: &str,
+    root_id: &str,
+    context: &FileContext,
+    limits: &AttachmentLimits,
+    prefix: &[String],
+) -> PlannedAttachments {
     let mut names = NameSet::default();
     let mut planned = PlannedAttachments::default();
     for (index, part) in message.attachments().enumerate() {
@@ -113,6 +127,8 @@ pub fn plan(
         let media_type = part_media_type(&part);
         let size = part.decoded_len();
         let id = attachment_id(parent_id, &name);
+        let mut path = prefix.to_vec();
+        path.push(name.clone());
         planned.entries.push(json!({
             "name": name,
             "media_type": media_type,
@@ -130,6 +146,7 @@ pub fn plan(
                 root_id,
                 context,
                 limits,
+                path: &path,
             },
         ));
     }
@@ -147,6 +164,8 @@ struct PartPlan<'a> {
     root_id: &'a str,
     context: &'a FileContext,
     limits: &'a AttachmentLimits,
+    /// Part names from the mailbox message down to this part.
+    path: &'a [String],
 }
 
 fn plan_part(part: &MessagePart<'_>, part_plan: &PartPlan<'_>) -> Vec<PlannedItem> {
@@ -203,6 +222,7 @@ fn file_item(
         version: sha256_hex(&original),
         parent: part_plan.carrier_id.to_string(),
         locator: part_plan.root_id.to_string(),
+        path: part_plan.path.to_vec(),
         title: part_plan.name.to_string(),
         author: part_plan.context.author.clone(),
         date: part_plan.context.date.clone(),
@@ -234,12 +254,13 @@ fn plan_forward(
         tags: part_plan.context.tags.clone(),
         privacy: part_plan.context.privacy.clone(),
     };
-    let nested_plan = plan(
+    let nested_plan = plan_prefixed(
         nested,
         part_plan.id,
         part_plan.root_id,
         &nested_context,
         part_plan.limits,
+        part_plan.path,
     );
 
     let mut fields = Map::new();
@@ -252,6 +273,7 @@ fn plan_forward(
         version: sha256_hex(&bytes),
         parent: part_plan.carrier_id.to_string(),
         locator: part_plan.root_id.to_string(),
+        path: part_plan.path.to_vec(),
         title,
         author,
         date,
@@ -294,6 +316,8 @@ fn plan_archive(
             continue;
         };
         let member_bytes = Arc::new(member_bytes);
+        let mut member_path = part_plan.path.to_vec();
+        member_path.push(name.clone());
         let member_plan = PartPlan {
             carrier_id: part_plan.id,
             name: &name,
@@ -303,6 +327,7 @@ fn plan_archive(
             root_id: part_plan.root_id,
             context: part_plan.context,
             limits: part_plan.limits,
+            path: &member_path,
         };
         if let Some(format) = member_kind.text_format {
             let text = String::from_utf8_lossy(&member_bytes).into_owned();
@@ -339,6 +364,7 @@ fn plan_archive(
         version: sha256_hex(&bytes),
         parent: part_plan.carrier_id.to_string(),
         locator: part_plan.root_id.to_string(),
+        path: part_plan.path.to_vec(),
         title: part_plan.name.to_string(),
         author: part_plan.context.author.clone(),
         date: part_plan.context.date.clone(),
@@ -408,31 +434,18 @@ fn text_format(media_type: &str) -> Option<&'static str> {
 }
 
 fn conversion_of_media_type(media_type: &str) -> Option<ConversionKind> {
-    if media_type.starts_with("image/") {
-        return Some(ConversionKind::Picture);
-    }
     if is_document_type(media_type) {
         return Some(ConversionKind::Document);
     }
-    None
+    match pagecount::recognize(media_type) {
+        Some(ConversionKind::Picture) => Some(ConversionKind::Picture),
+        Some(ConversionKind::Document) | None => None,
+    }
 }
 
-fn is_document_type(media_type: &str) -> bool {
-    matches!(
-        media_type,
-        "application/pdf"
-            | "application/msword"
-            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-            | "application/vnd.ms-excel"
-            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            | "application/vnd.ms-powerpoint"
-            | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-            | "application/vnd.oasis.opendocument.text"
-            | "application/vnd.oasis.opendocument.spreadsheet"
-            | "application/vnd.oasis.opendocument.presentation"
-            | "application/rtf"
-            | "application/x-rtf"
-    )
+/// Whether the plan sends this media type to the Docling conversion process.
+pub(crate) fn is_document_type(media_type: &str) -> bool {
+    pagecount::recognize(media_type) == Some(ConversionKind::Document)
 }
 
 /// How one archive member is typed by its filename extension.
@@ -468,55 +481,47 @@ impl MemberKind {
     }
 
     /// Types one member from its path and, for a name without an extension,
-    /// from its bytes.
+    /// from its bytes. A known extension maps to a media type, and the shared
+    /// document or picture decision then says whether a conversion process
+    /// has to read it.
     fn of(name: &str, bytes: Option<&[u8]>) -> Self {
         if let Some(kind) = archive::kind_of_name(name) {
             return Self::listed(archive_media_type(kind));
         }
-        match extension_of(name).as_deref() {
-            Some("txt" | "log" | "csv" | "json" | "xml") => Self::text("text/plain", "text/plain"),
-            Some("md") => Self::text("text/markdown", "text/markdown"),
-            Some("html" | "htm") => Self::text("text/html", "text/html"),
-            Some("pdf") => Self::convert("application/pdf", ConversionKind::Document),
-            Some("doc") => Self::convert("application/msword", ConversionKind::Document),
-            Some("docx") => Self::convert(
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                ConversionKind::Document,
-            ),
-            Some("xls") => Self::convert("application/vnd.ms-excel", ConversionKind::Document),
-            Some("xlsx") => Self::convert(
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                ConversionKind::Document,
-            ),
-            Some("ppt") => Self::convert("application/vnd.ms-powerpoint", ConversionKind::Document),
-            Some("pptx") => Self::convert(
-                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                ConversionKind::Document,
-            ),
-            Some("odt") => Self::convert(
-                "application/vnd.oasis.opendocument.text",
-                ConversionKind::Document,
-            ),
-            Some("ods") => Self::convert(
-                "application/vnd.oasis.opendocument.spreadsheet",
-                ConversionKind::Document,
-            ),
-            Some("odp") => Self::convert(
-                "application/vnd.oasis.opendocument.presentation",
-                ConversionKind::Document,
-            ),
-            Some("rtf") => Self::convert("application/rtf", ConversionKind::Document),
-            Some("png") => Self::convert("image/png", ConversionKind::Picture),
-            Some("jpg" | "jpeg") => Self::convert("image/jpeg", ConversionKind::Picture),
-            Some("gif") => Self::convert("image/gif", ConversionKind::Picture),
-            Some("tif" | "tiff") => Self::convert("image/tiff", ConversionKind::Picture),
-            Some("webp") => Self::convert("image/webp", ConversionKind::Picture),
-            Some("bmp") => Self::convert("image/bmp", ConversionKind::Picture),
-            Some(_) => Self::listed("application/octet-stream"),
-            None => match bytes {
+        let Some(extension) = extension_of(name) else {
+            return match bytes {
                 Some(bytes) if !bytes.contains(&0) => Self::text("text/plain", "text/plain"),
                 _ => Self::listed("application/octet-stream"),
-            },
+            };
+        };
+        let media_type = match extension.as_str() {
+            "txt" | "log" | "csv" | "json" | "xml" => {
+                return Self::text("text/plain", "text/plain");
+            }
+            "md" => return Self::text("text/markdown", "text/markdown"),
+            "html" | "htm" => return Self::text("text/html", "text/html"),
+            "pdf" => "application/pdf",
+            "doc" => "application/msword",
+            "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "xls" => "application/vnd.ms-excel",
+            "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "ppt" => "application/vnd.ms-powerpoint",
+            "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "odt" => "application/vnd.oasis.opendocument.text",
+            "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+            "odp" => "application/vnd.oasis.opendocument.presentation",
+            "rtf" => "application/rtf",
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "tif" | "tiff" => "image/tiff",
+            "webp" => "image/webp",
+            "bmp" => "image/bmp",
+            _ => return Self::listed("application/octet-stream"),
+        };
+        match conversion_of_media_type(media_type) {
+            Some(kind) => Self::convert(media_type, kind),
+            None => Self::listed(media_type),
         }
     }
 }
@@ -557,6 +562,106 @@ impl NameSet {
         }
         candidate
     }
+}
+
+/// The bytes of one attachment item, found by walking its recorded path.
+#[derive(Debug, Clone)]
+pub(crate) struct AttachmentOriginal {
+    /// Recomputed from the mailbox message id and each disambiguated name.
+    pub id: String,
+    pub media_type: String,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+/// Walks `path` from the mailbox message and returns that item's original.
+///
+/// Only the named MIME part is decoded. A sibling's name is read so the same
+/// [`NameSet`] rules as [`plan`] can pick the disambiguated name; a sibling
+/// archive is not opened and a sibling forwarded message is not walked. Inside
+/// an archive file only the named member's bytes are read.
+pub(crate) fn original_at_path(
+    raw: &[u8],
+    root_id: &str,
+    path: &[String],
+    limits: &AttachmentLimits,
+) -> Option<AttachmentOriginal> {
+    let message = MessageParser::default().parse(raw)?;
+    walk_message(message.root(), root_id, path, limits)
+}
+
+fn walk_message(
+    message: MessageRef<'_>,
+    parent_id: &str,
+    path: &[String],
+    limits: &AttachmentLimits,
+) -> Option<AttachmentOriginal> {
+    let (segment, rest) = path.split_first()?;
+    let part = find_attachment(message, segment)?;
+    if part.decoded_len() > limits.max_part_bytes {
+        return None;
+    }
+    let id = attachment_id(parent_id, segment);
+    let media_type = part_media_type(&part);
+    if rest.is_empty() {
+        if matches!(media_type.as_str(), "message/rfc822" | "message/global")
+            && part.nested().is_none()
+        {
+            return None;
+        }
+        return Some(AttachmentOriginal {
+            id,
+            media_type,
+            bytes: decoded_bytes(&part),
+        });
+    }
+    if matches!(media_type.as_str(), "message/rfc822" | "message/global") {
+        let nested = part.nested()?;
+        return walk_message(nested, &id, rest, limits);
+    }
+    if let Some(kind) = archive::kind_of_name(segment) {
+        let (member_name, deeper) = rest.split_first()?;
+        if !deeper.is_empty() {
+            // An archive file is opened one level deep; a member has no children.
+            return None;
+        }
+        let archive_bytes = decoded_bytes(&part);
+        return walk_archive(&archive_bytes, kind, &id, member_name, limits);
+    }
+    None
+}
+
+fn walk_archive(
+    bytes: &[u8],
+    kind: archive::ArchiveKind,
+    parent_id: &str,
+    member_name: &str,
+    limits: &AttachmentLimits,
+) -> Option<AttachmentOriginal> {
+    let mut names = NameSet::default();
+    let member = archive::read_named_member(kind, bytes, &limits.archive, |raw_name| {
+        names.disambiguate(raw_name.to_string()) == member_name
+    })?;
+    let member_bytes = member.bytes?;
+    let member_kind = MemberKind::of(&member.name, Some(&member_bytes));
+    Some(AttachmentOriginal {
+        id: attachment_id(parent_id, member_name),
+        media_type: member_kind.media_type.to_string(),
+        bytes: Arc::new(member_bytes),
+    })
+}
+
+/// The part whose disambiguated name is `wanted`.
+///
+/// Sibling names are taken from headers only. Sibling bodies are not decoded.
+fn find_attachment<'a>(message: MessageRef<'a>, wanted: &str) -> Option<MessagePart<'a>> {
+    let mut names = NameSet::default();
+    for (index, part) in message.attachments().enumerate() {
+        let name = names.disambiguate(part_name(&part, index));
+        if name == wanted {
+            return Some(part);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

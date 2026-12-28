@@ -7,7 +7,72 @@
 //! that cannot be read, including an encrypted one, yields an empty listing so
 //! that the file itself can still be delivered and fetched.
 
+use std::future::Future;
 use std::io::{Cursor, Read};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// Opens and member reads observed on one fetch task.
+///
+/// Sync plans every archive file, on a different task from the fetch loop.
+/// A test shares these counters with the Rinnsal that serves fetches, so a
+/// neighbour test opening an archive does not change this count.
+#[derive(Clone, Debug, Default)]
+#[doc(hidden)]
+pub struct ArchiveCounts {
+    opens: Arc<AtomicU64>,
+    reads: Arc<AtomicU64>,
+}
+
+impl ArchiveCounts {
+    /// Counters that start at zero.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Archive files opened while these counters were in scope.
+    pub fn opens(&self) -> u64 {
+        self.opens.load(Ordering::Relaxed)
+    }
+
+    /// Archive members whose bytes were read while these counters were in scope.
+    pub fn member_reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
+    }
+}
+
+tokio::task_local! {
+    static ARCHIVE_COUNTS: ArchiveCounts;
+}
+
+/// Runs `future` on this task with `counts` visible to [`open`] and to a
+/// one-member read.
+#[doc(hidden)]
+pub async fn counting_scope<F>(counts: ArchiveCounts, future: F) -> F::Output
+where
+    F: Future,
+{
+    ARCHIVE_COUNTS.scope(counts, future).await
+}
+
+fn note_archive_open() {
+    let _ = ARCHIVE_COUNTS.try_with(|counts| counts.opens.fetch_add(1, Ordering::Relaxed));
+}
+
+fn note_member_read() {
+    let _ = ARCHIVE_COUNTS.try_with(|counts| counts.reads.fetch_add(1, Ordering::Relaxed));
+}
+
+/// Whether one listed member's bytes are read.
+#[derive(Clone, Copy)]
+enum Scan {
+    /// Count the member toward the caps and do not read its bytes.
+    Pass,
+    /// Read the member's bytes and keep walking.
+    Keep,
+    /// Read the member's bytes and stop.
+    Take,
+}
 
 /// Most file members one archive contributes to a listing.
 pub const MAX_MEMBERS: usize = 1000;
@@ -89,14 +154,72 @@ pub struct Member {
 /// be read ends the walk and the members listed before it are kept; an archive
 /// that cannot be opened at all yields an empty listing.
 pub fn open(kind: ArchiveKind, bytes: &[u8], limits: &ArchiveLimits) -> Vec<Member> {
+    note_archive_open();
     match kind {
-        ArchiveKind::Zip => open_zip(bytes, limits),
+        ArchiveKind::Zip => scan_zip(bytes, limits, |_| Scan::Keep),
         ArchiveKind::Tar => open_tar(Cursor::new(bytes), limits),
-        ArchiveKind::TarGzip => open_tar(flate2::read::GzDecoder::new(Cursor::new(bytes)), limits),
-        ArchiveKind::TarBzip2 => open_tar(bzip2::read::BzDecoder::new(Cursor::new(bytes)), limits),
-        ArchiveKind::TarXz => {
-            open_tar(lzma_rust2::XzReader::new(Cursor::new(bytes), false), limits)
-        }
+        ArchiveKind::TarGzip => scan_tar(
+            flate2::read::GzDecoder::new(Cursor::new(bytes)),
+            limits,
+            |_| Scan::Keep,
+        ),
+        ArchiveKind::TarBzip2 => scan_tar(
+            bzip2::read::BzDecoder::new(Cursor::new(bytes)),
+            limits,
+            |_| Scan::Keep,
+        ),
+        ArchiveKind::TarXz => scan_tar(
+            lzma_rust2::XzReader::new(Cursor::new(bytes), false),
+            limits,
+            |_| Scan::Keep,
+        ),
+    }
+}
+
+/// Reads one file member: the first for which `want` returns true.
+///
+/// `want` is called with each listed file member's name in archive order, the
+/// same names [`open`] would list, and is not called for a member past either
+/// cap. Members before the chosen one are not read. Members after it are not
+/// visited. An archive that cannot be opened, or that has no chosen member,
+/// yields `None`.
+pub(crate) fn read_named_member<F>(
+    kind: ArchiveKind,
+    bytes: &[u8],
+    limits: &ArchiveLimits,
+    mut want: F,
+) -> Option<Member>
+where
+    F: FnMut(&str) -> bool,
+{
+    note_archive_open();
+    let members = match kind {
+        ArchiveKind::Zip => scan_zip(bytes, limits, |name| scan_of(&mut want, name)),
+        ArchiveKind::Tar => scan_tar(Cursor::new(bytes), limits, |name| scan_of(&mut want, name)),
+        ArchiveKind::TarGzip => scan_tar(
+            flate2::read::GzDecoder::new(Cursor::new(bytes)),
+            limits,
+            |name| scan_of(&mut want, name),
+        ),
+        ArchiveKind::TarBzip2 => scan_tar(
+            bzip2::read::BzDecoder::new(Cursor::new(bytes)),
+            limits,
+            |name| scan_of(&mut want, name),
+        ),
+        ArchiveKind::TarXz => scan_tar(
+            lzma_rust2::XzReader::new(Cursor::new(bytes), false),
+            limits,
+            |name| scan_of(&mut want, name),
+        ),
+    };
+    members.into_iter().next()
+}
+
+fn scan_of(want: &mut impl FnMut(&str) -> bool, name: &str) -> Scan {
+    if want(name) {
+        Scan::Take
+    } else {
+        Scan::Pass
     }
 }
 
@@ -113,6 +236,7 @@ struct Walk<'a> {
     limits: &'a ArchiveLimits,
     members: Vec<Member>,
     total_bytes: u64,
+    seen: usize,
 }
 
 impl<'a> Walk<'a> {
@@ -121,17 +245,24 @@ impl<'a> Walk<'a> {
             limits,
             members: Vec::new(),
             total_bytes: 0,
+            seen: 0,
         }
     }
 
     /// Whether one more member of this declared size stays inside both caps.
     fn accepts(&self, size: u64) -> bool {
-        self.members.len() < self.limits.max_members
+        self.seen < self.limits.max_members
             && self.total_bytes.saturating_add(size) <= self.limits.max_total_bytes
     }
 
-    fn push(&mut self, name: String, size: u64, bytes: Option<Vec<u8>>) {
+    /// Counts a listed member toward both caps without keeping it.
+    fn account(&mut self, size: u64) {
         self.total_bytes = self.total_bytes.saturating_add(size);
+        self.seen += 1;
+    }
+
+    fn push(&mut self, name: String, size: u64, bytes: Option<Vec<u8>>) {
+        self.account(size);
         self.members.push(Member { name, size, bytes });
     }
 
@@ -144,7 +275,44 @@ impl<'a> Walk<'a> {
     }
 }
 
-fn open_zip(bytes: &[u8], limits: &ArchiveLimits) -> Vec<Member> {
+/// Reads a member's bytes when it is under the member cap.
+///
+/// `None` means the read failed and the walk stops. `Some(None)` means the
+/// member is listed and its bytes are not taken.
+fn take_bytes(
+    wants_bytes: bool,
+    read: impl FnOnce(&mut Vec<u8>) -> bool,
+) -> Option<Option<Vec<u8>>> {
+    if !wants_bytes {
+        return Some(None);
+    }
+    let mut data = Vec::new();
+    if !read(&mut data) {
+        return None;
+    }
+    note_member_read();
+    Some(Some(data))
+}
+
+fn keep_member(
+    walk: &mut Walk<'_>,
+    action: Scan,
+    name: String,
+    size: u64,
+    bytes: Option<Vec<u8>>,
+) -> Option<Vec<Member>> {
+    if matches!(action, Scan::Take) {
+        return Some(vec![Member { name, size, bytes }]);
+    }
+    walk.push(name, size, bytes);
+    None
+}
+
+fn scan_zip(
+    bytes: &[u8],
+    limits: &ArchiveLimits,
+    mut choose: impl FnMut(&str) -> Scan,
+) -> Vec<Member> {
     let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes)) else {
         return Vec::new();
     };
@@ -164,21 +332,28 @@ fn open_zip(bytes: &[u8], limits: &ArchiveLimits) -> Vec<Member> {
         if !walk.accepts(size) {
             break;
         }
-        let bytes = if walk.wants_bytes(size) {
-            let mut data = Vec::new();
-            if file.read_to_end(&mut data).is_err() {
-                break;
-            }
-            Some(data)
-        } else {
-            None
+        let action = choose(&name);
+        if matches!(action, Scan::Pass) {
+            walk.account(size);
+            continue;
+        }
+        let Some(bytes) = take_bytes(walk.wants_bytes(size), |data| {
+            file.read_to_end(data).is_ok()
+        }) else {
+            break;
         };
-        walk.push(name, size, bytes);
+        if let Some(done) = keep_member(&mut walk, action, name, size, bytes) {
+            return done;
+        }
     }
     walk.finish()
 }
 
-fn open_tar<R: Read>(reader: R, limits: &ArchiveLimits) -> Vec<Member> {
+fn scan_tar<R, F>(reader: R, limits: &ArchiveLimits, mut choose: F) -> Vec<Member>
+where
+    R: Read,
+    F: FnMut(&str) -> Scan,
+{
     let mut archive = tar::Archive::new(reader);
     let mut walk = Walk::new(limits);
     let Ok(entries) = archive.entries() else {
@@ -205,18 +380,27 @@ fn open_tar<R: Read>(reader: R, limits: &ArchiveLimits) -> Vec<Member> {
         if !walk.accepts(size) {
             break;
         }
-        let bytes = if walk.wants_bytes(size) {
-            let mut data = Vec::new();
-            if entry.read_to_end(&mut data).is_err() {
-                break;
-            }
-            Some(data)
-        } else {
-            None
+        let action = choose(&name);
+        if matches!(action, Scan::Pass) {
+            // The next entry skips unread payload from the header size, so
+            // this member's bytes are not copied out.
+            walk.account(size);
+            continue;
+        }
+        let Some(bytes) = take_bytes(walk.wants_bytes(size), |data| {
+            entry.read_to_end(data).is_ok()
+        }) else {
+            break;
         };
-        walk.push(name, size, bytes);
+        if let Some(done) = keep_member(&mut walk, action, name, size, bytes) {
+            return done;
+        }
     }
     walk.finish()
+}
+
+fn open_tar<R: Read>(reader: R, limits: &ArchiveLimits) -> Vec<Member> {
+    scan_tar(reader, limits, |_| Scan::Keep)
 }
 
 #[cfg(test)]

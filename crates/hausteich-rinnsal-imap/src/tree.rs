@@ -1,13 +1,17 @@
 //! In-memory tree of item addresses (not content) for the IMAP Rinnsal.
 //!
 //! While the Rinnsal runs it keeps, per synced mailbox, a record of where each
-//! item lives in the mailbox: the folder and its UID. It holds neither flags
-//! nor message bodies, so its size scales with the number of messages, not
-//! their size, and a flag change is never cached here. Two index views over the
-//! same nodes answer the two questions the fetch and reconcile paths ask:
+//! mailbox message lives: the folder and its UID. It holds neither flags nor
+//! message bodies, so its size scales with the number of messages, not their
+//! size, and a flag change is never cached here. Two index views over the same
+//! nodes answer the two questions the fetch and reconcile paths ask:
 //!
 //! - global `item id -> address` for the O(1) original lookup;
 //! - per-folder `uid -> item id` for reconcile after a UIDVALIDITY change.
+//!
+//! Beside those nodes, each attachment item records the path of part names from
+//! its mailbox message down to the item. That path is names only: no attachment
+//! bytes and no flags, and the UID index stays one mailbox message per UID.
 
 use std::collections::{HashMap, HashSet};
 
@@ -33,11 +37,27 @@ pub struct FolderState {
     pub by_uid: HashMap<u64, String>,
 }
 
+/// Where one attachment item sits inside its mailbox message.
+///
+/// Names only: the mailbox message's id, that message's folder and UID, and
+/// the part names from the message down to the item. No bytes and no flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentPlace {
+    pub root_id: String,
+    pub folder: String,
+    pub uid: u64,
+    /// One name per level: a file, then an archive member or a forwarded
+    /// message's child.
+    pub path: Vec<String>,
+}
+
 /// In-memory tree of item addresses. Holds no message content.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AddressTree {
     by_item: HashMap<String, ItemAddress>,
     folders: HashMap<String, FolderState>,
+    /// Attachment item id -> place. Not part of either UID index.
+    places: HashMap<String, AttachmentPlace>,
 }
 
 impl AddressTree {
@@ -90,8 +110,43 @@ impl AddressTree {
         self.by_item.is_empty()
     }
 
-    /// Replaces the whole tree with one snapshot: every item's address plus the
-    /// examined folders and their metadata.
+    /// The recorded place of one attachment item, or `None` when sync did not
+    /// keep one.
+    pub fn attachment_place(&self, item_id: &str) -> Option<&AttachmentPlace> {
+        self.places.get(item_id)
+    }
+
+    /// Replaces the places recorded for one mailbox message.
+    ///
+    /// The UID index is left alone: these are not mailbox messages, and a
+    /// message still occupies one UID.
+    pub fn record_attachment_places<I>(&mut self, root_id: &str, folder: &str, uid: u64, places: I)
+    where
+        I: IntoIterator<Item = (String, Vec<String>)>,
+    {
+        self.places.retain(|_, place| place.root_id != root_id);
+        for (item_id, path) in places {
+            self.places.insert(
+                item_id,
+                AttachmentPlace {
+                    root_id: root_id.to_string(),
+                    folder: folder.to_string(),
+                    uid,
+                    path,
+                },
+            );
+        }
+    }
+
+    /// Replaces the whole tree with one snapshot: every mailbox message's
+    /// address plus the examined folders and their metadata.
+    ///
+    /// Attachment places are not part of that snapshot. A place whose mailbox
+    /// message is still present keeps its path. The same folder and UID keep
+    /// the place as recorded. A new folder or UID keeps the path too: a
+    /// re-plan has already stored fresh places at the new address, so a place
+    /// that still carries the old address was not re-read, and the path stays.
+    /// A place whose mailbox message left the tree is dropped.
     pub fn replace_all<I>(&mut self, items: I, folders: HashMap<String, FolderMeta>)
     where
         I: IntoIterator<Item = (String, ItemAddress)>,
@@ -117,6 +172,21 @@ impl AddressTree {
                 .insert(address.uid, item_id.clone());
             by_item.insert(item_id, address);
         }
+        let mut kept = HashMap::new();
+        for (item_id, mut place) in std::mem::take(&mut self.places) {
+            match by_item.get(&place.root_id) {
+                Some(address) if address.folder == place.folder && address.uid == place.uid => {
+                    kept.insert(item_id, place);
+                }
+                Some(address) => {
+                    place.folder = address.folder.clone();
+                    place.uid = address.uid;
+                    kept.insert(item_id, place);
+                }
+                None => {}
+            }
+        }
+        self.places = kept;
         self.by_item = by_item;
         self.folders = by_folder;
     }
@@ -142,6 +212,16 @@ impl AddressTree {
         }
         self.folders
             .insert(folder.to_string(), FolderState { meta, by_uid });
+        // A place follows its mailbox message. One whose message left this
+        // rebuild is dropped. The UID index is still only mailbox messages.
+        self.places
+            .retain(|_, place| self.by_item.contains_key(&place.root_id));
+        for place in self.places.values_mut() {
+            if let Some(address) = self.by_item.get(&place.root_id) {
+                place.folder = address.folder.clone();
+                place.uid = address.uid;
+            }
+        }
     }
 }
 
@@ -241,5 +321,120 @@ mod tests {
         // Archive is untouched.
         assert_eq!(tree.get("b"), Some(&address("Archive", 9)));
         assert_eq!(tree.len(), 2);
+    }
+
+    #[test]
+    fn rebuild_folder_follows_an_attachment_place_and_drops_a_departed_one() {
+        let mut tree = AddressTree::new();
+        let mut folders = HashMap::new();
+        folders.insert("INBOX".to_string(), FolderMeta::default());
+        folders.insert("Archive".to_string(), FolderMeta::default());
+        tree.replace_all(
+            vec![
+                ("a".to_string(), address("INBOX", 3)),
+                ("gone".to_string(), address("INBOX", 4)),
+                ("b".to_string(), address("Archive", 9)),
+            ],
+            folders,
+        );
+        tree.record_attachment_places(
+            "a",
+            "INBOX",
+            3,
+            vec![("a~file".to_string(), vec!["notes.txt".to_string()])],
+        );
+        tree.record_attachment_places(
+            "gone",
+            "INBOX",
+            4,
+            vec![("gone~file".to_string(), vec!["old.txt".to_string()])],
+        );
+        tree.record_attachment_places(
+            "b",
+            "Archive",
+            9,
+            vec![("b~file".to_string(), vec!["keep.txt".to_string()])],
+        );
+
+        tree.rebuild_folder(
+            "INBOX",
+            FolderMeta {
+                uidvalidity: Some("2".to_string()),
+                uidnext: Some(31),
+            },
+            vec![(30, "a".to_string())],
+        );
+
+        let place = tree.attachment_place("a~file").expect("place followed");
+        assert_eq!(place.uid, 30);
+        assert_eq!(place.folder, "INBOX");
+        assert_eq!(place.path, ["notes.txt"]);
+        assert!(tree.attachment_place("gone~file").is_none());
+        assert_eq!(
+            tree.attachment_place("b~file").expect("other folder").uid,
+            9
+        );
+        assert_eq!(tree.item_for_uid("INBOX", 30), Some("a"));
+        assert_eq!(tree.len(), 2);
+    }
+
+    #[test]
+    fn replace_all_keeps_attachment_places_beside_the_uid_index() {
+        let mut tree = AddressTree::new();
+        tree.record_attachment_places(
+            "msg",
+            "INBOX",
+            3,
+            vec![
+                ("msg~file".to_string(), vec!["notes.txt".to_string()]),
+                (
+                    "msg~member".to_string(),
+                    vec!["logs.tar".to_string(), "a.log".to_string()],
+                ),
+            ],
+        );
+        let mut folders = HashMap::new();
+        folders.insert("INBOX".to_string(), FolderMeta::default());
+        tree.replace_all(vec![("msg".to_string(), address("INBOX", 3))], folders);
+
+        assert_eq!(tree.len(), 1, "the UID index is the mailbox message only");
+        assert_eq!(tree.item_for_uid("INBOX", 3), Some("msg"));
+        assert_eq!(tree.attachment_place("msg"), None);
+        let file = tree.attachment_place("msg~file").expect("file place");
+        assert_eq!(file.path, ["notes.txt"]);
+        assert_eq!(file.uid, 3);
+        assert_eq!(
+            tree.attachment_place("msg~member").expect("member").path,
+            ["logs.tar", "a.log"]
+        );
+
+        // The body was not re-read, and the message is now at UID 8.
+        let mut folders = HashMap::new();
+        folders.insert("INBOX".to_string(), FolderMeta::default());
+        tree.replace_all(vec![("msg".to_string(), address("INBOX", 8))], folders);
+        let file = tree
+            .attachment_place("msg~file")
+            .expect("place followed the UID");
+        assert_eq!(file.uid, 8);
+        assert_eq!(file.path, ["notes.txt"]);
+        assert_eq!(tree.attachment_place("msg~member").expect("member").uid, 8);
+
+        // A re-plan records the places that still exist, at the current address.
+        tree.record_attachment_places(
+            "msg",
+            "INBOX",
+            8,
+            vec![("msg~file".to_string(), vec!["notes.txt".to_string()])],
+        );
+        let mut folders = HashMap::new();
+        folders.insert("INBOX".to_string(), FolderMeta::default());
+        tree.replace_all(vec![("msg".to_string(), address("INBOX", 8))], folders);
+        assert!(tree.attachment_place("msg~member").is_none());
+        assert!(tree.attachment_place("msg~file").is_some());
+
+        // The mailbox message left the snapshot.
+        tree.replace_all(Vec::<(String, ItemAddress)>::new(), HashMap::new());
+        assert!(tree.attachment_place("msg~file").is_none());
+        assert_eq!(tree.len(), 0);
     }
 }

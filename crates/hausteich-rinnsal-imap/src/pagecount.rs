@@ -1,9 +1,13 @@
 //! Page counts for the Docling wait budget (4.4, REQ-114).
 //!
-//! The wait is 30 seconds per page, at least one minute and at most 20 minutes.
-//! The page count is read from the document itself: a PDF's page tree
-//! `/Count`, a presentation's slides, a word-processing file's stored page
-//! count, a spreadsheet's used rows, or one page for a picture. A count that
+//! [`recognize`] decides whether a media type is a document, a picture or
+//! neither. The plan and [`page_count`] both use that decision, so the media
+//! types sent to the Docling conversion process are exactly the ones the page
+//! count handles. The wait is 30 seconds per page, at least one minute and at
+//! most 20 minutes. The page count is read from the document itself: a PDF's
+//! page tree `/Count`, a presentation's slides, a word-processing file's
+//! stored page count, a spreadsheet's used rows, or one page for a picture.
+//! Legacy PowerPoint (`.ppt`) is a document with no page reader. A count that
 //! cannot be read is the ceiling.
 
 use std::io::{Cursor, Read};
@@ -11,6 +15,68 @@ use std::io::{Cursor, Read};
 use calamine::{open_workbook_auto_from_rs, Reader};
 use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
+
+use crate::conversion::ConversionKind;
+
+/// A media type [`recognize`] and [`page_count`] share. The strings live in
+/// one match, [`media_class`].
+#[derive(Clone, Copy)]
+enum MediaClass {
+    Pdf,
+    Word,
+    Odt,
+    Rtf,
+    Spreadsheet,
+    Pptx,
+    Odp,
+    /// Legacy `.ppt`. There is no page reader.
+    LegacyPpt,
+    Picture,
+}
+
+/// The one classification of a media type.
+fn media_class(media_type: &str) -> Option<MediaClass> {
+    match media_type {
+        "application/pdf" => Some(MediaClass::Pdf),
+        "application/msword"
+        | "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
+            Some(MediaClass::Word)
+        }
+        "application/vnd.oasis.opendocument.text" => Some(MediaClass::Odt),
+        "application/rtf" | "application/x-rtf" => Some(MediaClass::Rtf),
+        "application/vnd.ms-excel"
+        | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        | "application/vnd.oasis.opendocument.spreadsheet" => Some(MediaClass::Spreadsheet),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
+            Some(MediaClass::Pptx)
+        }
+        "application/vnd.oasis.opendocument.presentation" => Some(MediaClass::Odp),
+        "application/vnd.ms-powerpoint" => Some(MediaClass::LegacyPpt),
+        other if other.starts_with("image/") => Some(MediaClass::Picture),
+        _ => None,
+    }
+}
+
+/// Decides whether `media_type` is a document, a picture, or neither.
+///
+/// The plan and [`page_count`] call this. A document here is a document for
+/// the Docling conversion process, and a picture is one page.
+pub fn recognize(media_type: &str) -> Option<ConversionKind> {
+    match media_class(media_type) {
+        Some(MediaClass::Picture) => Some(ConversionKind::Picture),
+        Some(
+            MediaClass::Pdf
+            | MediaClass::Word
+            | MediaClass::Odt
+            | MediaClass::Rtf
+            | MediaClass::Spreadsheet
+            | MediaClass::Pptx
+            | MediaClass::Odp
+            | MediaClass::LegacyPpt,
+        ) => Some(ConversionKind::Document),
+        None => None,
+    }
+}
 
 /// Seconds of wait per page.
 pub const SECONDS_PER_PAGE: u64 = 30;
@@ -33,25 +99,27 @@ pub fn budget_seconds(media_type: &str, bytes: &[u8]) -> u64 {
 
 /// The number of pages one document contributes, or `None` when its count
 /// cannot be read (or is missing or zero where the file stores it).
+///
+/// Every document [`recognize`] names has an arm here. Legacy `.ppt` is one of
+/// those documents and has no page reader, so that arm returns `None`.
 pub fn page_count(media_type: &str, bytes: &[u8]) -> Option<u32> {
-    match media_type {
-        "application/pdf" => pdf_pages(bytes),
-        "application/msword"
-        | "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
-            word_pages(bytes)
-        }
-        "application/vnd.oasis.opendocument.text" => odt_pages(bytes),
-        "application/rtf" | "application/x-rtf" => rtf_pages(bytes),
-        "application/vnd.ms-excel"
-        | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        | "application/vnd.oasis.opendocument.spreadsheet" => spreadsheet_pages(bytes),
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
-            pptx_pages(bytes)
-        }
-        "application/vnd.oasis.opendocument.presentation" => odp_pages(bytes),
-        // A picture on its own is one page (REQ-114, 4.5).
-        other if other.starts_with("image/") => Some(1),
-        _ => None,
+    match recognize(media_type) {
+        Some(ConversionKind::Picture) => Some(1),
+        Some(ConversionKind::Document) => match media_class(media_type) {
+            Some(MediaClass::Pdf) => pdf_pages(bytes),
+            Some(MediaClass::Word) => word_pages(bytes),
+            Some(MediaClass::Odt) => odt_pages(bytes),
+            Some(MediaClass::Rtf) => rtf_pages(bytes),
+            Some(MediaClass::Spreadsheet) => spreadsheet_pages(bytes),
+            Some(MediaClass::Pptx) => pptx_pages(bytes),
+            Some(MediaClass::Odp) => odp_pages(bytes),
+            // Legacy .ppt has no page reader. The missing count is the ceiling.
+            Some(MediaClass::LegacyPpt) => None,
+            Some(MediaClass::Picture) | None => {
+                unreachable!("a document media type is not a picture")
+            }
+        },
+        None => None,
     }
 }
 
@@ -243,4 +311,77 @@ fn zip_entry(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
     let mut data = Vec::new();
     file.read_to_end(&mut data).ok()?;
     Some(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attachment::is_document_type;
+
+    /// The document media types, in the order [`media_class`] names them.
+    const DOCUMENTS: &[&str] = &[
+        "application/pdf",
+        "application/msword",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.oasis.opendocument.text",
+        "application/rtf",
+        "application/x-rtf",
+        "application/vnd.ms-excel",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.oasis.opendocument.spreadsheet",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.oasis.opendocument.presentation",
+        "application/vnd.ms-powerpoint",
+    ];
+
+    // Legacy PowerPoint is a document. Bytes that are not a `.ppt` have no
+    // readable count, so the wait is the ceiling. A picture is one page. The
+    // plan's document media types are exactly the ones the page count handles.
+    #[test]
+    fn legacy_powerpoint_is_a_document_and_shares_one_list_with_the_plan() {
+        let bytes = b"not a powerpoint file";
+        assert_eq!(
+            recognize("application/vnd.ms-powerpoint"),
+            Some(ConversionKind::Document)
+        );
+        assert_eq!(page_count("application/vnd.ms-powerpoint", bytes), None);
+        assert_eq!(budget_seconds("application/vnd.ms-powerpoint", bytes), 1200);
+        assert_eq!(MAX_BUDGET_SECONDS, 1200);
+        assert_eq!(page_count("image/png", bytes), Some(1));
+        assert_eq!(recognize("image/png"), Some(ConversionKind::Picture));
+
+        let mut probe: Vec<&str> = DOCUMENTS.to_vec();
+        probe.extend([
+            "image/png",
+            "image/jpeg",
+            "text/plain",
+            "text/html",
+            "application/zip",
+            "application/octet-stream",
+            "message/rfc822",
+        ]);
+        let plan: Vec<&str> = probe
+            .iter()
+            .copied()
+            .filter(|media_type| is_document_type(media_type))
+            .collect();
+        let recognised: Vec<&str> = probe
+            .iter()
+            .copied()
+            .filter(|media_type| recognize(media_type) == Some(ConversionKind::Document))
+            .collect();
+        assert_eq!(
+            plan, DOCUMENTS,
+            "the plan's document media types are the one list"
+        );
+        assert_eq!(
+            recognised, DOCUMENTS,
+            "the page count recognises exactly the document media types"
+        );
+        for media_type in DOCUMENTS {
+            let _count = page_count(media_type, bytes);
+        }
+        assert_eq!(page_count("application/zip", bytes), None);
+        assert_eq!(recognize("text/plain"), None);
+    }
 }
