@@ -20,6 +20,7 @@ use crate::imap::{ImapClient, ImapError, ImapSession};
 use crate::mail::{
     item_id_of, item_id_of_headers, parse_message, version, MailError, ParsedMessage,
 };
+use crate::pagecount;
 use crate::state::{RinnsalState, StateError, StoredSource};
 use crate::tree::{AddressTree, FolderMeta, ItemAddress};
 
@@ -1220,6 +1221,10 @@ impl Rinnsal {
                     name: &item.title,
                     media_type: &item.original_media_type,
                     bytes: &item.original,
+                    budget_seconds: pagecount::budget_seconds(
+                        &item.original_media_type,
+                        &item.original,
+                    ),
                 };
                 let Some(ConvertedPart { format, text }) = self.converter.convert(request).await
                 else {

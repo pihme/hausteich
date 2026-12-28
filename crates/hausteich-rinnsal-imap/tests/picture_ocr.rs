@@ -21,6 +21,7 @@ use hausteich_rinnsal_imap::conversion::{
     ConversionKind, ConversionRequest, ConvertedPart, Converter,
 };
 use hausteich_rinnsal_imap::docling::DoclingConverter;
+use hausteich_rinnsal_imap::pagecount;
 use hausteich_rinnsal_imap::rinnsal::Rinnsal;
 use hausteich_rinnsal_imap::state::{RinnsalState, StoredSource};
 use serde_json::{json, Value};
@@ -1009,6 +1010,7 @@ async fn convert(
             name,
             media_type,
             bytes,
+            budget_seconds: pagecount::budget_seconds(media_type, bytes),
         })
         .await
 }
