@@ -1,10 +1,14 @@
-//! The Docling conversion client (4.4).
+//! The Docling conversion client (4.4, 4.5).
 //!
 //! One file is sent to docling-serve's async file endpoint and the task is
 //! polled until it finishes, while the wait budget from [`crate::pagecount`] is
-//! also the moment this client stops. Only a `success` result with
-//! `document.json_content` becomes an item, and picture data is removed before
-//! the document leaves this process.
+//! also the moment this client stops. A document is delivered only when a
+//! `success` result carries `document.json_content`, and picture data is
+//! removed before the document leaves this process. A standalone picture uses
+//! the same call asking for `text`: the reading in `document.text_content` is
+//! delivered when it holds at least [`MIN_PICTURE_WORDS`] words, and the
+//! Docling document is dropped. Documents and pictures share one queue, so only
+//! one file is open at a time.
 
 use std::fmt;
 use std::sync::Arc;
@@ -30,6 +34,18 @@ use crate::pagecount;
 
 /// The format a converted document is delivered as.
 pub const DOCLING_FORMAT: &str = "application/vnd.docling.document+json";
+
+/// The format a picture's reading is delivered as (4.5).
+pub const OCR_FORMAT: &str = "text/plain";
+
+/// The fewest whitespace-separated words on a picture that make it an item
+/// (4.5, REQ-38). The 15-word rule is the only relevance rule.
+pub const MIN_PICTURE_WORDS: usize = 15;
+
+/// The format a document conversion asks for.
+const DOCUMENT_FORMATS: &str = "json";
+/// The format a picture call asks for: the reading, not a document.
+const PICTURE_FORMATS: &str = "text";
 
 /// How often the client asks a running task for its status.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -150,15 +166,11 @@ impl DoclingConverter {
         request: ConversionRequest<'_>,
         timeout_seconds: u64,
     ) -> Result<Option<ConvertedPart>, DoclingError> {
-        let task_id = self.submit(request, timeout_seconds).await?;
-        loop {
-            match self.poll(&task_id).await? {
-                status if status == "success" => break,
-                status if matches!(status.as_str(), "failure" | "partial_success" | "skipped") => {
-                    return Ok(None)
-                }
-                _ => tokio::time::sleep(POLL_INTERVAL).await,
-            }
+        let task_id = self
+            .submit(request, timeout_seconds, DOCUMENT_FORMATS)
+            .await?;
+        if !self.wait_for_success(&task_id).await? {
+            return Ok(None);
         }
         let result = self.result(&task_id).await?;
         if result.get("status").and_then(Value::as_str) != Some("success") {
@@ -178,12 +190,59 @@ impl DoclingConverter {
         }))
     }
 
+    /// Reads a standalone picture (4.5). The same async call asks for text, and
+    /// the answer is the OCR reading in `text_content`; the Docling document is
+    /// dropped. A reading below [`MIN_PICTURE_WORDS`] is no item.
+    async fn read_picture(
+        &self,
+        request: ConversionRequest<'_>,
+        timeout_seconds: u64,
+    ) -> Result<Option<ConvertedPart>, DoclingError> {
+        let task_id = self
+            .submit(request, timeout_seconds, PICTURE_FORMATS)
+            .await?;
+        if !self.wait_for_success(&task_id).await? {
+            return Ok(None);
+        }
+        let result = self.result(&task_id).await?;
+        if result.get("status").and_then(Value::as_str) != Some("success") {
+            return Ok(None);
+        }
+        let Some(text) = result
+            .get("document")
+            .and_then(|document| document.get("text_content"))
+            .and_then(Value::as_str)
+        else {
+            return Ok(None);
+        };
+        if text.split_whitespace().count() < MIN_PICTURE_WORDS {
+            return Ok(None);
+        }
+        Ok(Some(ConvertedPart {
+            format: OCR_FORMAT.to_string(),
+            text: text.to_string(),
+        }))
+    }
+
+    /// Polls a task until it reports a terminal status. `true` is `success`;
+    /// every other terminal status is no item.
+    async fn wait_for_success(&self, task_id: &str) -> Result<bool, DoclingError> {
+        loop {
+            match self.poll(task_id).await?.as_str() {
+                "success" => return Ok(true),
+                "failure" | "partial_success" | "skipped" => return Ok(false),
+                _ => tokio::time::sleep(POLL_INTERVAL).await,
+            }
+        }
+    }
+
     async fn submit(
         &self,
         request: ConversionRequest<'_>,
         timeout_seconds: u64,
+        to_formats: &str,
     ) -> Result<String, DoclingError> {
-        let (content_type, body) = multipart(request, timeout_seconds);
+        let (content_type, body) = multipart(request, timeout_seconds, to_formats);
         let response = self
             .send(
                 Method::POST,
@@ -273,18 +332,17 @@ impl DoclingConverter {
 impl Converter for DoclingConverter {
     fn convert<'a>(&'a self, request: ConversionRequest<'a>) -> ConversionFuture<'a> {
         Box::pin(async move {
-            if request.kind != ConversionKind::Document {
-                // A standalone picture is the OCR call (4.5), not this one.
-                return None;
-            }
             let seconds = pagecount::budget_seconds(request.media_type, request.bytes);
+            // One file at a time, pictures included: a picture call waits while
+            // a document conversion is open and the other way round (REQ-55).
             let _permit = self.queue.lock().await;
-            match tokio::time::timeout(
-                Duration::from_secs(seconds),
-                self.convert_document(request, seconds),
-            )
-            .await
-            {
+            let call = async {
+                match request.kind {
+                    ConversionKind::Document => self.convert_document(request, seconds).await,
+                    ConversionKind::Picture => self.read_picture(request, seconds).await,
+                }
+            };
+            match tokio::time::timeout(Duration::from_secs(seconds), call).await {
                 Ok(Ok(converted)) => converted,
                 Ok(Err(_)) | Err(_) => None,
             }
@@ -343,11 +401,16 @@ fn checked_task_id(task_id: &str) -> Result<(), DoclingError> {
 }
 
 /// Builds the async file request: the options of REQ-113, the page budget of
-/// REQ-114, and one `files` part.
-fn multipart(request: ConversionRequest<'_>, timeout_seconds: u64) -> (String, Vec<u8>) {
+/// REQ-114, and one `files` part. A picture call is the same request with
+/// `to_formats=text` (REQ-115); only the format asked for differs.
+fn multipart(
+    request: ConversionRequest<'_>,
+    timeout_seconds: u64,
+    to_formats: &str,
+) -> (String, Vec<u8>) {
     let mut body = Vec::new();
     let fields: [(&str, &str); 17] = [
-        ("to_formats", "json"),
+        ("to_formats", to_formats),
         ("image_export_mode", "placeholder"),
         ("include_images", "false"),
         ("do_ocr", "true"),

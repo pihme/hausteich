@@ -804,8 +804,8 @@ async fn a_later_body_read_retries_a_part_with_no_item() {
     assert_eq!(item["container"], "Archive");
 }
 
-// TC-51, TC-113: text parts pass through and a standalone picture is not sent
-// as a document with `to_formats=json`.
+// TC-51, TC-113: text parts pass through, and a standalone picture goes to the
+// OCR call asking for text (4.5), never as a document with `to_formats=json`.
 #[tokio::test]
 async fn text_and_standalone_pictures_are_not_sent_as_documents() {
     let mock = MockDocling::start(KEY, DoclingBehavior::default()).await;
@@ -817,8 +817,18 @@ async fn text_and_standalone_pictures_are_not_sent_as_documents() {
     let h = harness(raw, "report@example.test", Some(docling(&mock))).await;
     h.sync().await;
 
+    let posts = mock.posts();
+    assert_eq!(posts.len(), 1, "only the picture was sent");
+    assert_eq!(posts[0].files[0].filename, "photo.png");
+    assert_eq!(
+        posts[0].field("to_formats"),
+        Some("text"),
+        "a picture is read, not converted into a document"
+    );
     assert!(
-        mock.posts().is_empty(),
+        posts
+            .iter()
+            .all(|request| request.field("to_formats") != Some("json")),
         "no document conversion was requested"
     );
     let message = h.message().await;
@@ -827,5 +837,8 @@ async fn text_and_standalone_pictures_are_not_sent_as_documents() {
     let items = h.items().await;
     let notes = attachment_id(&h.message_id, "notes.txt");
     assert_eq!(items[&notes]["format"], "text/plain");
-    assert!(!items.contains_key(&attachment_id(&h.message_id, "photo.png")));
+    assert!(
+        !items.contains_key(&attachment_id(&h.message_id, "photo.png")),
+        "the empty reading leaves the picture listed"
+    );
 }

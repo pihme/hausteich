@@ -3,8 +3,8 @@
 //! The wait is 30 seconds per page, at least one minute and at most 20 minutes.
 //! The page count is read from the document itself: a PDF's page tree
 //! `/Count`, a presentation's slides, a word-processing file's stored page
-//! count, or a spreadsheet's used rows. A count that cannot be read is the
-//! ceiling.
+//! count, a spreadsheet's used rows, or one page for a picture. A count that
+//! cannot be read is the ceiling.
 
 use std::io::{Cursor, Read};
 use std::time::Duration;
@@ -55,6 +55,8 @@ pub fn page_count(media_type: &str, bytes: &[u8]) -> Option<u32> {
             pptx_pages(bytes)
         }
         "application/vnd.oasis.opendocument.presentation" => odp_pages(bytes),
+        // A picture on its own is one page (REQ-114, 4.5).
+        other if other.starts_with("image/") => Some(1),
         _ => None,
     }
 }
