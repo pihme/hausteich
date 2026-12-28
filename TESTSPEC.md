@@ -470,7 +470,7 @@ Unless a case says otherwise:
 
 ## REQ-113
 
-- **TC-113** A PDF or office conversion requests JSON, placeholder images, OCR in `auto` for English, German, Spanish and Portuguese, the standard pipeline, heading levels and accurate tables; only `status: success` delivers `json_content`. (Later cut.)
+- **TC-113** A PDF or office conversion requests JSON, placeholder images, OCR with EasyOCR (`ocr_preset=easyocr`) for English, German, Spanish and Portuguese, the standard pipeline, heading levels and accurate tables; only `status: success` delivers `json_content`. (Later cut.)
 
 ## REQ-114
 
@@ -478,7 +478,7 @@ Unless a case says otherwise:
 
 ## REQ-115
 
-- **TC-115** A standalone picture uses the async call with `to_formats=text`; the 15-word count is on that text; the Docling document is not stored; the budget is one page. (Later cut.)
+- **TC-115** A standalone picture uses the async call with `to_formats=text` and the same OCR settings (EasyOCR, `en`, `de`, `es` and `pt`); the 15-word count is on that text; the Docling document is not stored; the budget is one page. (Later cut.)
 
 ## REQ-116
 
