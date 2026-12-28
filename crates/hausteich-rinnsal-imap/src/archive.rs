@@ -337,14 +337,40 @@ fn scan_zip(
             walk.account(size);
             continue;
         }
-        let Some(bytes) = take_bytes(walk.wants_bytes(size), |data| {
-            file.read_to_end(data).is_ok()
-        }) else {
-            break;
-        };
-        if let Some(done) = keep_member(&mut walk, action, name, size, bytes) {
-            return done;
+        let wants_bytes = walk.wants_bytes(size);
+        let mut data = Vec::new();
+        let mut read_ok = true;
+        if wants_bytes {
+            // The header-declared size is not trusted: read at most one byte
+            // past the member limit, so a member that decompresses to more
+            // than it declares is detected without buffering all of it.
+            let cap = limits.max_member_bytes.saturating_add(1);
+            read_ok = (&mut file).take(cap).read_to_end(&mut data).is_ok();
         }
+        let actual = data.len() as u64;
+        let oversized = wants_bytes && actual > limits.max_member_bytes;
+        if wants_bytes && !read_ok && !oversized {
+            // An unreadable member ends the walk; the members before it stay.
+            break;
+        }
+        // Count the bytes actually decompressed when they exceed the declared
+        // size, so a lying header cannot slip past the total budget.
+        let counted = if wants_bytes { size.max(actual) } else { size };
+        if walk.total_bytes.saturating_add(counted) > limits.max_total_bytes {
+            break;
+        }
+        let bytes = if !wants_bytes || oversized {
+            // Listed without bytes, like a member declared above the limit.
+            None
+        } else {
+            note_member_read();
+            Some(data)
+        };
+        if matches!(action, Scan::Take) {
+            return vec![Member { name, size, bytes }];
+        }
+        walk.account(counted);
+        walk.members.push(Member { name, size, bytes });
     }
     walk.finish()
 }
@@ -553,5 +579,125 @@ mod tests {
         assert_eq!(member_name("logs\\a.log").as_deref(), Some("logs/a.log"));
         assert_eq!(member_name("/logs/a.log").as_deref(), Some("logs/a.log"));
         assert_eq!(member_name(""), None);
+    }
+
+    fn zip_with_files(files: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in files {
+            writer
+                .start_file(
+                    *name,
+                    zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated),
+                )
+                .expect("zip entry");
+            writer.write_all(data).expect("zip write");
+        }
+        writer.finish().expect("zip finish").into_inner()
+    }
+
+    /// Rewrites the uncompressed size of `member` in its local file header and
+    /// in its central directory entry, so the header declares `declared` bytes.
+    fn declare_uncompressed_size(zip: &mut [u8], member: &str, declared: u32) {
+        let mut patched = 0;
+        for i in 0..zip.len().saturating_sub(4) {
+            let (name_len_at, name_at, size_at) = match &zip[i..i + 4] {
+                b"PK\x03\x04" => (i + 26, i + 30, i + 22),
+                b"PK\x01\x02" => (i + 28, i + 46, i + 24),
+                _ => continue,
+            };
+            let name_len =
+                usize::from(u16::from_le_bytes([zip[name_len_at], zip[name_len_at + 1]]));
+            if zip.get(name_at..name_at + name_len) == Some(member.as_bytes()) {
+                zip[size_at..size_at + 4].copy_from_slice(&declared.to_le_bytes());
+                patched += 1;
+            }
+        }
+        assert_eq!(patched, 2, "local header and central directory entry");
+    }
+
+    fn listing(members: &[Member]) -> Vec<(&str, Option<&[u8]>)> {
+        members
+            .iter()
+            .map(|m| (m.name.as_str(), m.bytes.as_deref()))
+            .collect()
+    }
+
+    #[test]
+    fn a_zip_is_listed_with_its_member_bytes() {
+        let bytes = zip_with_files(&[("a.log", b"aaaaa"), ("b.log", b"bbbbb")]);
+        let members = open(ArchiveKind::Zip, &bytes, &ArchiveLimits::default());
+        assert_eq!(
+            listing(&members),
+            [
+                ("a.log", Some(&b"aaaaa"[..])),
+                ("b.log", Some(&b"bbbbb"[..]))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_zip_member_declared_above_the_member_limit_is_listed_without_bytes() {
+        let bytes = zip_with_files(&[("big.log", &[b'x'; 2_000]), ("c.log", b"c")]);
+        let limits = ArchiveLimits {
+            max_member_bytes: 1_000,
+            ..ArchiveLimits::default()
+        };
+        let members = open(ArchiveKind::Zip, &bytes, &limits);
+        assert_eq!(
+            listing(&members),
+            [("big.log", None), ("c.log", Some(&b"c"[..]))]
+        );
+    }
+
+    // #72: the header declares a small size, the member decompresses to far
+    // more. Whatever the zip reader reports, the member's bytes are never
+    // delivered and no delivered member is above the member limit.
+    #[test]
+    fn a_zip_member_whose_header_understates_its_size_is_never_delivered_above_the_limit() {
+        let bomb = vec![b'x'; 20_000];
+        for declared in [10, 1_000] {
+            let mut bytes = zip_with_files(&[
+                ("a.log", b"aaaaa"),
+                ("bomb.log", &bomb),
+                ("c.log", b"ccccc"),
+            ]);
+            declare_uncompressed_size(&mut bytes, "bomb.log", declared);
+            let limits = ArchiveLimits {
+                max_member_bytes: 1_000,
+                ..ArchiveLimits::default()
+            };
+            let members = open(ArchiveKind::Zip, &bytes, &limits);
+            assert_eq!(
+                members
+                    .first()
+                    .map(|m| (m.name.as_str(), m.bytes.as_deref())),
+                Some(("a.log", Some(&b"aaaaa"[..]))),
+                "declared {declared}: the member before the lying one is kept"
+            );
+            for member in &members {
+                if member.name == "bomb.log" {
+                    assert_eq!(
+                        member.bytes, None,
+                        "declared {declared}: the lying member is listed without bytes"
+                    );
+                }
+                if let Some(data) = &member.bytes {
+                    assert!(
+                        data.len() as u64 <= limits.max_member_bytes,
+                        "declared {declared}: {} is delivered with {} bytes",
+                        member.name,
+                        data.len()
+                    );
+                }
+            }
+            let named =
+                read_named_member(ArchiveKind::Zip, &bytes, &limits, |name| name == "bomb.log");
+            assert!(
+                named.is_none_or(|member| member.bytes.is_none()),
+                "declared {declared}: the lying member is not delivered by name"
+            );
+        }
     }
 }
