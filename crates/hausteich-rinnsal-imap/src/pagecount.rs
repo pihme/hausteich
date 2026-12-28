@@ -7,7 +7,6 @@
 //! cannot be read is the ceiling.
 
 use std::io::{Cursor, Read};
-use std::time::Duration;
 
 use calamine::{open_workbook_auto_from_rs, Reader};
 use quick_xml::events::Event;
@@ -30,11 +29,6 @@ pub fn budget_seconds(media_type: &str, bytes: &[u8]) -> u64 {
         .filter(|pages| *pages > 0)
         .unwrap_or(CEILING_PAGES);
     (u64::from(pages) * SECONDS_PER_PAGE).clamp(MIN_BUDGET_SECONDS, MAX_BUDGET_SECONDS)
-}
-
-/// The wait budget as a duration, for the moment the client stops waiting.
-pub fn budget(media_type: &str, bytes: &[u8]) -> Duration {
-    Duration::from_secs(budget_seconds(media_type, bytes))
 }
 
 /// The number of pages one document contributes, or `None` when its count
