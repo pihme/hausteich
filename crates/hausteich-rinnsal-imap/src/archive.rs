@@ -337,14 +337,40 @@ fn scan_zip(
             walk.account(size);
             continue;
         }
-        let Some(bytes) = take_bytes(walk.wants_bytes(size), |data| {
-            file.read_to_end(data).is_ok()
-        }) else {
-            break;
-        };
-        if let Some(done) = keep_member(&mut walk, action, name, size, bytes) {
-            return done;
+        let wants_bytes = walk.wants_bytes(size);
+        let mut data = Vec::new();
+        let mut read_ok = true;
+        if wants_bytes {
+            // The header-declared size is not trusted: read at most one byte
+            // past the member limit, so a member that decompresses to more
+            // than it declares is detected without buffering all of it.
+            let cap = limits.max_member_bytes.saturating_add(1);
+            read_ok = (&mut file).take(cap).read_to_end(&mut data).is_ok();
         }
+        let actual = data.len() as u64;
+        let oversized = wants_bytes && actual > limits.max_member_bytes;
+        if wants_bytes && !read_ok && !oversized {
+            // An unreadable member ends the walk; the members before it stay.
+            break;
+        }
+        // Count the bytes actually decompressed when they exceed the declared
+        // size, so a lying header cannot slip past the total budget.
+        let counted = if wants_bytes { size.max(actual) } else { size };
+        if walk.total_bytes.saturating_add(counted) > limits.max_total_bytes {
+            break;
+        }
+        let bytes = if !wants_bytes || oversized {
+            // Listed without bytes, like a member declared above the limit.
+            None
+        } else {
+            note_member_read();
+            Some(data)
+        };
+        if matches!(action, Scan::Take) {
+            return vec![Member { name, size, bytes }];
+        }
+        walk.account(counted);
+        walk.members.push(Member { name, size, bytes });
     }
     walk.finish()
 }
