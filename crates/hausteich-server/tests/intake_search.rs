@@ -1582,6 +1582,83 @@ async fn tc_17_tc_92_replacement_drops_old_only_token_from_search() {
             .contains("newword only in the second version")));
 }
 
+// TC-92: re-delivering one external id under a new version replaces what a
+// search finds: the new text and title are returned, the old text is gone. The
+// first-cut suite only checks this through a folder move; this is the intake
+// path on its own.
+#[tokio::test]
+async fn tc_92_a_new_version_replaces_the_searchable_text_and_title() {
+    let ts = TestServer::start().await;
+    let source = approve_source(&ts, "INBOX", "mail").await;
+
+    let first = json!({
+        "version": "INBOX/1",
+        "format": "text/plain",
+        "title": "Old dispatch title",
+        "text": "The clockworklark dispatch says the first thing."
+    });
+    assert_eq!(put_item(&ts, &source, "msg-92", &first).await.status, 201);
+    let old_hit = search(&ts, &json!({"query": "clockworklark", "limit": 10})).await;
+    assert_eq!(old_hit.status, 200);
+    let old_hit: Value = old_hit.json().expect("search JSON");
+    assert_eq!(
+        old_hit["hits"].as_array().unwrap().len(),
+        1,
+        "the delivered text is searchable: {old_hit}"
+    );
+
+    let second = json!({
+        "version": "Archive/1",
+        "format": "text/plain",
+        "title": "New dispatch title",
+        "text": "The sunbeamferry dispatch says the second thing."
+    });
+    let replaced = put_item(&ts, &source, "msg-92", &second).await;
+    assert_eq!(replaced.status, 200, "body: {}", replaced.text());
+
+    let fresh = search(&ts, &json!({"query": "sunbeamferry", "limit": 10})).await;
+    assert_eq!(fresh.status, 200);
+    let fresh: Value = fresh.json().expect("search JSON");
+    let hits = fresh["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "the new text is one hit: {fresh}");
+    assert_eq!(hits[0]["id"], "msg-92");
+    assert_eq!(hits[0]["version"], "Archive/1");
+    assert_eq!(hits[0]["title"], "New dispatch title");
+    let passages: Vec<&str> = hits[0]["passages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|passage| passage["text"].as_str().expect("passage text"))
+        .collect();
+    assert!(
+        passages
+            .iter()
+            .any(|passage| passage.contains("sunbeamferry")),
+        "the hit carries the new text: {passages:?}"
+    );
+    assert!(
+        !passages
+            .iter()
+            .any(|passage| passage.contains("clockworklark")),
+        "the old text is gone from the hit: {passages:?}"
+    );
+
+    let stale = search(&ts, &json!({"query": "clockworklark", "limit": 10})).await;
+    assert_eq!(stale.status, 200);
+    let stale: Value = stale.json().expect("search JSON");
+    assert!(
+        stale["hits"].as_array().unwrap().is_empty(),
+        "the old text is no longer found: {stale}"
+    );
+
+    let stored: Value = get_item(&ts, &source, "msg-92")
+        .await
+        .json()
+        .expect("item JSON");
+    assert_eq!(stored["text"], second["text"]);
+    assert_eq!(stored["title"], second["title"]);
+}
+
 // TC-12, TC-14, TC-17, TC-90, TC-92: a new version replaces text, all common
 // and custom fields (including role, parent and locator), chunks and search
 // metadata with the same stable document id; failed replacements leave the old
