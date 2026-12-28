@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 use crate::fetch::{FetchOutcome, FetchTask, OnlineGuard, FETCH_RESULT_MEDIA_TYPE};
 use crate::search::{SearchError, SearchFilters, SearchRequest};
 use crate::storage::{
-    ItemInput, ItemPatch, PutItemOutcome, SearchHit, StorageError, StoredItem,
+    ItemInput, ItemPatch, ItemSummary, PutItemOutcome, SearchHit, StorageError, StoredItem,
     DEFAULT_ITEM_LIST_LIMIT, MAX_ITEM_LIST_LIMIT,
 };
 use crate::AppState;
@@ -533,10 +533,7 @@ pub(super) async fn list_items(
     let storage = state.storage.clone();
     match run_storage(move || storage.list_items(&source_id, after.as_deref(), limit)).await {
         Ok(items) => {
-            let items: Vec<Value> = items
-                .into_iter()
-                .map(|item| json!({"id": item.id, "version": item.version}))
-                .collect();
+            let items: Vec<Value> = items.iter().map(item_summary_json).collect();
             (StatusCode::OK, Json(json!({"items": items}))).into_response()
         }
         Err(response) => response,
@@ -879,6 +876,29 @@ fn item_json(item: &StoredItem, include_text: bool) -> Value {
     object.insert("locator".to_string(), json!(item.locator));
     object.insert("fields".to_string(), Value::Object(item.fields.clone()));
     Value::Object(object)
+}
+
+fn item_summary_json(item: &ItemSummary) -> Value {
+    let mut object = Map::new();
+    object.insert("id".to_string(), json!(item.id));
+    object.insert("version".to_string(), json!(item.version));
+    insert_optional(&mut object, "title", &item.title);
+    insert_optional(&mut object, "author", &item.author);
+    insert_optional(&mut object, "date", &item.date);
+    insert_optional(&mut object, "container", &item.container);
+    object.insert("tags".to_string(), json!(item.tags));
+    object.insert("privacy".to_string(), json!(item.privacy));
+    insert_optional(&mut object, "role", &item.role);
+    insert_optional(&mut object, "parent", &item.parent);
+    insert_optional(&mut object, "locator", &item.locator);
+    object.insert("fields".to_string(), Value::Object(item.fields.clone()));
+    Value::Object(object)
+}
+
+fn insert_optional(object: &mut Map<String, Value>, key: &str, value: &Option<String>) {
+    if let Some(value) = value {
+        object.insert(key.to_string(), json!(value));
+    }
 }
 
 fn hit_json(hit: &SearchHit) -> Value {
