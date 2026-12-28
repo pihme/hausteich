@@ -5,10 +5,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hausteich_client::{ClientError, FetchTask, PinnedClient, ProposedSource, RegistrationState};
+use hausteich_client::{
+    ClientError, FetchTask, ItemPayload, ItemSummary, PinnedClient, ProposedSource,
+    RegistrationState,
+};
 
+use crate::attachment::{PlannedContent, PlannedItem};
 use crate::cache::ContentCache;
 use crate::config::{ConfigError, MailboxConfig, RinnsalConfig};
+use crate::conversion::{ConversionRequest, ConvertedPart, Converter, NotConfigured};
 use crate::imap::{ImapClient, ImapError, ImapSession};
 use crate::mail::{
     item_id_of, item_id_of_headers, parse_message, version, MailError, ParsedMessage,
@@ -26,6 +31,19 @@ pub const CONTENT_CACHE_CAPACITY: usize = 64;
 /// Bound on the total bytes the content cache holds, so memory stays bounded
 /// regardless of how large individual bodies are.
 pub const CONTENT_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// One resolved original: its media type and its bytes.
+#[derive(Debug, Clone)]
+struct Original {
+    media_type: String,
+    bytes: Arc<Vec<u8>>,
+}
+
+/// The mailbox message an attachment item hangs from, taken from its locator.
+/// A message item has no `~` in its id and is not an attachment.
+fn attachment_root<'a>(item_id: &str, locator: Option<&'a str>) -> Option<&'a str> {
+    item_id.contains('~').then_some(locator).flatten()
+}
 
 /// Outcome of ensuring the Rinnsal is registered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,11 +234,23 @@ pub struct Rinnsal {
     /// One content cache per mailbox, keyed by item id inside that mailbox.
     /// The same item id in two mailboxes must not share a cached body.
     caches: Arc<Mutex<HashMap<String, ContentCache>>>,
+    /// The conversion processes the attachment tree asks about. Without one,
+    /// every part that needs a conversion stays in the list.
+    converter: Arc<dyn Converter>,
 }
 
 impl Rinnsal {
     /// Validates the config and prepares the pinned Hausteich client.
     pub fn new(config: RinnsalConfig) -> Result<Self, RinnsalError> {
+        Self::with_converter(config, Arc::new(NotConfigured))
+    }
+
+    /// Validates the config and uses `converter` for the parts that need the
+    /// Docling conversion process or OCR (4.4, 4.5).
+    pub fn with_converter(
+        config: RinnsalConfig,
+        converter: Arc<dyn Converter>,
+    ) -> Result<Self, RinnsalError> {
         config.validate()?;
         let client = PinnedClient::new(&config.server_url, &config.fingerprint)?;
         Ok(Self {
@@ -228,6 +258,7 @@ impl Rinnsal {
             client,
             trees: Arc::new(Mutex::new(HashMap::new())),
             caches: Arc::new(Mutex::new(HashMap::new())),
+            converter,
         })
     }
 
@@ -390,10 +421,8 @@ impl Rinnsal {
         mailbox: &MailboxConfig,
         task: FetchTask,
     ) -> Result<(), RinnsalError> {
-        let raw = self
-            .original_for(mailbox, &task.id, task.locator.as_deref())
-            .await?;
-        let response = match raw {
+        let original = self.original_for_task(source, mailbox, &task).await?;
+        let response = match original {
             None => self
                 .client
                 .put_fetch_gone(&source.id, &task.fetch_id, &source.token)
@@ -405,13 +434,13 @@ impl Rinnsal {
                     item_id: task.id.clone(),
                     source: Box::new(err),
                 }),
-            Some(bytes) if bytes.len() > MAX_ORIGINAL_BYTES => self
+            Some(original) if original.bytes.len() > MAX_ORIGINAL_BYTES => self
                 .client
                 .put_fetch_too_large(
                     &source.id,
                     &task.fetch_id,
                     &source.token,
-                    Some(bytes.len() as u64),
+                    Some(original.bytes.len() as u64),
                 )
                 .await
                 .map_err(|err| RinnsalError::FetchDeliveryClient {
@@ -421,14 +450,14 @@ impl Rinnsal {
                     item_id: task.id.clone(),
                     source: Box::new(err),
                 }),
-            Some(bytes) => self
+            Some(original) => self
                 .client
                 .put_fetch_original(
                     &source.id,
                     &task.fetch_id,
                     &source.token,
-                    "message/rfc822",
-                    bytes.as_slice(),
+                    &original.media_type,
+                    original.bytes.as_slice(),
                 )
                 .await
                 .map_err(|err| RinnsalError::FetchDeliveryClient {
@@ -457,6 +486,99 @@ impl Rinnsal {
                 body: response.text(),
             }),
         }
+    }
+
+    /// Resolves one fetch: a message item is served its raw message, an
+    /// attachment item the part its id names.
+    async fn original_for_task(
+        &self,
+        source: &StoredSource,
+        mailbox: &MailboxConfig,
+        task: &FetchTask,
+    ) -> Result<Option<Original>, RinnsalError> {
+        if let Some(root_id) = attachment_root(&task.id, task.locator.as_deref()) {
+            return self
+                .attachment_original(source, mailbox, &task.id, root_id)
+                .await;
+        }
+        Ok(self
+            .original_for(mailbox, &task.id, task.locator.as_deref())
+            .await?
+            .map(|bytes| Original {
+                media_type: "message/rfc822".to_string(),
+                bytes,
+            }))
+    }
+
+    /// Serves the original of one attachment item: the part's decoded bytes and
+    /// media type. The part is found by re-reading the mailbox message the tree
+    /// hangs from and planning its attachments again, so the id decides and a
+    /// locator is never trusted on its own.
+    async fn attachment_original(
+        &self,
+        source: &StoredSource,
+        mailbox: &MailboxConfig,
+        item_id: &str,
+        root_id: &str,
+    ) -> Result<Option<Original>, RinnsalError> {
+        let Some(raw) = self.root_message(source, mailbox, root_id).await? else {
+            return Ok(None);
+        };
+        if item_id_of(&raw).as_deref() != Some(root_id) {
+            return Ok(None);
+        }
+        let folder = self
+            .with_tree(&mailbox.name, |tree| {
+                tree.get(root_id).map(|address| address.folder.clone())
+            })
+            .unwrap_or_default();
+        let parsed = parse_message(&raw, &folder, &[]).map_err(|source| RinnsalError::Mail {
+            mailbox: mailbox.name.clone(),
+            folder,
+            source,
+        })?;
+        Ok(parsed
+            .attachments
+            .into_iter()
+            .find(|item| item.id == item_id)
+            .map(|item| Original {
+                media_type: item.original_media_type,
+                bytes: item.original,
+            }))
+    }
+
+    /// The raw bytes of a mailbox message: from the address tree or the content
+    /// cache, else found again by the Message-ID the pond holds for it.
+    async fn root_message(
+        &self,
+        source: &StoredSource,
+        mailbox: &MailboxConfig,
+        root_id: &str,
+    ) -> Result<Option<Arc<Vec<u8>>>, RinnsalError> {
+        if let Some(bytes) = self.original_for(mailbox, root_id, None).await? {
+            return Ok(Some(bytes));
+        }
+        let locator = self.stored_locator(source, root_id).await?;
+        self.original_for(mailbox, root_id, locator.as_deref())
+            .await
+    }
+
+    /// The locator Hausteich holds for one item, which is the Message-ID of a
+    /// mailbox message.
+    async fn stored_locator(
+        &self,
+        source: &StoredSource,
+        item_id: &str,
+    ) -> Result<Option<String>, RinnsalError> {
+        let response = self.client.get_item(&source.id, item_id).await?;
+        if response.status != 200 {
+            return Ok(None);
+        }
+        let item: serde_json::Value = response.json()?;
+        Ok(item
+            .get("locator")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string))
     }
 
     /// Serves one original: from the LRU cache when the address tree still
@@ -702,9 +824,9 @@ impl Rinnsal {
                 source,
             })?;
 
-        // The pond's current versions, once per mailbox, against which the
+        // The pond's current items, once per mailbox, against which the
         // reconcile decides whether an item is new, changed or unchanged.
-        let pond_versions = self.pond_versions(stored).await?;
+        let pond = self.pond_items(stored).await?;
 
         // Reconcile each folder incrementally against the address tree. The
         // tree holds each item's (folder, UID, flags), so a folder can be
@@ -835,7 +957,7 @@ impl Rinnsal {
 
                 // The version is a pure function of folder and flags, so an
                 // unchanged message is recognised without reading its body.
-                if pond_versions.get(&item_id).map(String::as_str)
+                if pond.get(&item_id).map(|known| known.version.as_str())
                     == Some(version(&folder, &flags).as_str())
                 {
                     unchanged += 1;
@@ -884,44 +1006,26 @@ impl Rinnsal {
         let messages = present.len();
 
         let mut delivered = 0;
-        for parsed in to_deliver {
-            let response = self
-                .client
-                .put_item(&stored.id, &parsed.item_id, &stored.token, &parsed.payload)
-                .await
-                .map_err(|source| RinnsalError::DeliveryClient {
-                    source_name: stored.name.clone(),
-                    source_id: stored.id.clone(),
-                    item_id: parsed.item_id.clone(),
-                    source: Box::new(source),
-                })?;
-            match response.status {
-                200 | 201 => delivered += 1,
-                401 | 403 => {
-                    return Err(RinnsalError::SourceTokenRejected {
-                        source_name: stored.name.clone(),
-                        source_id: stored.id.clone(),
-                        status: response.status,
-                        body: response.text(),
-                    })
-                }
-                status => {
-                    return Err(RinnsalError::DeliveryRejected {
-                        source_name: stored.name.clone(),
-                        source_id: stored.id.clone(),
-                        item_id: parsed.item_id.clone(),
-                        status,
-                        body: response.text(),
-                    })
+        // For every message whose body was read, the ids its current attachment
+        // list names. An attachment item under that message that is not listed
+        // has disappeared from its parent.
+        let mut listed_children: HashMap<String, HashSet<String>> = HashMap::new();
+        for parsed in &to_deliver {
+            self.put_tree_item(stored, &parsed.item_id, &parsed.payload)
+                .await?;
+            delivered += 1;
+            let mut listed = HashSet::new();
+            for item in &parsed.attachments {
+                listed.insert(item.id.clone());
+                if self.deliver_attachment(stored, item, &pond).await? {
+                    delivered += 1;
                 }
             }
+            listed_children.insert(parsed.item_id.clone(), listed);
         }
 
         let mut deleted = 0;
-        for item_id in pond_versions
-            .keys()
-            .filter(|item_id| !present.contains_key(*item_id))
-        {
+        for item_id in &self.disappeared_items(&pond, &present, &listed_children) {
             let response = self
                 .client
                 .delete_item(&stored.id, item_id, &stored.token)
@@ -971,11 +1075,134 @@ impl Rinnsal {
         })
     }
 
-    /// Lists a source's items from the pond and returns their versions by id.
-    async fn pond_versions(
+    /// Delivers one item to the pond and maps a rejection to the failure the
+    /// sync reports.
+    async fn put_tree_item(
         &self,
         stored: &StoredSource,
-    ) -> Result<BTreeMap<String, String>, RinnsalError> {
+        item_id: &str,
+        payload: &ItemPayload,
+    ) -> Result<(), RinnsalError> {
+        let response = self
+            .client
+            .put_item(&stored.id, item_id, &stored.token, payload)
+            .await
+            .map_err(|source| RinnsalError::DeliveryClient {
+                source_name: stored.name.clone(),
+                source_id: stored.id.clone(),
+                item_id: item_id.to_string(),
+                source: Box::new(source),
+            })?;
+        match response.status {
+            200 | 201 => Ok(()),
+            401 | 403 => Err(RinnsalError::SourceTokenRejected {
+                source_name: stored.name.clone(),
+                source_id: stored.id.clone(),
+                status: response.status,
+                body: response.text(),
+            }),
+            status => Err(RinnsalError::DeliveryRejected {
+                source_name: stored.name.clone(),
+                source_id: stored.id.clone(),
+                item_id: item_id.to_string(),
+                status,
+                body: response.text(),
+            }),
+        }
+    }
+
+    /// Delivers one attachment item. `false` means the part stays in its
+    /// parent's list only: its bytes are already stored, or the conversion
+    /// process did not return a document.
+    async fn deliver_attachment(
+        &self,
+        stored: &StoredSource,
+        item: &PlannedItem,
+        pond: &BTreeMap<String, ItemSummary>,
+    ) -> Result<bool, RinnsalError> {
+        if pond
+            .get(&item.id)
+            .map(|known| known.version == item.version)
+            .unwrap_or(false)
+        {
+            // The same bytes are stored already: no delivery and no conversion.
+            return Ok(false);
+        }
+        let (format, text) = match &item.content {
+            PlannedContent::Text { format, text } => (format.to_string(), text.clone()),
+            PlannedContent::Convert(kind) => {
+                let request = ConversionRequest {
+                    kind: *kind,
+                    name: &item.title,
+                    media_type: &item.original_media_type,
+                    bytes: &item.original,
+                };
+                let Some(ConvertedPart { format, text }) = self.converter.convert(request).await
+                else {
+                    return Ok(false);
+                };
+                (format, text)
+            }
+        };
+        let payload = ItemPayload {
+            version: item.version.clone(),
+            format,
+            text,
+            title: Some(item.title.clone()),
+            author: item.author.clone(),
+            date: item.date.clone(),
+            container: item.container.clone(),
+            tags: item.tags.clone(),
+            privacy: item.privacy.clone(),
+            role: Some("attachment".to_string()),
+            parent: Some(item.parent.clone()),
+            locator: Some(item.locator.clone()),
+            fields: item.fields.clone(),
+        };
+        self.put_tree_item(stored, &item.id, &payload).await?;
+        Ok(true)
+    }
+
+    /// The stored items that are gone: a message that left the mailbox, and an
+    /// attachment item that left its parent's list. Items under a message whose
+    /// body was not read are untouched.
+    fn disappeared_items(
+        &self,
+        pond: &BTreeMap<String, ItemSummary>,
+        present: &HashMap<String, ItemAddress>,
+        listed_children: &HashMap<String, HashSet<String>>,
+    ) -> Vec<String> {
+        let mut doomed = Vec::new();
+        for (id, stored) in pond {
+            let Some(_) = stored.parent else {
+                if !present.contains_key(id) {
+                    doomed.push(id.clone());
+                }
+                continue;
+            };
+            let root = root_of(id, pond);
+            let kept = match listed_children.get(&root) {
+                Some(listed) => listed.contains(id),
+                None => present.contains_key(&root),
+            };
+            if !kept {
+                doomed.push(id.clone());
+            }
+        }
+
+        // Removing an item already removes every descendant to any depth, so a
+        // descendant of a doomed item is not deleted again.
+        let ancestors: HashSet<String> = doomed.iter().cloned().collect();
+        doomed.retain(|id| !has_stored_ancestor_in(id, pond, &ancestors));
+        doomed
+    }
+
+    /// Lists a source's items from the pond, with the attributes reconcile
+    /// reads: the version, the parent and the attachment lists.
+    async fn pond_items(
+        &self,
+        stored: &StoredSource,
+    ) -> Result<BTreeMap<String, ItemSummary>, RinnsalError> {
         let pond_items =
             self.client
                 .list_all_items(&stored.id)
@@ -1007,9 +1234,41 @@ impl Rinnsal {
                 })?;
         Ok(pond_items
             .into_iter()
-            .map(|item| (item.id, item.version))
+            .map(|item| (item.id.clone(), item))
             .collect())
     }
+}
+
+/// The message an item hangs from, following `parent` up to the item that has
+/// none.
+fn root_of(item_id: &str, pond: &BTreeMap<String, ItemSummary>) -> String {
+    let mut current = item_id;
+    for _ in 0..=pond.len() {
+        match pond.get(current).and_then(|item| item.parent.as_deref()) {
+            Some(parent) => current = parent,
+            None => break,
+        }
+    }
+    current.to_string()
+}
+
+/// Whether one of the item's ancestors is in `ancestors`.
+fn has_stored_ancestor_in(
+    item_id: &str,
+    pond: &BTreeMap<String, ItemSummary>,
+    ancestors: &HashSet<String>,
+) -> bool {
+    let mut current = item_id;
+    for _ in 0..=pond.len() {
+        let Some(parent) = pond.get(current).and_then(|item| item.parent.as_deref()) else {
+            return false;
+        };
+        if ancestors.contains(parent) {
+            return true;
+        }
+        current = parent;
+    }
+    false
 }
 
 /// The folders a mailbox reads: the configured list, or every selectable
