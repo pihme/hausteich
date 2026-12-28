@@ -19,8 +19,8 @@ use tokio::sync::oneshot;
 use crate::fetch::{FetchOutcome, FetchTask, OnlineGuard, FETCH_RESULT_MEDIA_TYPE};
 use crate::search::{SearchError, SearchFilters, SearchRequest};
 use crate::storage::{
-    ItemInput, PutItemOutcome, SearchHit, StorageError, StoredItem, DEFAULT_ITEM_LIST_LIMIT,
-    MAX_ITEM_LIST_LIMIT,
+    ItemInput, ItemPatch, ItemSummary, PutItemOutcome, SearchHit, StorageError, StoredItem,
+    DEFAULT_ITEM_LIST_LIMIT, MAX_ITEM_LIST_LIMIT,
 };
 use crate::AppState;
 
@@ -170,6 +170,45 @@ pub(super) async fn put_item(
             };
             (status, Json(item_json(&item, true))).into_response()
         }
+        Err(response) => response,
+    }
+}
+
+/// Applies a partial update to one stored item. The body is any subset of the
+/// delivery attributes; absent attributes keep their stored values.
+pub(super) async fn patch_item(
+    State(state): State<AppState>,
+    Path((source_id, item_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let token = bearer_token(&headers).map(str::to_string);
+    if let Err(response) = authorize_source_or_record(&state, &source_id, token).await {
+        return response;
+    }
+    let payload = match payload {
+        Ok(Json(value)) => value,
+        Err(rejection) => {
+            return (
+                rejection.status(),
+                Json(json!({"error": rejection.body_text()})),
+            )
+                .into_response();
+        }
+    };
+    let patch = match parse_item_patch(payload) {
+        Ok(patch) => patch,
+        Err(message) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"error": message})),
+            )
+                .into_response();
+        }
+    };
+    let storage = state.storage.clone();
+    match run_storage(move || storage.patch_item(&source_id, &item_id, patch)).await {
+        Ok(item) => (StatusCode::OK, Json(item_json(&item, true))).into_response(),
         Err(response) => response,
     }
 }
@@ -494,10 +533,7 @@ pub(super) async fn list_items(
     let storage = state.storage.clone();
     match run_storage(move || storage.list_items(&source_id, after.as_deref(), limit)).await {
         Ok(items) => {
-            let items: Vec<Value> = items
-                .into_iter()
-                .map(|item| json!({"id": item.id, "version": item.version}))
-                .collect();
+            let items: Vec<Value> = items.iter().map(item_summary_json).collect();
             (StatusCode::OK, Json(json!({"items": items}))).into_response()
         }
         Err(response) => response,
@@ -706,6 +742,100 @@ fn parse_item_input(value: Value) -> Result<ItemInput, String> {
     })
 }
 
+fn parse_item_patch(value: Value) -> Result<ItemPatch, String> {
+    let Value::Object(object) = value else {
+        return Err("item body must be a JSON object".to_string());
+    };
+    let version = match object.get("version") {
+        None => None,
+        Some(Value::String(version)) if !version.trim().is_empty() => Some(version.clone()),
+        Some(Value::String(_)) => return Err("version must not be empty".to_string()),
+        Some(_) => return Err("version must be a string".to_string()),
+    };
+    let format = match object.get("format") {
+        None => None,
+        Some(Value::String(raw)) => {
+            let format = raw.trim().to_ascii_lowercase();
+            if !matches!(
+                format.as_str(),
+                "text/plain"
+                    | "text/markdown"
+                    | "text/html"
+                    | "application/vnd.docling.document+json"
+            ) {
+                return Err(format!("unsupported format {raw:?}"));
+            }
+            Some(format)
+        }
+        Some(_) => return Err("format must be a string".to_string()),
+    };
+    let text = match object.get("text") {
+        None => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return Err("text must be a string".to_string()),
+    };
+    let privacy = match object.get("privacy") {
+        None => None,
+        Some(Value::String(privacy)) if matches!(privacy.as_str(), "default" | "sensitive") => {
+            Some(privacy.clone())
+        }
+        Some(Value::String(other)) => {
+            return Err(format!(
+                "unknown privacy level {other:?}; expected default or sensitive"
+            ));
+        }
+        Some(_) => return Err("privacy must be a string".to_string()),
+    };
+    let tags = match object.get("tags") {
+        None => None,
+        Some(Value::Array(values)) => Some(
+            values
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| "tags must be an array of strings".to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Some(_) => return Err("tags must be an array of strings".to_string()),
+    };
+    let fields = match object.get("fields") {
+        None => None,
+        Some(Value::Object(fields)) => Some(fields.clone()),
+        Some(_) => return Err("fields must be an object".to_string()),
+    };
+
+    Ok(ItemPatch {
+        version,
+        format,
+        text,
+        title: patch_string(&object, "title")?,
+        author: patch_string(&object, "author")?,
+        date: patch_string(&object, "date")?,
+        container: patch_string(&object, "container")?,
+        tags,
+        privacy,
+        role: patch_string(&object, "role")?,
+        parent: patch_string(&object, "parent")?,
+        locator: patch_string(&object, "locator")?,
+        fields,
+    })
+}
+
+/// An attribute a patch may carry: absent (`None`) keeps the stored value, a
+/// string replaces it, and `null` is refused. A patch never clears an
+/// attribute, so `null` is not a second way to mean "absent" (REQ-119).
+fn patch_string(object: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(Value::Null) => Err(format!("{key} must be a string, not null")),
+        Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
 fn required_string(object: &Map<String, Value>, key: &str) -> Result<String, String> {
     match object.get(key) {
         Some(Value::String(value)) => Ok(value.clone()),
@@ -742,6 +872,29 @@ fn item_json(item: &StoredItem, include_text: bool) -> Value {
     object.insert("locator".to_string(), json!(item.locator));
     object.insert("fields".to_string(), Value::Object(item.fields.clone()));
     Value::Object(object)
+}
+
+fn item_summary_json(item: &ItemSummary) -> Value {
+    let mut object = Map::new();
+    object.insert("id".to_string(), json!(item.id));
+    object.insert("version".to_string(), json!(item.version));
+    insert_optional(&mut object, "title", &item.title);
+    insert_optional(&mut object, "author", &item.author);
+    insert_optional(&mut object, "date", &item.date);
+    insert_optional(&mut object, "container", &item.container);
+    object.insert("tags".to_string(), json!(item.tags));
+    object.insert("privacy".to_string(), json!(item.privacy));
+    insert_optional(&mut object, "role", &item.role);
+    insert_optional(&mut object, "parent", &item.parent);
+    insert_optional(&mut object, "locator", &item.locator);
+    object.insert("fields".to_string(), Value::Object(item.fields.clone()));
+    Value::Object(object)
+}
+
+fn insert_optional(object: &mut Map<String, Value>, key: &str, value: &Option<String>) {
+    if let Some(value) = value {
+        object.insert(key.to_string(), json!(value));
+    }
 }
 
 fn hit_json(hit: &SearchHit) -> Value {

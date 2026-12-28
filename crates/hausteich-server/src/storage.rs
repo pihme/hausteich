@@ -299,6 +299,50 @@ pub struct ItemInput {
     pub fields: Map<String, Value>,
 }
 
+/// A partial update to one stored item. `None` means the attribute is absent
+/// from the patch and keeps its stored value. A patch never clears an
+/// attribute: a present `null` is refused before it becomes an [`ItemPatch`].
+#[derive(Debug, Clone, Default)]
+pub struct ItemPatch {
+    pub version: Option<String>,
+    pub format: Option<String>,
+    pub text: Option<String>,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub date: Option<String>,
+    pub container: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub privacy: Option<String>,
+    pub role: Option<String>,
+    pub parent: Option<String>,
+    pub locator: Option<String>,
+    pub fields: Option<Map<String, Value>>,
+}
+
+impl ItemPatch {
+    /// True when the patch carries no attribute at all.
+    pub fn is_empty(&self) -> bool {
+        self.version.is_none()
+            && self.format.is_none()
+            && self.text.is_none()
+            && self.title.is_none()
+            && self.author.is_none()
+            && self.date.is_none()
+            && self.container.is_none()
+            && self.tags.is_none()
+            && self.privacy.is_none()
+            && self.role.is_none()
+            && self.parent.is_none()
+            && self.locator.is_none()
+            && self.fields.is_none()
+    }
+
+    /// `text`, `format` and `title` are the attributes that rebuild chunks.
+    pub fn rebuilds_chunks(&self) -> bool {
+        self.text.is_some() || self.format.is_some() || self.title.is_some()
+    }
+}
+
 /// An item stored in Hausteich's own tables.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredItem {
@@ -327,11 +371,22 @@ pub enum PutItemOutcome {
     Unchanged(StoredItem),
 }
 
-/// One entry in the paged item list: the external id and its current version.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One entry in the paged item list: every stored attribute except `text` and
+/// `format`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ItemSummary {
     pub id: String,
     pub version: String,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub date: Option<String>,
+    pub container: Option<String>,
+    pub tags: Vec<String>,
+    pub privacy: String,
+    pub role: Option<String>,
+    pub parent: Option<String>,
+    pub locator: Option<String>,
+    pub fields: Map<String, Value>,
 }
 
 /// One passage of a grouped search hit.
@@ -996,27 +1051,110 @@ impl Storage {
             return Ok(PutItemOutcome::Unchanged(*item));
         }
         let is_new = matches!(attempt, Attempt::Created);
-        let item = StoredItem {
-            source_id: source_id.to_string(),
-            external_id: external_id.to_string(),
-            version: input.version,
-            format: input.format,
-            text: input.text,
-            title: input.title,
-            author: input.author,
-            date: input.date,
-            container: input.container,
-            tags: input.tags,
-            privacy: input.privacy,
-            role: input.role,
-            parent: input.parent,
-            locator: input.locator,
-            fields: input.fields,
-        };
+        let item = stored_item(source_id, external_id, input);
         Ok(if is_new {
             PutItemOutcome::Created(item)
         } else {
             PutItemOutcome::Updated(item)
+        })
+    }
+
+    /// Applies a partial update to one stored item. Absent attributes keep
+    /// their stored value, `fields` merges one level, and an unknown item is
+    /// never created. `text`, `format` and `title` rebuild the chunks; every
+    /// other attribute leaves the text and the chunks as stored.
+    pub fn patch_item(
+        &self,
+        source_id: &str,
+        external_id: &str,
+        patch: ItemPatch,
+    ) -> Result<StoredItem, StorageError> {
+        self.with_write(|conn| {
+            let current =
+                load_item(conn, source_id, external_id)?.ok_or(StorageError::ItemNotFound)?;
+            if patch.is_empty() {
+                return Ok(current);
+            }
+            let merged = merge_patch(&current, &patch);
+            validate_patch(conn, source_id, external_id, &current, &merged)?;
+            // Chunking and embedding happen outside the write transaction.
+            let prepared = if patch.rebuilds_chunks() {
+                let doc_id = load_item_doc_id(conn, source_id, external_id)?;
+                Some((
+                    rebuild_key(&merged),
+                    self.search
+                        .prepare(&index_document(source_id, &merged, doc_id))?,
+                ))
+            } else {
+                None
+            };
+
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (current, current_doc_id) = load_item_with_doc(&tx, source_id, external_id)?
+                .ok_or(StorageError::ItemNotFound)?;
+            let merged = merge_patch(&current, &patch);
+            validate_patch(&tx, source_id, external_id, &current, &merged)?;
+            let doc_id = if patch.rebuilds_chunks() {
+                let mut document = match prepared {
+                    Some((ref key, ref document)) if *key == rebuild_key(&merged) => {
+                        document.clone()
+                    }
+                    _ => {
+                        self.search
+                            .prepare(&index_document(source_id, &merged, current_doc_id))?
+                    }
+                };
+                document.replace_doc_id = current_doc_id.map(CoreDocId);
+                Some(self.search.store(&tx, &document)?.0)
+            } else {
+                current_doc_id
+            };
+
+            let tags_json = serde_json::to_string(&merged.tags)
+                .map_err(|err| StorageError::Validation(err.to_string()))?;
+            let fields_json = serde_json::to_string(&merged.fields)
+                .map_err(|err| StorageError::Validation(err.to_string()))?;
+            let date_key = merged
+                .date
+                .as_deref()
+                .and_then(crate::date::normalize_iso8601_utc);
+            let updated = tx.execute(
+                "UPDATE items SET
+                    version = ?3, format = ?4, text = ?5, title = ?6, author = ?7,
+                    date = ?8, date_key = ?9, container = ?10, tags_json = ?11,
+                    privacy = ?12, role = ?13, parent = ?14, locator = ?15,
+                    fields_json = ?16, doc_id = ?17, updated_at = ?18
+                 WHERE source_id = ?1 AND external_id = ?2",
+                params![
+                    source_id,
+                    external_id,
+                    merged.version,
+                    merged.format,
+                    merged.text,
+                    merged.title,
+                    merged.author,
+                    merged.date,
+                    date_key,
+                    merged.container,
+                    tags_json,
+                    merged.privacy,
+                    merged.role,
+                    merged.parent,
+                    merged.locator,
+                    fields_json,
+                    doc_id,
+                    unix_now()
+                ],
+            )?;
+            if updated == 0 {
+                return Err(StorageError::ItemNotFound);
+            }
+            tx.execute(
+                "UPDATE sources SET last_item_change = ?2 WHERE id = ?1",
+                params![source_id, unix_now_ms()],
+            )?;
+            tx.commit()?;
+            Ok(stored_item(source_id, external_id, merged))
         })
     }
 
@@ -1027,8 +1165,9 @@ impl Storage {
         })
     }
 
-    /// Lists one source's item ids and versions in id order, starting just
-    /// after `after` when given and returning at most `limit` entries.
+    /// Lists one source's items, without `text` or `format`, in id order,
+    /// starting just after `after` when given and returning at most `limit`
+    /// entries.
     pub fn list_items(
         &self,
         source_id: &str,
@@ -1052,16 +1191,30 @@ impl Storage {
                 return Err(StorageError::SourceNotFound);
             }
             let mut stmt = conn.prepare(
-                "SELECT external_id, version FROM items
+                "SELECT external_id, version, title, author, date, container,
+                        tags_json, privacy, role, parent, locator, fields_json
+                 FROM items
                  WHERE source_id = ?1 AND (?2 IS NULL OR external_id > ?2 COLLATE BINARY)
                  ORDER BY external_id COLLATE BINARY
                  LIMIT ?3",
             )?;
             let rows = stmt
                 .query_map(params![source_id, after, limit as i64], |row| {
+                    let tags_json: String = row.get(6)?;
+                    let fields_json: String = row.get(11)?;
                     Ok(ItemSummary {
                         id: row.get(0)?,
                         version: row.get(1)?,
+                        title: row.get(2)?,
+                        author: row.get(3)?,
+                        date: row.get(4)?,
+                        container: row.get(5)?,
+                        tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+                        privacy: row.get(7)?,
+                        role: row.get(8)?,
+                        parent: row.get(9)?,
+                        locator: row.get(10)?,
+                        fields: serde_json::from_str(&fields_json).unwrap_or_default(),
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1506,6 +1659,57 @@ fn load_item(
         .optional()?)
 }
 
+fn load_item_doc_id(
+    conn: &Connection,
+    source_id: &str,
+    external_id: &str,
+) -> Result<Option<i64>, StorageError> {
+    Ok(conn
+        .query_row(
+            "SELECT doc_id FROM items WHERE source_id = ?1 AND external_id = ?2",
+            params![source_id, external_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+fn load_item_with_doc(
+    conn: &Connection,
+    source_id: &str,
+    external_id: &str,
+) -> Result<Option<(StoredItem, Option<i64>)>, StorageError> {
+    let Some(item) = load_item(conn, source_id, external_id)? else {
+        return Ok(None);
+    };
+    let doc_id = load_item_doc_id(conn, source_id, external_id)?;
+    Ok(Some((item, doc_id)))
+}
+
+/// The attributes whose patch rebuilds the chunks. Two merges with the same key
+/// cut the same document, so a prepared document can be reused.
+fn rebuild_key(input: &ItemInput) -> (String, Option<String>, String) {
+    (
+        input.format.clone(),
+        input.title.clone(),
+        input.text.clone(),
+    )
+}
+
+fn index_document(
+    source_id: &str,
+    input: &ItemInput,
+    replace_doc_id: Option<i64>,
+) -> IndexDocument {
+    IndexDocument {
+        source: source_id.to_string(),
+        format: input.format.clone(),
+        title: input.title.clone(),
+        text: input.text.clone(),
+        replace_doc_id: replace_doc_id.map(CoreDocId),
+    }
+}
+
 fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredItem> {
     let tags_json: String = row.get(9)?;
     let fields_json: String = row.get(14)?;
@@ -1554,6 +1758,79 @@ fn validate_item_input(input: &ItemInput) -> Result<(), StorageError> {
         }
     }
     Ok(())
+}
+
+fn validate_patch(
+    conn: &Connection,
+    source_id: &str,
+    external_id: &str,
+    current: &StoredItem,
+    merged: &ItemInput,
+) -> Result<(), StorageError> {
+    validate_item_input(merged)?;
+    if current.role.as_deref() == Some("attachment") && merged.role.as_deref() != Some("attachment")
+    {
+        return Err(StorageError::Validation(
+            "an attachment item must keep the attachment role and a parent".to_string(),
+        ));
+    }
+    validate_parent(conn, source_id, external_id, merged)
+}
+
+fn merge_patch(current: &StoredItem, patch: &ItemPatch) -> ItemInput {
+    let mut fields = current.fields.clone();
+    if let Some(patch_fields) = &patch.fields {
+        for (key, value) in patch_fields {
+            fields.insert(key.clone(), value.clone());
+        }
+    }
+    ItemInput {
+        version: patch
+            .version
+            .clone()
+            .unwrap_or_else(|| current.version.clone()),
+        format: patch
+            .format
+            .clone()
+            .unwrap_or_else(|| current.format.clone()),
+        text: patch.text.clone().unwrap_or_else(|| current.text.clone()),
+        title: patch.title.clone().or_else(|| current.title.clone()),
+        author: patch.author.clone().or_else(|| current.author.clone()),
+        date: patch.date.clone().or_else(|| current.date.clone()),
+        container: patch
+            .container
+            .clone()
+            .or_else(|| current.container.clone()),
+        tags: patch.tags.clone().unwrap_or_else(|| current.tags.clone()),
+        privacy: patch
+            .privacy
+            .clone()
+            .unwrap_or_else(|| current.privacy.clone()),
+        role: patch.role.clone().or_else(|| current.role.clone()),
+        parent: patch.parent.clone().or_else(|| current.parent.clone()),
+        locator: patch.locator.clone().or_else(|| current.locator.clone()),
+        fields,
+    }
+}
+
+fn stored_item(source_id: &str, external_id: &str, input: ItemInput) -> StoredItem {
+    StoredItem {
+        source_id: source_id.to_string(),
+        external_id: external_id.to_string(),
+        version: input.version,
+        format: input.format,
+        text: input.text,
+        title: input.title,
+        author: input.author,
+        date: input.date,
+        container: input.container,
+        tags: input.tags,
+        privacy: input.privacy,
+        role: input.role,
+        parent: input.parent,
+        locator: input.locator,
+        fields: input.fields,
+    }
 }
 
 fn validate_parent(

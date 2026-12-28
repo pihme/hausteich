@@ -60,6 +60,26 @@ async fn put_item(
         .expect("PUT request completes")
 }
 
+async fn patch_item(
+    ts: &TestServer,
+    source: &ApprovedSource,
+    id: &str,
+    body: &Value,
+) -> ClientResponse {
+    let path = format!("/v1/sources/{}/items/{id}", source.id);
+    let bytes = serde_json::to_vec(body).expect("JSON body serializes");
+    ts.client
+        .send(
+            "PATCH",
+            &path,
+            Some(&source.token),
+            Some("application/json"),
+            Some(&bytes),
+        )
+        .await
+        .expect("PATCH request completes")
+}
+
 async fn get_item(ts: &TestServer, source: &ApprovedSource, id: &str) -> ClientResponse {
     let path = format!("/v1/sources/{}/items/{id}", source.id);
     ts.client.get(&path).await.expect("GET request completes")
@@ -85,12 +105,14 @@ async fn list_items(ts: &TestServer, source_id: &str, query: &str) -> ClientResp
         .expect("item list request completes")
 }
 
-fn list_ids_and_versions(response: &ClientResponse) -> Vec<(String, String)> {
+fn list_entries(response: &ClientResponse) -> Vec<Value> {
     assert_eq!(response.status, 200, "body: {}", response.text());
     let body: Value = response.json().expect("item list JSON");
-    body["items"]
-        .as_array()
-        .expect("items array")
+    body["items"].as_array().expect("items array").clone()
+}
+
+fn list_ids_and_versions(response: &ClientResponse) -> Vec<(String, String)> {
+    list_entries(response)
         .iter()
         .map(|item| {
             assert!(item["id"].is_string(), "item id must be a string: {item}");
@@ -974,6 +996,494 @@ async fn tc_12_tc_17_same_version_noop_and_new_version_replaces_item() {
     assert_eq!(put_item(&ts, &source, "msg-2", &v2).await.status, 201);
 }
 
+// TC-18, TC-119: a patch of `title`, `format` or `text` rebuilds the chunks
+// from the stored item, replaces the old passages, keeps every other attribute
+// and is searchable when the call returns; a script body cut away by a format
+// change is no longer in any passage.
+#[tokio::test]
+async fn tc_18_tc_119_patch_title_format_and_text_rebuild_chunks() {
+    let ts = TestServer::start().await;
+    let source = approve_source(&ts, "Archive", "document").await;
+
+    let delivered = json!({
+        "version": "v1",
+        "format": "text/plain",
+        "title": "OldTitleContext",
+        "author": "Alice",
+        "container": "Folder",
+        "tags": ["filing"],
+        "text": "The oldpassageword sits beside <script>scriptonlyword</script> in the body.",
+        "fields": {"thread": "t-1"}
+    });
+    assert_eq!(
+        put_item(&ts, &source, "doc-1", &delivered).await.status,
+        201
+    );
+
+    // A title patch is a new cut: the title is context on every chunk.
+    let response = patch_item(
+        &ts,
+        &source,
+        "doc-1",
+        &json!({"title": "RenewedTitleContext"}),
+    )
+    .await;
+    assert_eq!(response.status, 200, "body: {}", response.text());
+    let item: Value = get_item(&ts, &source, "doc-1")
+        .await
+        .json()
+        .expect("item JSON");
+    assert_eq!(item["title"], "RenewedTitleContext");
+    assert_eq!(item["text"], delivered["text"]);
+    assert_eq!(item["format"], "text/plain");
+    let title_hit = search(&ts, &json!({"query": "RenewedTitleContext", "limit": 10})).await;
+    assert_eq!(title_hit.status, 200);
+    let title_hit: Value = title_hit.json().expect("search JSON");
+    let hit = title_hit["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["id"] == "doc-1")
+        .unwrap_or_else(|| panic!("patched title must find the item: {title_hit}"));
+    assert_eq!(hit["title"], "RenewedTitleContext");
+    assert!(
+        hit["passages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|passage| !passage["text"]
+                .as_str()
+                .unwrap()
+                .contains("RenewedTitleContext")),
+        "the title is chunk context and not returned passage text"
+    );
+
+    // A format patch is a new cut: the HTML cutter drops the script body.
+    let response = patch_item(&ts, &source, "doc-1", &json!({"format": "text/html"})).await;
+    assert_eq!(response.status, 200, "body: {}", response.text());
+    let item: Value = get_item(&ts, &source, "doc-1")
+        .await
+        .json()
+        .expect("item JSON");
+    assert_eq!(item["format"], "text/html");
+    assert_eq!(item["title"], "RenewedTitleContext");
+    let script = search(&ts, &json!({"query": "scriptonlyword", "limit": 10})).await;
+    assert_eq!(script.status, 200);
+    let script: Value = script.json().expect("search JSON");
+    for hit in script["hits"].as_array().unwrap() {
+        for passage in hit["passages"].as_array().unwrap() {
+            let text = passage["text"].as_str().unwrap();
+            assert!(
+                !text.contains("scriptonlyword"),
+                "a format patch must cut the stored text again: {text:?}"
+            );
+        }
+    }
+
+    // A text patch is a new cut: the new words are searchable as soon as the
+    // call returns and the old passage is gone.
+    let response = patch_item(
+        &ts,
+        &source,
+        "doc-1",
+        &json!({"text": "The newpassageword replaces the old body."}),
+    )
+    .await;
+    assert_eq!(response.status, 200, "body: {}", response.text());
+    let item: Value = get_item(&ts, &source, "doc-1")
+        .await
+        .json()
+        .expect("item JSON");
+    assert_eq!(item["text"], "The newpassageword replaces the old body.");
+    assert_eq!(item["format"], "text/html");
+    assert_eq!(item["title"], "RenewedTitleContext");
+    assert_eq!(item["author"], "Alice");
+    assert_eq!(item["container"], "Folder");
+    assert_eq!(item["tags"], json!(["filing"]));
+    assert_eq!(item["fields"], json!({"thread": "t-1"}));
+
+    let fresh = search(&ts, &json!({"query": "newpassageword", "limit": 10})).await;
+    assert_eq!(fresh.status, 200);
+    let fresh: Value = fresh.json().expect("search JSON");
+    let hits = fresh["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "the patched text is searchable at once");
+    assert_eq!(hits[0]["id"], "doc-1");
+    assert!(hits[0]["passages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|passage| passage["text"]
+            .as_str()
+            .unwrap()
+            .contains("newpassageword replaces the old body")));
+
+    let stale = search(&ts, &json!({"query": "oldpassageword", "limit": 10})).await;
+    assert_eq!(stale.status, 200);
+    let stale: Value = stale.json().expect("search JSON");
+    for hit in stale["hits"].as_array().unwrap() {
+        for passage in hit["passages"].as_array().unwrap() {
+            let text = passage["text"].as_str().unwrap();
+            assert!(
+                !text.contains("oldpassageword"),
+                "a text patch must replace the old passages: {text:?}"
+            );
+        }
+    }
+}
+
+// TC-119: a patch never creates an item, needs the source's own token, refuses
+// a body that is not an object, refuses a value a delivery would refuse, an
+// unheld parent and a patch that would strip an attachment item's role or
+// parent, and leaves the stored item unchanged when it refuses.
+// TC-119: a present `null` is invalid for every attribute of a patch. It
+// answers 422 and changes nothing; an absent attribute keeps its stored value.
+// `null` is not a second way to say "absent" and never clears a value.
+#[tokio::test]
+async fn tc_119_a_null_attribute_is_refused_and_the_item_keeps_its_values() {
+    let ts = TestServer::start().await;
+    let source = approve_source(&ts, "INBOX", "mail").await;
+
+    let body = json!({
+        "version": "v1",
+        "format": "text/plain",
+        "text": "The original body.",
+        "title": "Original title",
+        "author": "Alice",
+        "date": "2026-03-14T09:26:53Z",
+        "container": "INBOX",
+        "tags": ["work"],
+        "privacy": "sensitive",
+        "role": "attachment",
+        "parent": "parent-msg",
+        "locator": "imap://INBOX/1",
+        "fields": {"flags": ["\\Seen"]}
+    });
+    // The parent the attachment role points at has to exist.
+    assert_eq!(
+        put_item(
+            &ts,
+            &source,
+            "parent-msg",
+            &json!({
+                "version": "p1",
+                "format": "text/plain",
+                "text": "The parent message body."
+            })
+        )
+        .await
+        .status,
+        201
+    );
+    assert_eq!(put_item(&ts, &source, "null-1", &body).await.status, 201);
+    let before: Value = get_item(&ts, &source, "null-1")
+        .await
+        .json()
+        .expect("item JSON");
+
+    for attribute in [
+        "version",
+        "format",
+        "text",
+        "title",
+        "author",
+        "date",
+        "container",
+        "tags",
+        "privacy",
+        "role",
+        "parent",
+        "locator",
+        "fields",
+    ] {
+        let mut patch = serde_json::Map::new();
+        patch.insert(attribute.to_string(), Value::Null);
+        let response = patch_item(&ts, &source, "null-1", &Value::Object(patch)).await;
+        assert_eq!(
+            response.status,
+            422,
+            "a null {attribute} must be refused: {}",
+            response.text()
+        );
+        assert_eq!(
+            get_item(&ts, &source, "null-1")
+                .await
+                .json::<Value>()
+                .expect("item JSON"),
+            before,
+            "a refused null {attribute} leaves the item unchanged"
+        );
+    }
+
+    // A null among valid attributes refuses the whole patch: nothing is applied.
+    let mixed = json!({"title": "Changed", "author": null});
+    let response = patch_item(&ts, &source, "null-1", &mixed).await;
+    assert_eq!(response.status, 422, "body: {}", response.text());
+    assert_eq!(
+        get_item(&ts, &source, "null-1")
+            .await
+            .json::<Value>()
+            .expect("item JSON"),
+        before,
+        "a refused patch applies none of its attributes"
+    );
+}
+
+#[tokio::test]
+async fn tc_119_patch_refusals_leave_the_item_unchanged() {
+    let ts = TestServer::start().await;
+    let source = approve_source(&ts, "INBOX", "mail").await;
+    let other_source = approve_source(&ts, "Archive", "document").await;
+
+    let parent_body = json!({
+        "version": "p1",
+        "format": "text/plain",
+        "text": "The parent message body.",
+        "title": "Parent",
+        "author": "Alice"
+    });
+    assert_eq!(
+        put_item(&ts, &source, "parent-msg", &parent_body)
+            .await
+            .status,
+        201
+    );
+    let attachment_body = json!({
+        "version": "a1",
+        "format": "text/plain",
+        "text": "The attachment body.",
+        "role": "attachment",
+        "parent": "parent-msg"
+    });
+    assert_eq!(
+        put_item(&ts, &source, "att-1", &attachment_body)
+            .await
+            .status,
+        201
+    );
+    let other_body = json!({
+        "version": "o1",
+        "format": "text/plain",
+        "text": "Another source's item."
+    });
+    assert_eq!(
+        put_item(&ts, &other_source, "other-1", &other_body)
+            .await
+            .status,
+        201
+    );
+
+    let before: Value = get_item(&ts, &source, "parent-msg")
+        .await
+        .json()
+        .expect("parent JSON");
+    let attachment_before: Value = get_item(&ts, &source, "att-1")
+        .await
+        .json()
+        .expect("attachment JSON");
+
+    // An unknown id answers 404 and is never created.
+    let response = patch_item(&ts, &source, "never-delivered", &json!({"title": "x"})).await;
+    assert_eq!(response.status, 404, "body: {}", response.text());
+    assert_eq!(
+        get_item(&ts, &source, "never-delivered").await.status,
+        404,
+        "a patch must not create an item"
+    );
+
+    // A body that is not a JSON object answers 422 and changes nothing.
+    let response = patch_item(&ts, &source, "parent-msg", &json!(["not", "an", "object"])).await;
+    assert_eq!(response.status, 422, "body: {}", response.text());
+    assert_eq!(
+        get_item(&ts, &source, "parent-msg")
+            .await
+            .json::<Value>()
+            .expect("item JSON"),
+        before
+    );
+
+    // The source token is required and must belong to this source.
+    let path = format!("/v1/sources/{}/items/parent-msg", source.id);
+    let bytes = serde_json::to_vec(&json!({"title": "Refused"})).expect("body serializes");
+    let response = ts
+        .client
+        .send("PATCH", &path, None, Some("application/json"), Some(&bytes))
+        .await
+        .expect("PATCH without a token completes");
+    assert_eq!(response.status, 401, "body: {}", response.text());
+    let response = ts
+        .client
+        .send(
+            "PATCH",
+            &path,
+            Some(&other_source.token),
+            Some("application/json"),
+            Some(&bytes),
+        )
+        .await
+        .expect("PATCH with another source's token completes");
+    assert_eq!(response.status, 403, "body: {}", response.text());
+    assert_eq!(
+        get_item(&ts, &source, "parent-msg")
+            .await
+            .json::<Value>()
+            .expect("item JSON"),
+        before
+    );
+
+    // A present value a delivery would refuse answers 422.
+    for refused in [
+        json!({"format": "application/pdf"}),
+        json!({"format": ""}),
+        json!({"privacy": "secret"}),
+        json!({"version": "  "}),
+        json!({"tags": "not-a-list"}),
+        json!({"fields": "not-an-object"}),
+        json!({"text": 42}),
+    ] {
+        let response = patch_item(&ts, &source, "parent-msg", &refused).await;
+        assert_eq!(
+            response.status,
+            422,
+            "patch {refused} must be refused: {}",
+            response.text()
+        );
+    }
+    assert_eq!(
+        get_item(&ts, &source, "parent-msg")
+            .await
+            .json::<Value>()
+            .expect("item JSON"),
+        before
+    );
+
+    // An attachment's parent must be held by the source.
+    let response = patch_item(&ts, &source, "att-1", &json!({"parent": "does-not-exist"})).await;
+    assert_eq!(response.status, 422, "body: {}", response.text());
+    assert_eq!(
+        get_item(&ts, &source, "att-1")
+            .await
+            .json::<Value>()
+            .expect("attachment JSON"),
+        attachment_before
+    );
+
+    // A patch cannot turn an attachment item into an orphan.
+    for stripping in [json!({"role": null}), json!({"parent": null})] {
+        let response = patch_item(&ts, &source, "att-1", &stripping).await;
+        assert_eq!(
+            response.status,
+            422,
+            "patch {stripping} must be refused: {}",
+            response.text()
+        );
+        assert_eq!(
+            get_item(&ts, &source, "att-1")
+                .await
+                .json::<Value>()
+                .expect("attachment JSON"),
+            attachment_before
+        );
+    }
+}
+
+// TC-18, TC-119: a patch of `fields.flags` or `version` alone changes the
+// stored metadata, merges custom fields one level, and leaves the text and the
+// search passages in place; omitted attributes survive, the patch is
+// searchable when it returns, and the next read and search hit show the new
+// values.
+#[tokio::test]
+async fn tc_18_tc_119_patch_flags_and_version_leave_text_and_chunks() {
+    let ts = TestServer::start().await;
+    let source = approve_source(&ts, "INBOX", "mail").await;
+
+    let delivered = json!({
+        "version": "INBOX/1",
+        "format": "text/plain",
+        "text": "The flagshipword appears in the message body.",
+        "title": "Quarterly report",
+        "author": "Alice",
+        "date": "2026-03-14T09:26:53Z",
+        "container": "INBOX",
+        "tags": ["work"],
+        "privacy": "sensitive",
+        "locator": "imap://INBOX/1",
+        "fields": {
+            "recipients": ["bob@example.org"],
+            "thread": "t-1",
+            "flags": ["\\Seen", "\\Flagged"]
+        }
+    });
+    assert_eq!(
+        put_item(&ts, &source, "msg-1", &delivered).await.status,
+        201
+    );
+
+    // Flags and version in one patch: only those change.
+    let response = patch_item(
+        &ts,
+        &source,
+        "msg-1",
+        &json!({"version": "INBOX/2", "fields": {"flags": []}}),
+    )
+    .await;
+    assert_eq!(response.status, 200, "body: {}", response.text());
+
+    let item: Value = get_item(&ts, &source, "msg-1")
+        .await
+        .json()
+        .expect("item JSON");
+    assert_eq!(item["id"], "msg-1");
+    assert_eq!(item["version"], "INBOX/2");
+    assert_eq!(item["text"], delivered["text"]);
+    assert_eq!(item["title"], "Quarterly report");
+    assert_eq!(item["author"], "Alice");
+    assert_eq!(item["date"], "2026-03-14T09:26:53Z");
+    assert_eq!(item["container"], "INBOX");
+    assert_eq!(item["tags"], json!(["work"]));
+    assert_eq!(item["privacy"], "sensitive");
+    assert_eq!(item["locator"], "imap://INBOX/1");
+    assert_eq!(
+        item["fields"],
+        json!({
+            "recipients": ["bob@example.org"],
+            "thread": "t-1",
+            "flags": []
+        }),
+        "fields merge one level and leave the other custom fields"
+    );
+
+    // The text and its passage are still searchable as stored.
+    let found = search(&ts, &json!({"query": "flagshipword", "limit": 10})).await;
+    assert_eq!(found.status, 200);
+    let found: Value = found.json().expect("search JSON");
+    let hits = found["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "flag and version patches keep the chunks");
+    assert_eq!(hits[0]["id"], "msg-1");
+    assert_eq!(hits[0]["version"], "INBOX/2");
+    assert_eq!(
+        hits[0]["fields"],
+        json!({
+            "recipients": ["bob@example.org"],
+            "thread": "t-1",
+            "flags": []
+        }),
+        "the search hit carries the patched custom fields"
+    );
+    assert!(
+        hits[0]["passages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|passage| {
+                passage["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("flagshipword appears in the message body")
+            }),
+        "the stored passage survives a metadata patch: {found}"
+    );
+}
+
 // TC-17, TC-92: QA replacement regression. Replacing an item drops the old
 // chunk and vector rows, and a POST /v1/search for a token that existed only
 // in the replaced text returns no hit; the new version and new-only token are
@@ -1070,6 +1580,83 @@ async fn tc_17_tc_92_replacement_drops_old_only_token_from_search() {
             .as_str()
             .unwrap()
             .contains("newword only in the second version")));
+}
+
+// TC-92: re-delivering one external id under a new version replaces what a
+// search finds: the new text and title are returned, the old text is gone. The
+// first-cut suite only checks this through a folder move; this is the intake
+// path on its own.
+#[tokio::test]
+async fn tc_92_a_new_version_replaces_the_searchable_text_and_title() {
+    let ts = TestServer::start().await;
+    let source = approve_source(&ts, "INBOX", "mail").await;
+
+    let first = json!({
+        "version": "INBOX/1",
+        "format": "text/plain",
+        "title": "Old dispatch title",
+        "text": "The clockworklark dispatch says the first thing."
+    });
+    assert_eq!(put_item(&ts, &source, "msg-92", &first).await.status, 201);
+    let old_hit = search(&ts, &json!({"query": "clockworklark", "limit": 10})).await;
+    assert_eq!(old_hit.status, 200);
+    let old_hit: Value = old_hit.json().expect("search JSON");
+    assert_eq!(
+        old_hit["hits"].as_array().unwrap().len(),
+        1,
+        "the delivered text is searchable: {old_hit}"
+    );
+
+    let second = json!({
+        "version": "Archive/1",
+        "format": "text/plain",
+        "title": "New dispatch title",
+        "text": "The sunbeamferry dispatch says the second thing."
+    });
+    let replaced = put_item(&ts, &source, "msg-92", &second).await;
+    assert_eq!(replaced.status, 200, "body: {}", replaced.text());
+
+    let fresh = search(&ts, &json!({"query": "sunbeamferry", "limit": 10})).await;
+    assert_eq!(fresh.status, 200);
+    let fresh: Value = fresh.json().expect("search JSON");
+    let hits = fresh["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "the new text is one hit: {fresh}");
+    assert_eq!(hits[0]["id"], "msg-92");
+    assert_eq!(hits[0]["version"], "Archive/1");
+    assert_eq!(hits[0]["title"], "New dispatch title");
+    let passages: Vec<&str> = hits[0]["passages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|passage| passage["text"].as_str().expect("passage text"))
+        .collect();
+    assert!(
+        passages
+            .iter()
+            .any(|passage| passage.contains("sunbeamferry")),
+        "the hit carries the new text: {passages:?}"
+    );
+    assert!(
+        !passages
+            .iter()
+            .any(|passage| passage.contains("clockworklark")),
+        "the old text is gone from the hit: {passages:?}"
+    );
+
+    let stale = search(&ts, &json!({"query": "clockworklark", "limit": 10})).await;
+    assert_eq!(stale.status, 200);
+    let stale: Value = stale.json().expect("search JSON");
+    assert!(
+        stale["hits"].as_array().unwrap().is_empty(),
+        "the old text is no longer found: {stale}"
+    );
+
+    let stored: Value = get_item(&ts, &source, "msg-92")
+        .await
+        .json()
+        .expect("item JSON");
+    assert_eq!(stored["text"], second["text"]);
+    assert_eq!(stored["title"], second["title"]);
 }
 
 // TC-12, TC-14, TC-17, TC-90, TC-92: a new version replaces text, all common
@@ -1525,33 +2112,76 @@ async fn tc_23_failed_delete_keeps_item_and_chunks() {
     assert_eq!(chunks, 0);
 }
 
-// TC-24: the item list returns ids and versions in id order with an exclusive
-// after cursor and a limit, page by page, and reflects replacements.
+// TC-24: the item list returns one source's items in id order with an exclusive
+// after cursor and a limit, page by page. Each entry carries the stored
+// attributes except `text` and `format`, and an attribute the item does not
+// have is absent. Reading one item still returns the text and the format, and
+// a search hit is unchanged.
 #[tokio::test]
-async fn tc_24_item_list_orders_and_pages_by_id() {
+async fn tc_24_item_list_pages_metadata_without_text() {
     let ts = TestServer::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
     let other_source = approve_source(&ts, "Archive", "document").await;
 
-    for (id, version) in [("b", "vb1"), ("a", "va1"), ("d", "vd1"), ("c", "vc1")] {
-        let body = json!({
-            "version": version,
-            "format": "text/plain",
-            "text": format!("body of {id}")
-        });
-        assert_eq!(put_item(&ts, &source, id, &body).await.status, 201);
-    }
+    let message = json!({
+        "version": "va1",
+        "format": "text/markdown",
+        "text": "metadatabodyword body of a",
+        "title": "Subject A",
+        "author": "Alice <alice@example.test>",
+        "date": "2026-01-02T03:04:05Z",
+        "container": "INBOX",
+        "tags": ["inbox", "unread"],
+        "privacy": "sensitive",
+        "locator": "INBOX:42",
+        "fields": {
+            "flags": ["\\Seen"],
+            "recipients": ["bob@example.test"]
+        }
+    });
+    assert_eq!(put_item(&ts, &source, "a", &message).await.status, 201);
+    let plain = json!({
+        "version": "vb1",
+        "format": "text/plain",
+        "text": "plainbodyword body of b"
+    });
+    assert_eq!(put_item(&ts, &source, "b", &plain).await.status, 201);
+    let attachment = json!({
+        "version": "vc1",
+        "format": "text/plain",
+        "text": "attachmentbodyword body of c",
+        "title": "report.pdf",
+        "author": "Alice <alice@example.test>",
+        "date": "2026-01-02T03:04:05Z",
+        "container": "INBOX",
+        "tags": ["inbox"],
+        "role": "attachment",
+        "parent": "a",
+        "locator": "INBOX:42:1",
+        "fields": {"media_type": "application/pdf"}
+    });
+    let created = put_item(&ts, &source, "c", &attachment).await;
+    assert_eq!(created.status, 201, "attachment body: {}", created.text());
     let other = json!({
+        "version": "vd1",
+        "format": "text/plain",
+        "text": "otherbodyword body of d"
+    });
+    assert_eq!(put_item(&ts, &source, "d", &other).await.status, 201);
+    let foreign = json!({
         "version": "vx",
         "format": "text/plain",
         "text": "other source body"
     });
-    assert_eq!(put_item(&ts, &other_source, "x", &other).await.status, 201);
+    assert_eq!(
+        put_item(&ts, &other_source, "x", &foreign).await.status,
+        201
+    );
     // A later version of an existing id shows the current version in the list.
     let updated = json!({
         "version": "vb2",
         "format": "text/plain",
-        "text": "body of b updated"
+        "text": "plainbodyword body of b updated"
     });
     assert_eq!(put_item(&ts, &source, "b", &updated).await.status, 200);
 
@@ -1559,6 +2189,96 @@ async fn tc_24_item_list_orders_and_pages_by_id() {
     assert_eq!(
         list_ids_and_versions(&all),
         pairs(&[("a", "va1"), ("b", "vb2"), ("c", "vc1"), ("d", "vd1")])
+    );
+
+    // The message entry carries every stored attribute except `text` and
+    // `format`; an attribute the item does not have is absent.
+    let entries = list_entries(&all);
+    assert_eq!(
+        entries[0],
+        json!({
+            "id": "a",
+            "version": "va1",
+            "title": "Subject A",
+            "author": "Alice <alice@example.test>",
+            "date": "2026-01-02T03:04:05Z",
+            "container": "INBOX",
+            "tags": ["inbox", "unread"],
+            "privacy": "sensitive",
+            "locator": "INBOX:42",
+            "fields": {
+                "flags": ["\\Seen"],
+                "recipients": ["bob@example.test"]
+            }
+        })
+    );
+    // An item with no optional attributes carries only the attributes it has.
+    assert_eq!(
+        entries[1],
+        json!({
+            "id": "b",
+            "version": "vb2",
+            "tags": [],
+            "privacy": "default",
+            "fields": {}
+        })
+    );
+    // A child item carries `role` and `parent`.
+    assert_eq!(
+        entries[2],
+        json!({
+            "id": "c",
+            "version": "vc1",
+            "title": "report.pdf",
+            "author": "Alice <alice@example.test>",
+            "date": "2026-01-02T03:04:05Z",
+            "container": "INBOX",
+            "tags": ["inbox"],
+            "privacy": "default",
+            "role": "attachment",
+            "parent": "a",
+            "locator": "INBOX:42:1",
+            "fields": {"media_type": "application/pdf"}
+        })
+    );
+
+    // No entry carries the text or the format, and no entry carries chunks.
+    for entry in &entries {
+        for absent in ["text", "format", "chunks"] {
+            assert!(
+                entry.get(absent).is_none(),
+                "list entry must not carry {absent}: {entry}"
+            );
+        }
+    }
+
+    // Reading one item still returns its text and its format.
+    let read = get_item(&ts, &source, "a").await;
+    assert_eq!(read.status, 200, "body: {}", read.text());
+    let read: Value = read.json().expect("item read JSON");
+    assert_eq!(read["id"], "a");
+    assert_eq!(read["format"], "text/markdown");
+    assert_eq!(read["text"], "metadatabodyword body of a");
+
+    // A search hit is not a list entry: it still carries the format and a
+    // passage as its text.
+    let hits: Value = search(&ts, &json!({"query": "metadatabodyword", "limit": 10}))
+        .await
+        .json()
+        .expect("search JSON");
+    let hit = hits["hits"]
+        .as_array()
+        .expect("hits array")
+        .iter()
+        .find(|hit| hit["id"] == "a")
+        .unwrap_or_else(|| panic!("no hit for item a: {hits}"));
+    assert_eq!(hit["format"], "text/markdown");
+    assert!(
+        hit["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("metadatabodyword"),
+        "search hit keeps its passage: {hit}"
     );
 
     let page_one = list_items(&ts, &source.id, "limit=2").await;
@@ -1589,6 +2309,16 @@ async fn tc_24_item_list_orders_and_pages_by_id() {
     // Unauthenticated read is allowed; another source's items are not listed.
     let other_list = list_items(&ts, &other_source.id, "").await;
     assert_eq!(list_ids_and_versions(&other_list), pairs(&[("x", "vx")]));
+    assert_eq!(
+        list_entries(&other_list),
+        vec![json!({
+            "id": "x",
+            "version": "vx",
+            "tags": [],
+            "privacy": "default",
+            "fields": {}
+        })]
+    );
 
     // Limits are validated and bounded; unknown sources answer 404.
     for bad_query in ["limit=0", "limit=abc", "limit=-1", "limit=1001"] {

@@ -118,14 +118,14 @@ Hausteich never opens a connection, not to a source and not to a Rinnsal. A Rinn
 
 Every Rinnsal is a long-running process. It compares each of its sources with the pond's list (3.4), delivers what is new or changed and removes what is gone, and stays connected to hand out originals (3.5): the raw message, the file, the archived document. It holds the credentials for its sources; Hausteich never does. A Rinnsal is expected to be online while its process runs. It is offline when its process stops, its computer is off or it cannot reach Hausteich, for example on a laptop that is switched off; then only the stored text is available.
 
-Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts: they record what the first implementation must leave room for, without fixing every detail.
+Section 4.1 is the first cut and is detailed, and so are the Docling conversion process (4.4) and pictures (4.5). Sections 4.2 and 4.3 are later cuts: they record what the first implementation must leave room for, without fixing every detail.
 
 ### 4.1 IMAP
 
 - One source per mailbox. A single IMAP Rinnsal process may register several mailboxes as several sources. Reads only; it never changes, moves or deletes a message.
 - Item id: stable across folder moves. Version: changes when the folder changes. IMAP flags do not change it.
 - Text: the HTML part as `text/html` when present, otherwise the plain-text part as `text/plain`; quoted replies and signatures are kept unchanged. Title: the subject. Author: from the headers, date: from the headers, container: the folder, locator: the message id. Custom fields: `recipients` from the headers, `thread` from the reference headers, `attachments`, and `flags` (the IMAP flags). Tags are not the flags.
-- The first cut lists each attachment's name, media type and size, and delivers no attachment items. The `id`, the attachment items, the forwarded messages and the archive files below belong to the same later cut as the Docling conversion process and the OCR process.
+- Attachment items are delivered. A text part becomes an item as it is; a forwarded message and an archive file become items with their own children; a PDF or office file becomes a Docling document when the conversion process (4.4) answers, and a part it does not convert stays in the list; a picture waits for the OCR process (4.5).
 - The parts `mail-parser` lists as attachments are the attachment set. The part chosen as the message body is not one of them. A picture the message only links to is never loaded. The walk stops where the parser stops: nesting depth 64, 10,000 parts, or 3 transfer-encoded nested messages. A part the parser did not open is one list entry and is not walked.
 - Each attachment is listed with `name`, `media_type`, `size` and `id`. The name is the filename, otherwise the Content-Id, otherwise `attachment-N`. A second sibling with the same name gets `-2`, then `-3`, in MIME order. The `id` is written when the parent item is delivered. The list does not record whether the attachment item was delivered; a missing item means the attachment stayed in the list only. The parent item is not written again after conversion.
 - The external id of an attachment item is its parent's external id, then `~`, then the lowercase hex SHA-256 of the disambiguated name. A mailbox message id is `msg-` or `raw-` plus hex, so the `~` marks an attachment id. The same id on a later delivery replaces the item. The locator is how this Rinnsal finds that part again; Hausteich stores it and does not follow it.
@@ -167,7 +167,7 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 - Item id: the archive's document id. Version: the document's modification time.
 - Text: the text the archive already extracted. Title: the document title, author: the correspondent, date: the document date, tags: the archive's tags, locator: the document's address in the archive.
 
-### 4.4 Docling conversion process (later cut, outline)
+### 4.4 Docling conversion process
 
 - **Docling conversion is a separate process**, not part of a Rinnsal or Hausteich: it runs on the home server, takes a document and returns a Docling document. It is pinned to docling-serve v1.43.0, the CPU image. The search core accepts any `DoclingDocument`, records its schema version, and warns on an unknown version.
 - The Rinnsal submits one file to `POST /v1/convert/file/async` and polls until the task finishes. The home server sets `DOCLING_SERVE_API_KEY`. The Rinnsal sends it as `X-Api-Key`, keeps it with its source credentials, and never logs it. Hausteich never sees it. Remote services stay disabled, and callbacks stay disabled.
@@ -182,7 +182,7 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 - A call that does not finish within its budget, a process that is not reachable, or a process that returns an error, leaves the part in the list. It is tried again the next time the message body is read and the part has no item yet (4.1).
 - The archive's documents do not need it: paperless-ngx has their text already.
 
-### 4.5 Pictures (later cut, outline)
+### 4.5 Pictures
 
 - **No picture data in the pond.** A Docling document can carry its pictures as embedded data. A Rinnsal removes them before it delivers the document. The Docling conversion process may also drop pictures it finds in a PDF. The pond holds text only.
 - **OCR is a separate process**, not part of a Rinnsal or Hausteich. A Rinnsal sends pictures to it and receives the recognised text. The Docling conversion process uses it for scanned pages and pictures inside documents. The first implementation uses the same docling-serve call as 4.4, with `to_formats=text` and the same OCR settings. The 15-word count is on `text_content`. That Docling document is not stored. The budget for one picture is the one-page budget.

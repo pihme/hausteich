@@ -1,3 +1,4 @@
+use hausteich_rinnsal_imap::attachment::attachment_id;
 use hausteich_rinnsal_imap::mail::parse_message;
 use serde_json::json;
 
@@ -72,7 +73,11 @@ fn tc_15_tc_35_html_message_maps_all_fields_and_keeps_quotes_and_signature() {
     assert_eq!(payload.date.as_deref(), Some("2026-03-14T09:26:53Z"));
     assert_eq!(payload.container.as_deref(), Some("INBOX/Offers"));
     assert_eq!(payload.locator.as_deref(), Some("offer-1@example.test"));
-    assert_eq!(payload.tags, vec!["\\Seen", "\\Answered"]);
+    assert!(payload.tags.is_empty(), "mail tags are not the flags");
+    assert_eq!(
+        payload.fields.get("flags"),
+        Some(&json!(["\\Seen", "\\Answered"]))
+    );
     assert_eq!(
         payload.fields.get("recipients"),
         Some(&json!(["bob@example.test", "carol@example.test"]))
@@ -83,16 +88,20 @@ fn tc_15_tc_35_html_message_maps_all_fields_and_keeps_quotes_and_signature() {
     );
     assert_eq!(
         payload.fields.get("attachments"),
-        Some(&json!([
-            {"name": "offer.pdf", "media_type": "application/pdf", "size": 14}
-        ]))
+        Some(&json!([{
+            "name": "offer.pdf",
+            "media_type": "application/pdf",
+            "size": 14,
+            "id": attachment_id(&parsed.item_id, "offer.pdf"),
+        }]))
     );
 }
 
-// TC-34: the item id survives folder moves while the version changes with
-// folder and flags; messages without a message id get a deterministic id.
+// TC-34: the item id survives folder moves while the version follows the
+// folder alone, so a flag change leaves it untouched; messages without a
+// message id get a deterministic id.
 #[test]
-fn tc_34_item_id_is_stable_across_folders_and_version_tracks_folder_and_flags() {
+fn tc_34_item_id_is_stable_across_folders_and_version_tracks_the_folder() {
     let raw = concat!(
         "From: Alice <alice@example.test>\r\n",
         "To: bob@example.test\r\n",
@@ -126,16 +135,31 @@ fn tc_34_item_id_is_stable_across_folders_and_version_tracks_folder_and_flags() 
 
     assert_eq!(inbox.item_id, archive.item_id);
     assert_eq!(inbox.item_id, flagged.item_id);
-    assert_ne!(inbox.payload.version, archive.payload.version);
-    assert_ne!(inbox.payload.version, flagged.payload.version);
+    assert_ne!(
+        inbox.payload.version, archive.payload.version,
+        "a folder move changes the version"
+    );
+    assert_eq!(
+        inbox.payload.version, flagged.payload.version,
+        "a flag change does not change the version"
+    );
+    assert_eq!(
+        inbox.payload.version, reordered_flags.payload.version,
+        "the flag set does not change the version"
+    );
     assert_eq!(
         reordered_flags.payload.version, same_flags.payload.version,
         "flag order does not affect the version"
     );
-    assert_ne!(inbox.payload.version, reordered_flags.payload.version);
+    assert_eq!(
+        flagged.payload.fields.get("flags"),
+        Some(&json!([])),
+        "the flags travel as the custom field `flags`"
+    );
+    assert!(flagged.payload.tags.is_empty());
 
-    // A server rewrite with the same message id, folder and flags must not
-    // change the version even when the raw RFC 822 bytes differ.
+    // A server rewrite with the same message id and folder must not change the
+    // version even when the raw RFC 822 bytes differ.
     let rewritten = concat!(
         "Message-ID: <stable-1@example.test>\r\n",
         "Subject: Plain subject\r\n",
@@ -192,9 +216,10 @@ fn tc_34_item_id_is_stable_across_folders_and_version_tracks_folder_and_flags() 
     assert_eq!(first.payload.locator, None);
 }
 
-// TC-15, TC-35, TC-36: multipart/related embeds an inline picture and
+// TC-15, TC-35, TC-36, TC-102: multipart/related embeds an inline picture and
 // multipart/mixed carries a text attachment; every attachment is listed in the
-// manifest with decoded filename, media type and decoded byte size.
+// manifest with decoded filename, media type, decoded byte size and the id its
+// item would have.
 #[test]
 fn tc_15_tc_35_tc_36_mime_related_mixed_and_attachment_manifest() {
     let raw = concat!(
@@ -236,8 +261,18 @@ fn tc_15_tc_35_tc_36_mime_related_mixed_and_attachment_manifest() {
     assert_eq!(
         parsed.payload.fields.get("attachments"),
         Some(&json!([
-            {"name": "diagram €.png", "media_type": "image/png", "size": 19},
-            {"name": "list.csv", "media_type": "text/csv", "size": 18}
+            {
+                "name": "diagram €.png",
+                "media_type": "image/png",
+                "size": 19,
+                "id": attachment_id(&parsed.item_id, "diagram €.png"),
+            },
+            {
+                "name": "list.csv",
+                "media_type": "text/csv",
+                "size": 18,
+                "id": attachment_id(&parsed.item_id, "list.csv"),
+            }
         ]))
     );
     assert_eq!(

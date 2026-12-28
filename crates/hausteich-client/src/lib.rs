@@ -103,11 +103,34 @@ pub struct ItemPayload {
     pub fields: serde_json::Map<String, serde_json::Value>,
 }
 
-/// One entry from `GET /v1/sources/{source}/items`: an external id and version.
+/// One entry from `GET /v1/sources/{source}/items`: every stored attribute
+/// except `text` and `format`. The IMAP Rinnsal reads `fields.flags` from a list
+/// entry to compare the mailbox flags without fetching a message body, and
+/// `parent` to find an attachment item's message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemSummary {
     pub id: String,
     pub version: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub container: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub privacy: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub locator: Option<String>,
+    #[serde(default)]
+    pub fields: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -335,6 +358,31 @@ impl PinnedClient {
         let body = serde_json::to_vec(item)?;
         self.send(
             "PUT",
+            &path,
+            Some(token),
+            Some("application/json"),
+            Some(&body),
+        )
+        .await
+    }
+
+    /// Applies a partial update to one stored item using that source's token.
+    /// Only the attributes in `patch` change; `fields` merges one level.
+    pub async fn patch_item(
+        &self,
+        source_id: &str,
+        item_id: &str,
+        token: &str,
+        patch: &serde_json::Value,
+    ) -> Result<ClientResponse, ClientError> {
+        let path = format!(
+            "/v1/sources/{}/items/{}",
+            encode_path_segment(source_id),
+            encode_path_segment(item_id)
+        );
+        let body = serde_json::to_vec(patch)?;
+        self.send(
+            "PATCH",
             &path,
             Some(token),
             Some("application/json"),

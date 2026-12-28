@@ -65,6 +65,7 @@ fn rinnsal_config_named(
         poll_interval_ms: 10,
         sync_interval_secs: 300,
         mailboxes,
+        docling: None,
     }
 }
 
@@ -263,13 +264,14 @@ async fn tc_01_tc_03_tc_72_tc_73_tc_74_tc_75_tc_79_tc_91_tc_92_tc_93_tc_94_tc_96
     ];
     let mut mail = BTreeMap::new();
     mail.insert("INBOX".to_string(), MockMailbox::new(initial_messages));
+    mail.insert("Archive".to_string(), MockMailbox::new(Vec::new()));
     let imap = MockImapServer::start(mail).await;
 
     let state_file = ts.dir.path().join("state").join("first-cut.json");
     let config = rinnsal_config(
         &ts,
         state_file.clone(),
-        vec![mailbox_cfg("Personal", imap.port(), &["INBOX"])],
+        vec![mailbox_cfg("Personal", imap.port(), &["INBOX", "Archive"])],
     );
     let rinnsal = Rinnsal::new(config.clone()).expect("Rinnsal configuration is valid");
 
@@ -453,8 +455,9 @@ async fn tc_01_tc_03_tc_72_tc_73_tc_74_tc_75_tc_79_tc_91_tc_92_tc_93_tc_94_tc_96
     assert_eq!(item["fields"]["recipients"], json!(["bob@example.test"]));
     assert_eq!(item["fields"]["attachments"], json!([]));
 
-    // TC-92: change one message's body, title and flags in the mailbox. The
-    // next sync replaces the item and its chunks; old text is gone.
+    // TC-92: change one message by moving it to another folder with a new
+    // body, title and flags. The folder is the mail version, so the next sync
+    // replaces the item and its chunks; old text is gone.
     let old_search = mcp
         .search(json!({"query": "obsoletepremium", "limit": 10}))
         .await;
@@ -477,10 +480,13 @@ async fn tc_01_tc_03_tc_72_tc_73_tc_74_tc_75_tc_79_tc_91_tc_92_tc_93_tc_94_tc_96
         MockMessage::new(12, &[], german_raw.clone()),
         MockMessage::new(13, &[], spanish_raw.clone()),
         MockMessage::new(14, &[], portuguese_raw.clone()),
-        MockMessage::new(15, &["\\Seen", "\\Answered"], car_new_raw),
         MockMessage::new(16, &[], newsletter_raw),
     ];
     imap.set_messages("INBOX", updated_messages.clone());
+    imap.set_messages(
+        "Archive",
+        vec![MockMessage::new(15, &["\\Seen", "\\Answered"], car_new_raw)],
+    );
     let change_sync = rinnsal.sync_once(&state).await.expect("changed-item sync");
     assert_eq!(change_sync.mailboxes[0].messages, 16);
     assert_eq!(change_sync.mailboxes[0].delivered, 1);
@@ -500,7 +506,13 @@ async fn tc_01_tc_03_tc_72_tc_73_tc_74_tc_75_tc_79_tc_91_tc_92_tc_93_tc_94_tc_96
     let (_, fresh_hit) = search_hit_in_first_ten(&fresh_search, "car-insurance@example.test");
     assert_eq!(fresh_hit["id"], car_item_id);
     assert_eq!(fresh_hit["title"], "Car insurance renewal updated");
-    assert_eq!(fresh_hit["tags"], json!(["\\Seen", "\\Answered"]));
+    assert_eq!(fresh_hit["container"], "Archive");
+    assert_eq!(fresh_hit["tags"], json!([]), "mail tags stay empty");
+    assert_eq!(
+        fresh_hit["fields"]["flags"],
+        json!(["\\Seen", "\\Answered"]),
+        "the IMAP flags are the custom field `flags`"
+    );
     let updated_item = mcp
         .call_tool("get_item", json!({"source": source.id, "id": car_item_id}))
         .await;

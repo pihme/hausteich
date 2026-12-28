@@ -74,11 +74,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn print_sync_report(report: &SyncReport) {
     for mailbox in &report.mailboxes {
         println!(
-            "Synced {} message(s) for mailbox {:?} to source {} ({} delivered, {} deleted, {} unchanged).",
+            "Synced {} message(s) for mailbox {:?} to source {} ({} delivered, {} patched, {} deleted, {} unchanged).",
             mailbox.messages,
             mailbox.mailbox,
             mailbox.source_id,
             mailbox.delivered,
+            mailbox.patched,
             mailbox.deleted,
             mailbox.unchanged
         );
