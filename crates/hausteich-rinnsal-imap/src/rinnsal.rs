@@ -15,6 +15,7 @@ use crate::attachment::{PlannedContent, PlannedItem};
 use crate::cache::ContentCache;
 use crate::config::{ConfigError, MailboxConfig, RinnsalConfig};
 use crate::conversion::{ConversionRequest, ConvertedPart, Converter, NotConfigured};
+use crate::docling::DoclingConverter;
 use crate::imap::{ImapClient, ImapError, ImapSession};
 use crate::mail::{
     item_id_of, item_id_of_headers, parse_message, version, MailError, ParsedMessage,
@@ -263,9 +264,17 @@ pub struct Rinnsal {
 }
 
 impl Rinnsal {
-    /// Validates the config and prepares the pinned Hausteich client.
+    /// Validates the config and prepares the pinned Hausteich client. When the
+    /// config names a Docling conversion process, a part that needs it is sent
+    /// there (4.4); otherwise every such part stays listed.
     pub fn new(config: RinnsalConfig) -> Result<Self, RinnsalError> {
-        Self::with_converter(config, Arc::new(NotConfigured))
+        let converter: Arc<dyn Converter> = match &config.docling {
+            Some(docling) => Arc::new(DoclingConverter::new(docling).map_err(|error| {
+                ConfigError::Validation(format!("could not configure docling: {error}"))
+            })?),
+            None => Arc::new(NotConfigured),
+        };
+        Self::with_converter(config, converter)
     }
 
     /// Validates the config and uses `converter` for the parts that need the

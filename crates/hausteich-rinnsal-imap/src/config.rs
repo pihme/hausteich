@@ -19,6 +19,32 @@ pub struct RinnsalConfig {
     pub sync_interval_secs: u64,
     #[serde(alias = "accounts")]
     pub mailboxes: Vec<MailboxConfig>,
+    /// The Docling conversion process (4.4). Without it, a PDF or office part
+    /// stays in its parent's attachment list and becomes no item.
+    #[serde(default)]
+    pub docling: Option<DoclingConfig>,
+}
+
+/// The Docling conversion process the Rinnsal calls (4.4).
+///
+/// The API key is a source credential like a mailbox password: it is read from
+/// this config file, sent only to the Docling process as `X-Api-Key`, and never
+/// written to a log or to Hausteich.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct DoclingConfig {
+    /// Base URL of docling-serve, for example `http://docling.local:5001`.
+    pub url: String,
+    /// Value of `DOCLING_SERVE_API_KEY` on the home server.
+    pub api_key: String,
+}
+
+impl fmt::Debug for DoclingConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DoclingConfig")
+            .field("url", &self.url)
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
 }
 
 /// One mailbox account proposed as one source.
@@ -121,6 +147,22 @@ impl RinnsalConfig {
             return Err(ConfigError::Validation(
                 "sync_interval_secs must be greater than zero".to_string(),
             ));
+        }
+        if let Some(docling) = &self.docling {
+            let uri: hyper::Uri = docling.url.parse().map_err(|_| {
+                ConfigError::Validation(format!("docling url is not a URL: {:?}", docling.url))
+            })?;
+            if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.host().is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "docling url must be an http or https URL with a host: {:?}",
+                    docling.url
+                )));
+            }
+            if docling.api_key.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "docling api_key must not be empty".to_string(),
+                ));
+            }
         }
         let mut names = std::collections::HashSet::new();
         for mailbox in &self.mailboxes {

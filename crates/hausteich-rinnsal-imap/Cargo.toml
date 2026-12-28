@@ -7,10 +7,17 @@ publish.workspace = true
 
 [dependencies]
 bzip2.workspace = true
+calamine.workspace = true
+cfb.workspace = true
 flate2.workspace = true
 hausteich-client = { path = "../hausteich-client" }
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+lopdf.workspace = true
 lzma-rust2.workspace = true
 mail-parser.workspace = true
+quick-xml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
