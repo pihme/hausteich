@@ -85,12 +85,14 @@ async fn list_items(ts: &TestServer, source_id: &str, query: &str) -> ClientResp
         .expect("item list request completes")
 }
 
-fn list_ids_and_versions(response: &ClientResponse) -> Vec<(String, String)> {
+fn list_entries(response: &ClientResponse) -> Vec<Value> {
     assert_eq!(response.status, 200, "body: {}", response.text());
     let body: Value = response.json().expect("item list JSON");
-    body["items"]
-        .as_array()
-        .expect("items array")
+    body["items"].as_array().expect("items array").clone()
+}
+
+fn list_ids_and_versions(response: &ClientResponse) -> Vec<(String, String)> {
+    list_entries(response)
         .iter()
         .map(|item| {
             assert!(item["id"].is_string(), "item id must be a string: {item}");
@@ -1525,33 +1527,76 @@ async fn tc_23_failed_delete_keeps_item_and_chunks() {
     assert_eq!(chunks, 0);
 }
 
-// TC-24: the item list returns ids and versions in id order with an exclusive
-// after cursor and a limit, page by page, and reflects replacements.
+// TC-24: the item list returns one source's items in id order with an exclusive
+// after cursor and a limit, page by page. Each entry carries the stored
+// attributes except `text` and `format`, and an attribute the item does not
+// have is absent. Reading one item still returns the text and the format, and
+// a search hit is unchanged.
 #[tokio::test]
-async fn tc_24_item_list_orders_and_pages_by_id() {
+async fn tc_24_item_list_pages_metadata_without_text() {
     let ts = TestServer::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
     let other_source = approve_source(&ts, "Archive", "document").await;
 
-    for (id, version) in [("b", "vb1"), ("a", "va1"), ("d", "vd1"), ("c", "vc1")] {
-        let body = json!({
-            "version": version,
-            "format": "text/plain",
-            "text": format!("body of {id}")
-        });
-        assert_eq!(put_item(&ts, &source, id, &body).await.status, 201);
-    }
+    let message = json!({
+        "version": "va1",
+        "format": "text/markdown",
+        "text": "metadatabodyword body of a",
+        "title": "Subject A",
+        "author": "Alice <alice@example.test>",
+        "date": "2026-01-02T03:04:05Z",
+        "container": "INBOX",
+        "tags": ["inbox", "unread"],
+        "privacy": "sensitive",
+        "locator": "INBOX:42",
+        "fields": {
+            "flags": ["\\Seen"],
+            "recipients": ["bob@example.test"]
+        }
+    });
+    assert_eq!(put_item(&ts, &source, "a", &message).await.status, 201);
+    let plain = json!({
+        "version": "vb1",
+        "format": "text/plain",
+        "text": "plainbodyword body of b"
+    });
+    assert_eq!(put_item(&ts, &source, "b", &plain).await.status, 201);
+    let attachment = json!({
+        "version": "vc1",
+        "format": "text/plain",
+        "text": "attachmentbodyword body of c",
+        "title": "report.pdf",
+        "author": "Alice <alice@example.test>",
+        "date": "2026-01-02T03:04:05Z",
+        "container": "INBOX",
+        "tags": ["inbox"],
+        "role": "attachment",
+        "parent": "a",
+        "locator": "INBOX:42:1",
+        "fields": {"media_type": "application/pdf"}
+    });
+    let created = put_item(&ts, &source, "c", &attachment).await;
+    assert_eq!(created.status, 201, "attachment body: {}", created.text());
     let other = json!({
+        "version": "vd1",
+        "format": "text/plain",
+        "text": "otherbodyword body of d"
+    });
+    assert_eq!(put_item(&ts, &source, "d", &other).await.status, 201);
+    let foreign = json!({
         "version": "vx",
         "format": "text/plain",
         "text": "other source body"
     });
-    assert_eq!(put_item(&ts, &other_source, "x", &other).await.status, 201);
+    assert_eq!(
+        put_item(&ts, &other_source, "x", &foreign).await.status,
+        201
+    );
     // A later version of an existing id shows the current version in the list.
     let updated = json!({
         "version": "vb2",
         "format": "text/plain",
-        "text": "body of b updated"
+        "text": "plainbodyword body of b updated"
     });
     assert_eq!(put_item(&ts, &source, "b", &updated).await.status, 200);
 
@@ -1559,6 +1604,96 @@ async fn tc_24_item_list_orders_and_pages_by_id() {
     assert_eq!(
         list_ids_and_versions(&all),
         pairs(&[("a", "va1"), ("b", "vb2"), ("c", "vc1"), ("d", "vd1")])
+    );
+
+    // The message entry carries every stored attribute except `text` and
+    // `format`; an attribute the item does not have is absent.
+    let entries = list_entries(&all);
+    assert_eq!(
+        entries[0],
+        json!({
+            "id": "a",
+            "version": "va1",
+            "title": "Subject A",
+            "author": "Alice <alice@example.test>",
+            "date": "2026-01-02T03:04:05Z",
+            "container": "INBOX",
+            "tags": ["inbox", "unread"],
+            "privacy": "sensitive",
+            "locator": "INBOX:42",
+            "fields": {
+                "flags": ["\\Seen"],
+                "recipients": ["bob@example.test"]
+            }
+        })
+    );
+    // An item with no optional attributes carries only the attributes it has.
+    assert_eq!(
+        entries[1],
+        json!({
+            "id": "b",
+            "version": "vb2",
+            "tags": [],
+            "privacy": "default",
+            "fields": {}
+        })
+    );
+    // A child item carries `role` and `parent`.
+    assert_eq!(
+        entries[2],
+        json!({
+            "id": "c",
+            "version": "vc1",
+            "title": "report.pdf",
+            "author": "Alice <alice@example.test>",
+            "date": "2026-01-02T03:04:05Z",
+            "container": "INBOX",
+            "tags": ["inbox"],
+            "privacy": "default",
+            "role": "attachment",
+            "parent": "a",
+            "locator": "INBOX:42:1",
+            "fields": {"media_type": "application/pdf"}
+        })
+    );
+
+    // No entry carries the text or the format, and no entry carries chunks.
+    for entry in &entries {
+        for absent in ["text", "format", "chunks"] {
+            assert!(
+                entry.get(absent).is_none(),
+                "list entry must not carry {absent}: {entry}"
+            );
+        }
+    }
+
+    // Reading one item still returns its text and its format.
+    let read = get_item(&ts, &source, "a").await;
+    assert_eq!(read.status, 200, "body: {}", read.text());
+    let read: Value = read.json().expect("item read JSON");
+    assert_eq!(read["id"], "a");
+    assert_eq!(read["format"], "text/markdown");
+    assert_eq!(read["text"], "metadatabodyword body of a");
+
+    // A search hit is not a list entry: it still carries the format and a
+    // passage as its text.
+    let hits: Value = search(&ts, &json!({"query": "metadatabodyword", "limit": 10}))
+        .await
+        .json()
+        .expect("search JSON");
+    let hit = hits["hits"]
+        .as_array()
+        .expect("hits array")
+        .iter()
+        .find(|hit| hit["id"] == "a")
+        .unwrap_or_else(|| panic!("no hit for item a: {hits}"));
+    assert_eq!(hit["format"], "text/markdown");
+    assert!(
+        hit["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("metadatabodyword"),
+        "search hit keeps its passage: {hit}"
     );
 
     let page_one = list_items(&ts, &source.id, "limit=2").await;
@@ -1589,6 +1724,16 @@ async fn tc_24_item_list_orders_and_pages_by_id() {
     // Unauthenticated read is allowed; another source's items are not listed.
     let other_list = list_items(&ts, &other_source.id, "").await;
     assert_eq!(list_ids_and_versions(&other_list), pairs(&[("x", "vx")]));
+    assert_eq!(
+        list_entries(&other_list),
+        vec![json!({
+            "id": "x",
+            "version": "vx",
+            "tags": [],
+            "privacy": "default",
+            "fields": {}
+        })]
+    );
 
     // Limits are validated and bounded; unknown sources answer 404.
     for bad_query in ["limit=0", "limit=abc", "limit=-1", "limit=1001"] {
