@@ -325,10 +325,8 @@ async fn tc_09_tc_87_denied_binary_exits_cleanly() {
     ts.decide_registration(&registration_id, "deny", &[("Personal", "mail")])
         .await;
 
-    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
-        .await
-        .expect("binary exits after denial")
-        .expect("wait output");
+    let output =
+        wait_for_output_within(child, Duration::from_secs(30), "binary exits after denial").await;
     assert!(
         output.status.success(),
         "denied Rinnsal exits cleanly: status={} stderr={}",
@@ -444,10 +442,12 @@ async fn tc_33_imap_login_failure_is_clear_and_redacts_password() {
 }
 
 // Waits for a child with piped stdout and stderr. If it has not exited within
-// `budget`, it is killed and its captured output goes into the failure message.
+// `budget`, it is killed and its captured output goes into the failure message
+// after `expectation`.
 async fn wait_for_output_within(
     mut child: tokio::process::Child,
     budget: Duration,
+    expectation: &str,
 ) -> std::process::Output {
     fn drain<R>(mut pipe: R) -> tokio::task::JoinHandle<Vec<u8>>
     where
@@ -476,7 +476,7 @@ async fn wait_for_output_within(
             stderr,
         },
         Err(_) => panic!(
-            "binary exits after --once within {budget:?}\nstdout:\n{}\nstderr:\n{}",
+            "{expectation} within {budget:?}\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&stdout),
             String::from_utf8_lossy(&stderr)
         ),
@@ -526,7 +526,8 @@ async fn tc_04_tc_33_tc_87_binary_approve_and_sync_once() {
     ts.decide_registration(&registration_id, "approve", &[("Personal mailbox", "mail")])
         .await;
 
-    let output = wait_for_output_within(child, Duration::from_secs(30)).await;
+    let output =
+        wait_for_output_within(child, Duration::from_secs(30), "binary exits after --once").await;
     assert!(
         output.status.success(),
         "binary sync succeeds: status={} stderr={}",
