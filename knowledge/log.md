@@ -1,3 +1,14 @@
+## 2026-12-28
+* **Relate** [2026-12-28T17:26:51Z]: Linked `history/recording.md` to `convention/okf-folders.md` (How to add the history folder, or another folder like it, without a reserved id.). — Pointed the session-history process at the folder rules.
+* **Relate** [2026-12-28T17:26:51Z]: Linked `convention/okf-folders.md` to `history/recording.md` (Filing a session folder follows these bundle rules.). — Linked the folder rules to the session-history process.
+* **Creation** [2026-12-28T17:26:47Z]: Documented concept `convention/okf-folders.md` (How a knowledge folder is added). — Recorded how this bundle accepts a new folder.
+* **Relate** [2026-12-28T17:25:23Z]: Linked `history/2026-12-28-imap-spec.md` to `retros/2026-12-28-imap-spec.md` (Retrospective candidates from this session. Not adopted.). — Linked the IMAP spec session to its retro.
+* **Relate** [2026-12-28T17:25:23Z]: Linked `retros/2026-12-28-imap-spec.md` to `history/2026-12-28-imap-spec.md` (Retro of this session. The candidates are not adopted.). — Linked the retro to the IMAP spec session.
+* **Creation** [2026-12-28T17:25:20Z]: Documented concept `retros/2026-12-28-imap-spec.md` (Retro of the IMAP spec session). — Filed the retro for the IMAP spec session. None of the suggestions are adopted.
+* **Relate** [2026-12-28T17:20:55Z]: Linked `history/recording.md` to `history/2026-12-28-imap-spec.md` (First session note filed with this outline.). — Linked the session note to the history outline.
+* **Creation** [2026-12-28T17:20:46Z]: Documented concept `history/2026-12-28-imap-spec.md` (IMAP attachments, flags, patch, and list). — Recorded the 2026-12-28 IMAP spec session.
+* **Creation** [2026-12-28T17:20:29Z]: Documented concept `history/recording.md` (How session history is recorded). — Described how session history notes are filed.
+
 ## 2026-12-27
 * **Creation** [2026-12-27T13:39:18Z]: Documented concept `convention/labels.md` (in-progress is not a label here).
 * **Creation**: Initialized OKF v0.3 knowledge bundle.
