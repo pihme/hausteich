@@ -415,7 +415,7 @@ fn multipart(
         ("include_images", "false"),
         ("do_ocr", "true"),
         ("force_ocr", "false"),
-        ("ocr_preset", "auto"),
+        ("ocr_preset", "easyocr"),
         ("ocr_lang", "en"),
         ("ocr_lang", "de"),
         ("ocr_lang", "es"),

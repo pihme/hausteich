@@ -511,7 +511,7 @@ fn assert_ocr_request(request: &common::DoclingRequest) {
     assert_eq!(request.field("to_formats"), Some("text"));
     assert_eq!(request.field("do_ocr"), Some("true"));
     assert_eq!(request.field("force_ocr"), Some("false"));
-    assert_eq!(request.field("ocr_preset"), Some("auto"));
+    assert_eq!(request.field("ocr_preset"), Some("easyocr"));
     assert_eq!(request.field_values("ocr_lang"), ["en", "de", "es", "pt"]);
     assert_eq!(
         request.field("document_timeout"),

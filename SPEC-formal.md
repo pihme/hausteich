@@ -217,7 +217,7 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 
 **REQ-112** The Rinnsal submits one file to `POST /v1/convert/file/async` and polls until the task finishes. The home server sets `DOCLING_SERVE_API_KEY`. The Rinnsal sends it as `X-Api-Key`, keeps it with its source credentials, and never logs it. Hausteich never sees it. Remote services stay disabled, and callbacks stay disabled.
 
-**REQ-113** A PDF or office file is requested with `to_formats=json`, `image_export_mode=placeholder`, `include_images=false`, `do_ocr=true`, `force_ocr=false`, `ocr_preset=auto`, `ocr_lang` of `en`, `de`, `es` and `pt`, `pipeline=standard`, `do_pdf_heading_hierarchy=true` and `table_mode=accurate`. Picture description, picture classification, chart extraction, formula enrichment and Docling's own chunker stay off. The PDF backend stays the server default. The delivered text is `document.json_content` when `status` is `success`. Any other status is a failure.
+**REQ-113** A PDF or office file is requested with `to_formats=json`, `image_export_mode=placeholder`, `include_images=false`, `do_ocr=true`, `force_ocr=false`, `ocr_preset=easyocr`, `ocr_lang` of `en`, `de`, `es` and `pt`, `pipeline=standard`, `do_pdf_heading_hierarchy=true` and `table_mode=accurate`. Picture description, picture classification, chart extraction, formula enrichment and Docling's own chunker stay off. The PDF backend stays the server default. The delivered text is `document.json_content` when `status` is `success`. Any other status is a failure.
 
 **REQ-114** The Rinnsal sets `document_timeout` for that call and stops waiting at the same moment. The budget is 30 seconds per page, at least 1 minute, and at most 20 minutes. A PDF contributes the `/Count` of its page tree, read without rendering. The Rinnsal does not look inside pages for embedded images. An image contributes one page. PowerPoint and ODP contribute one page per slide, counted from the slides in the file. Word, ODT and RTF contribute the page count stored in the file. A spreadsheet contributes one page per 500 used rows, and at least one page for each non-empty sheet. When a count or used range cannot be read, or a stored page count is missing or zero, the budget is the 20-minute ceiling.
 
@@ -233,7 +233,7 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 
 **REQ-57** A picture by itself is a picture file in a folder, or a picture attached to or embedded in a mail, a forwarded message or an archive file. The Rinnsal sends it to the OCR process. If OCR recognises at least 15 words of text, it becomes an item of its own: its text is what was read, its `parent` is the item it belongs to (REQ-101), and its original is the picture. A picture below that threshold is not delivered. An OCR error leaves the picture in the list (REQ-52).
 
-**REQ-115** A picture on its own uses the same async call as REQ-112 with `to_formats=text` and the same OCR settings. The 15-word count is on `text_content`. That Docling document is not stored. Its budget is the one-page budget (REQ-114).
+**REQ-115** A picture on its own uses the same async call as REQ-112 with `to_formats=text` and the same OCR settings (`ocr_preset=easyocr`, `ocr_lang` of `en`, `de`, `es` and `pt`). The 15-word count is on `text_content`. That Docling document is not stored. Its budget is the one-page budget (REQ-114).
 
 **REQ-58** A Rinnsal uses the pictures a message or file contains. It never loads a picture from an address a mail links to.
 
