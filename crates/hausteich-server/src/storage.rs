@@ -1051,23 +1051,7 @@ impl Storage {
             return Ok(PutItemOutcome::Unchanged(*item));
         }
         let is_new = matches!(attempt, Attempt::Created);
-        let item = StoredItem {
-            source_id: source_id.to_string(),
-            external_id: external_id.to_string(),
-            version: input.version,
-            format: input.format,
-            text: input.text,
-            title: input.title,
-            author: input.author,
-            date: input.date,
-            container: input.container,
-            tags: input.tags,
-            privacy: input.privacy,
-            role: input.role,
-            parent: input.parent,
-            locator: input.locator,
-            fields: input.fields,
-        };
+        let item = stored_item(source_id, external_id, input);
         Ok(if is_new {
             PutItemOutcome::Created(item)
         } else {
