@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use mail_parser::{MessagePart, MessageRef};
+use mail_parser::{MessageParser, MessagePart, MessageRef};
 use serde_json::{json, Map, Value};
 
 use crate::archive::{self, ArchiveKind, ArchiveLimits};
@@ -66,6 +66,8 @@ pub struct PlannedItem {
     pub parent: String,
     /// The mailbox message the tree hangs from, enough to find the part again.
     pub locator: String,
+    /// Disambiguated part names from the mailbox message down to this item.
+    pub path: Vec<String>,
     pub title: String,
     pub author: Option<String>,
     pub date: Option<String>,
@@ -107,6 +109,17 @@ pub fn plan(
     context: &FileContext,
     limits: &AttachmentLimits,
 ) -> PlannedAttachments {
+    plan_prefixed(message, parent_id, root_id, context, limits, &[])
+}
+
+fn plan_prefixed(
+    message: MessageRef<'_>,
+    parent_id: &str,
+    root_id: &str,
+    context: &FileContext,
+    limits: &AttachmentLimits,
+    prefix: &[String],
+) -> PlannedAttachments {
     let mut names = NameSet::default();
     let mut planned = PlannedAttachments::default();
     for (index, part) in message.attachments().enumerate() {
@@ -114,6 +127,8 @@ pub fn plan(
         let media_type = part_media_type(&part);
         let size = part.decoded_len();
         let id = attachment_id(parent_id, &name);
+        let mut path = prefix.to_vec();
+        path.push(name.clone());
         planned.entries.push(json!({
             "name": name,
             "media_type": media_type,
@@ -131,6 +146,7 @@ pub fn plan(
                 root_id,
                 context,
                 limits,
+                path: &path,
             },
         ));
     }
@@ -148,6 +164,8 @@ struct PartPlan<'a> {
     root_id: &'a str,
     context: &'a FileContext,
     limits: &'a AttachmentLimits,
+    /// Part names from the mailbox message down to this part.
+    path: &'a [String],
 }
 
 fn plan_part(part: &MessagePart<'_>, part_plan: &PartPlan<'_>) -> Vec<PlannedItem> {
@@ -204,6 +222,7 @@ fn file_item(
         version: sha256_hex(&original),
         parent: part_plan.carrier_id.to_string(),
         locator: part_plan.root_id.to_string(),
+        path: part_plan.path.to_vec(),
         title: part_plan.name.to_string(),
         author: part_plan.context.author.clone(),
         date: part_plan.context.date.clone(),
@@ -235,12 +254,13 @@ fn plan_forward(
         tags: part_plan.context.tags.clone(),
         privacy: part_plan.context.privacy.clone(),
     };
-    let nested_plan = plan(
+    let nested_plan = plan_prefixed(
         nested,
         part_plan.id,
         part_plan.root_id,
         &nested_context,
         part_plan.limits,
+        part_plan.path,
     );
 
     let mut fields = Map::new();
@@ -253,6 +273,7 @@ fn plan_forward(
         version: sha256_hex(&bytes),
         parent: part_plan.carrier_id.to_string(),
         locator: part_plan.root_id.to_string(),
+        path: part_plan.path.to_vec(),
         title,
         author,
         date,
@@ -295,6 +316,8 @@ fn plan_archive(
             continue;
         };
         let member_bytes = Arc::new(member_bytes);
+        let mut member_path = part_plan.path.to_vec();
+        member_path.push(name.clone());
         let member_plan = PartPlan {
             carrier_id: part_plan.id,
             name: &name,
@@ -304,6 +327,7 @@ fn plan_archive(
             root_id: part_plan.root_id,
             context: part_plan.context,
             limits: part_plan.limits,
+            path: &member_path,
         };
         if let Some(format) = member_kind.text_format {
             let text = String::from_utf8_lossy(&member_bytes).into_owned();
@@ -340,6 +364,7 @@ fn plan_archive(
         version: sha256_hex(&bytes),
         parent: part_plan.carrier_id.to_string(),
         locator: part_plan.root_id.to_string(),
+        path: part_plan.path.to_vec(),
         title: part_plan.name.to_string(),
         author: part_plan.context.author.clone(),
         date: part_plan.context.date.clone(),
@@ -537,6 +562,106 @@ impl NameSet {
         }
         candidate
     }
+}
+
+/// The bytes of one attachment item, found by walking its recorded path.
+#[derive(Debug, Clone)]
+pub(crate) struct AttachmentOriginal {
+    /// Recomputed from the mailbox message id and each disambiguated name.
+    pub id: String,
+    pub media_type: String,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+/// Walks `path` from the mailbox message and returns that item's original.
+///
+/// Only the named MIME part is decoded. A sibling's name is read so the same
+/// [`NameSet`] rules as [`plan`] can pick the disambiguated name; a sibling
+/// archive is not opened and a sibling forwarded message is not walked. Inside
+/// an archive file only the named member's bytes are read.
+pub(crate) fn original_at_path(
+    raw: &[u8],
+    root_id: &str,
+    path: &[String],
+    limits: &AttachmentLimits,
+) -> Option<AttachmentOriginal> {
+    let message = MessageParser::default().parse(raw)?;
+    walk_message(message.root(), root_id, path, limits)
+}
+
+fn walk_message(
+    message: MessageRef<'_>,
+    parent_id: &str,
+    path: &[String],
+    limits: &AttachmentLimits,
+) -> Option<AttachmentOriginal> {
+    let (segment, rest) = path.split_first()?;
+    let part = find_attachment(message, segment)?;
+    if part.decoded_len() > limits.max_part_bytes {
+        return None;
+    }
+    let id = attachment_id(parent_id, segment);
+    let media_type = part_media_type(&part);
+    if rest.is_empty() {
+        if matches!(media_type.as_str(), "message/rfc822" | "message/global")
+            && part.nested().is_none()
+        {
+            return None;
+        }
+        return Some(AttachmentOriginal {
+            id,
+            media_type,
+            bytes: decoded_bytes(&part),
+        });
+    }
+    if matches!(media_type.as_str(), "message/rfc822" | "message/global") {
+        let nested = part.nested()?;
+        return walk_message(nested, &id, rest, limits);
+    }
+    if let Some(kind) = archive::kind_of_name(segment) {
+        let (member_name, deeper) = rest.split_first()?;
+        if !deeper.is_empty() {
+            // An archive file is opened one level deep; a member has no children.
+            return None;
+        }
+        let archive_bytes = decoded_bytes(&part);
+        return walk_archive(&archive_bytes, kind, &id, member_name, limits);
+    }
+    None
+}
+
+fn walk_archive(
+    bytes: &[u8],
+    kind: archive::ArchiveKind,
+    parent_id: &str,
+    member_name: &str,
+    limits: &AttachmentLimits,
+) -> Option<AttachmentOriginal> {
+    let mut names = NameSet::default();
+    let member = archive::read_named_member(kind, bytes, &limits.archive, |raw_name| {
+        names.disambiguate(raw_name.to_string()) == member_name
+    })?;
+    let member_bytes = member.bytes?;
+    let member_kind = MemberKind::of(&member.name, Some(&member_bytes));
+    Some(AttachmentOriginal {
+        id: attachment_id(parent_id, member_name),
+        media_type: member_kind.media_type.to_string(),
+        bytes: Arc::new(member_bytes),
+    })
+}
+
+/// The part whose disambiguated name is `wanted`.
+///
+/// Sibling names are taken from headers only. Sibling bodies are not decoded.
+fn find_attachment<'a>(message: MessageRef<'a>, wanted: &str) -> Option<MessagePart<'a>> {
+    let mut names = NameSet::default();
+    for (index, part) in message.attachments().enumerate() {
+        let name = names.disambiguate(part_name(&part, index));
+        if name == wanted {
+            return Some(part);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

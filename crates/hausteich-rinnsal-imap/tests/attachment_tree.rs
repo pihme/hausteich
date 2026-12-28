@@ -1767,3 +1767,236 @@ async fn an_embedded_picture_goes_through_the_conversion_seam() {
     // Rinnsal then leaves the part in the list. The stub counts its calls.
     assert_eq!(converter.calls(), ["photo.png"]);
 }
+
+fn full_body_fetches(lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|line| line.to_ascii_uppercase().contains("BODY.PEEK[]"))
+        .cloned()
+        .collect()
+}
+
+fn spawn_fetches(
+    rinnsal: &Rinnsal,
+    state: &RinnsalState,
+) -> tokio::task::JoinHandle<Result<(), hausteich_rinnsal_imap::rinnsal::RinnsalError>> {
+    let rinnsal = rinnsal.clone();
+    let state = state.clone();
+    tokio::spawn(async move { rinnsal.serve_fetches(&state).await })
+}
+
+/// One archive file with two members, so a fetch that opens the whole archive
+/// reads both members and a fetch that walks one path reads one.
+fn two_member_tar(first: &[u8], second: &[u8]) -> Vec<u8> {
+    tar_bytes(&[
+        TarEntry::File("skip.log", first),
+        TarEntry::File("wanted.log", second),
+    ])
+}
+
+// A repeated fetch of one archive member is served from the content cache:
+// the archive file is not opened again and the bytes match.
+#[tokio::test]
+async fn attachment_place_second_fetch_does_not_open_the_archive_again() {
+    let wanted = b"wanted-member\n";
+    let archive = two_member_tar(b"skip-me\n", wanted);
+    let raw = multipart(
+        "mixed",
+        &[
+            Part::text("text/plain; charset=utf-8", "Body.\r\n"),
+            Part::file("application/x-tar", "logs.tar", &archive),
+        ],
+    );
+    let h = harness(raw, "report@example.test").await;
+    h.sync().await;
+    let counts = hausteich_rinnsal_imap::archive::ArchiveCounts::new();
+    let fetching = h.rinnsal.with_archive_counts(counts.clone());
+
+    let service = spawn_fetches(&fetching, &h.state);
+    wait_until_online(&h.ts, &h.source.id).await;
+
+    let member_id = attachment_id(&attachment_id(&h.message_id, "logs.tar"), "wanted.log");
+    let first = h.original(&member_id).await;
+    assert_eq!(first.status, 200, "{}", first.text());
+    assert_eq!(first.body, wanted);
+    assert_eq!(first.content_type.as_deref(), Some("text/plain"));
+    h.imap.wait_idle().await;
+    assert_eq!(
+        counts.opens(),
+        1,
+        "the first fetch opens the archive file once"
+    );
+    assert_eq!(
+        counts.member_reads(),
+        1,
+        "only the requested member is read"
+    );
+    let peeks = full_body_fetches(&h.imap.commands());
+
+    let second = h.original(&member_id).await;
+    assert_eq!(second.status, 200, "{}", second.text());
+    assert_eq!(second.body, wanted);
+    h.imap.wait_idle().await;
+    assert_eq!(
+        counts.opens(),
+        1,
+        "a second fetch does not open the archive again"
+    );
+    assert_eq!(counts.member_reads(), 1);
+    assert_eq!(
+        full_body_fetches(&h.imap.commands()),
+        peeks,
+        "a second fetch does not read the mailbox message again"
+    );
+    service.abort();
+}
+
+// The archive file that is not on the requested path is not opened, and a
+// member of the requested archive file that is not the requested item is not read.
+#[tokio::test]
+async fn attachment_place_a_sibling_archive_is_not_opened() {
+    let wanted = b"wanted-member\n";
+    let wanted_tar = two_member_tar(b"skip-me\n", wanted);
+    let other_tar = tar_bytes(&[TarEntry::File("other.log", b"other-member\n")]);
+    let raw = multipart(
+        "mixed",
+        &[
+            Part::text("text/plain; charset=utf-8", "Body.\r\n"),
+            Part::file("application/x-tar", "other.tar", &other_tar),
+            Part::file("application/x-tar", "wanted.tar", &wanted_tar),
+        ],
+    );
+    let h = harness(raw, "report@example.test").await;
+    h.sync().await;
+    let counts = hausteich_rinnsal_imap::archive::ArchiveCounts::new();
+    let fetching = h.rinnsal.with_archive_counts(counts.clone());
+
+    let service = spawn_fetches(&fetching, &h.state);
+    wait_until_online(&h.ts, &h.source.id).await;
+
+    let member_id = attachment_id(&attachment_id(&h.message_id, "wanted.tar"), "wanted.log");
+    let response = h.original(&member_id).await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(response.body, wanted);
+    h.imap.wait_idle().await;
+    assert_eq!(counts.opens(), 1, "the sibling archive file is not opened");
+    assert_eq!(
+        counts.member_reads(),
+        1,
+        "the other member of the requested archive file is not read"
+    );
+    service.abort();
+}
+
+// The mailbox message moves to a new UID without a body read. The recorded
+// path stays, and the bytes cached for the old UID are not served.
+#[tokio::test]
+async fn attachment_place_a_new_uid_does_not_serve_cached_bytes() {
+    let wanted = b"wanted-member\n";
+    let archive = tar_bytes(&[TarEntry::File("wanted.log", wanted)]);
+    let raw = multipart(
+        "mixed",
+        &[
+            Part::text("text/plain; charset=utf-8", "Body.\r\n"),
+            Part::file("application/x-tar", "logs.tar", &archive),
+        ],
+    );
+    let h = harness(raw.clone(), "report@example.test").await;
+    h.sync().await;
+    let counts = hausteich_rinnsal_imap::archive::ArchiveCounts::new();
+    let fetching = h.rinnsal.with_archive_counts(counts.clone());
+
+    let service = spawn_fetches(&fetching, &h.state);
+    wait_until_online(&h.ts, &h.source.id).await;
+
+    let member_id = attachment_id(&attachment_id(&h.message_id, "logs.tar"), "wanted.log");
+    let first = h.original(&member_id).await;
+    assert_eq!(first.status, 200, "{}", first.text());
+    assert_eq!(first.body, wanted);
+    h.imap.wait_idle().await;
+    assert_eq!(counts.opens(), 1);
+
+    // Same folder, new UID. The version is the folder, so the body is not read.
+    h.imap
+        .set_messages("INBOX", vec![MockMessage::new(2, &["\\Seen"], raw)]);
+    let before_sync = h.imap.commands().len();
+    let report = h.sync().await;
+    assert_eq!(report.delivered, 0, "the body was not delivered again");
+    assert_eq!(report.deleted, 0);
+    assert_eq!(report.unchanged, 1);
+    let sync_delta = h
+        .imap
+        .commands()
+        .into_iter()
+        .skip(before_sync)
+        .map(|line| line.to_ascii_uppercase())
+        .collect::<Vec<_>>();
+    assert!(
+        full_body_fetches(&sync_delta).is_empty(),
+        "the sync does not re-read the body: {sync_delta:?}"
+    );
+    let before_fetch = h.imap.commands().len();
+
+    let again = h.original(&member_id).await;
+    assert_eq!(again.status, 200, "{}", again.text());
+    assert_eq!(again.body, wanted, "the bytes still come from the new UID");
+    h.imap.wait_idle().await;
+    let fetch_delta = h
+        .imap
+        .commands()
+        .into_iter()
+        .skip(before_fetch)
+        .map(|line| line.to_ascii_uppercase())
+        .collect::<Vec<_>>();
+    assert!(
+        fetch_delta
+            .iter()
+            .any(|line| line.contains("UID FETCH 2 (BODY.PEEK[])")),
+        "cached bytes for the old UID are not served: {fetch_delta:?}"
+    );
+    assert_eq!(counts.opens(), 2, "the miss walks the archive file again");
+    service.abort();
+}
+
+// An attachment item the pond still holds, with no place recorded in this
+// process, is gone. The locator is not a reason to plan the message again.
+#[tokio::test]
+async fn attachment_place_without_a_recorded_place_is_gone() {
+    let wanted = b"wanted-member\n";
+    let archive = tar_bytes(&[TarEntry::File("wanted.log", wanted)]);
+    let raw = multipart(
+        "mixed",
+        &[
+            Part::text("text/plain; charset=utf-8", "Body.\r\n"),
+            Part::file("application/x-tar", "logs.tar", &archive),
+        ],
+    );
+    let h = harness(raw, "report@example.test").await;
+    h.sync().await;
+    let member_id = attachment_id(&attachment_id(&h.message_id, "logs.tar"), "wanted.log");
+
+    let counts = hausteich_rinnsal_imap::archive::ArchiveCounts::new();
+    let restarted = Rinnsal::new(h.rinnsal.config().clone())
+        .expect("restart")
+        .with_archive_counts(counts.clone());
+    let before = h.imap.commands().len();
+    let service = spawn_fetches(&restarted, &h.state);
+    wait_until_online(&h.ts, &h.source.id).await;
+
+    let response = h.original(&member_id).await;
+    assert_eq!(response.status, 410, "{}", response.text());
+    h.imap.wait_idle().await;
+    assert_eq!(counts.opens(), 0, "no recorded place is not a full re-plan");
+    let delta = h
+        .imap
+        .commands()
+        .into_iter()
+        .skip(before)
+        .map(|line| line.to_ascii_uppercase())
+        .collect::<Vec<_>>();
+    assert!(
+        full_body_fetches(&delta).is_empty(),
+        "the mailbox message is not read to plan again: {delta:?}"
+    );
+    service.abort();
+}

@@ -15,6 +15,9 @@ struct CacheEntry {
     folder: String,
     uid: u64,
     body: Arc<Vec<u8>>,
+    /// Set for an attachment original. A mailbox message leaves this empty;
+    /// its media type is always `message/rfc822`.
+    media_type: Option<String>,
 }
 
 /// A bounded LRU cache of original bodies keyed by item id.
@@ -60,10 +63,58 @@ impl ContentCache {
             .map(|entry| (entry.folder.clone(), entry.uid))
     }
 
+    /// The cached body when it was stored for `folder` and `uid`, marking it
+    /// most-recently-used. A body stored for a different address is dropped.
+    /// The media type is set only for an attachment original.
+    pub fn get_at(
+        &mut self,
+        key: &str,
+        folder: &str,
+        uid: u64,
+    ) -> Option<(Arc<Vec<u8>>, Option<String>)> {
+        match self.cached_address(key) {
+            Some((cached_folder, cached_uid)) if cached_folder == folder && cached_uid == uid => {
+                let media_type = self
+                    .entries
+                    .get(key)
+                    .and_then(|entry| entry.media_type.clone());
+                self.get(key).map(|body| (body, media_type))
+            }
+            Some(_) => {
+                self.invalidate(key);
+                None
+            }
+            None => None,
+        }
+    }
+
     /// Inserts a body under its address, evicting least-recently-used entries
     /// until it fits within both bounds. A body larger than the byte bound on
     /// its own is never cached.
     pub fn insert(&mut self, key: String, folder: String, uid: u64, body: Arc<Vec<u8>>) {
+        self.insert_entry(key, folder, uid, body, None);
+    }
+
+    /// Inserts an attachment original, remembering the media type beside the bytes.
+    pub fn insert_with_media_type(
+        &mut self,
+        key: String,
+        folder: String,
+        uid: u64,
+        body: Arc<Vec<u8>>,
+        media_type: String,
+    ) {
+        self.insert_entry(key, folder, uid, body, Some(media_type));
+    }
+
+    fn insert_entry(
+        &mut self,
+        key: String,
+        folder: String,
+        uid: u64,
+        body: Arc<Vec<u8>>,
+        media_type: Option<String>,
+    ) {
         if self.max_entries == 0 || body.len() > self.max_bytes {
             return;
         }
@@ -75,6 +126,7 @@ impl ContentCache {
                     folder,
                     uid,
                     body: Arc::clone(&body),
+                    media_type,
                 },
             );
             self.total_bytes += body.len();
@@ -100,6 +152,7 @@ impl ContentCache {
                 folder,
                 uid,
                 body: Arc::clone(&body),
+                media_type,
             },
         );
         self.total_bytes += body.len();
