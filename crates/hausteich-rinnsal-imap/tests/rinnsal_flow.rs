@@ -186,7 +186,12 @@ async fn tc_04_tc_33_tc_35_register_approve_and_initial_sync() {
     assert_eq!(item["date"], "2026-03-14T09:26:53Z");
     assert_eq!(item["container"], "INBOX");
     assert_eq!(item["locator"], "personal-1@example.test");
-    assert_eq!(item["tags"], serde_json::json!(["\\Seen"]));
+    assert_eq!(item["tags"], serde_json::json!([]), "mail tags stay empty");
+    assert_eq!(
+        item["fields"]["flags"],
+        serde_json::json!(["\\Seen"]),
+        "the IMAP flags are the custom field `flags`"
+    );
     assert_eq!(
         item["fields"]["recipients"],
         serde_json::json!(["bob@example.test", "carol@example.test"])
@@ -565,9 +570,10 @@ fn single_mailbox_state(source: StoredSource) -> hausteich_rinnsal_imap::state::
     }
 }
 
-// TC-89: a second run compares the mailbox with the pond's item list and
-// delivers only messages that are new or changed; a changed flag produces a
-// new version while unchanged messages are skipped.
+// TC-89, TC-104: a second run compares the mailbox with the pond's item list
+// and delivers only messages that are new or whose folder changed; a changed
+// flag patches `fields.flags` without a new version or a body fetch, while
+// unchanged messages are skipped.
 #[tokio::test]
 async fn tc_89_second_run_delivers_only_changed_messages() {
     let ts = TestHausteich::start().await;
@@ -626,7 +632,8 @@ async fn tc_89_second_run_delivers_only_changed_messages() {
         .expect("list JSON");
     assert_eq!(after["items"], before["items"], "versions stay unchanged");
 
-    // Change only one message's flags. The next run delivers exactly one item.
+    // Change only one message's flags. The next run patches that item's
+    // `fields.flags` in place: nothing is delivered and no version changes.
     imap.set_messages(
         "INBOX",
         vec![
@@ -643,7 +650,8 @@ async fn tc_89_second_run_delivers_only_changed_messages() {
         ],
     );
     let third = rinnsal.sync_once(&state).await.expect("third sync");
-    assert_eq!(third.mailboxes[0].delivered, 1);
+    assert_eq!(third.mailboxes[0].delivered, 0, "a flag change is a patch");
+    assert_eq!(third.mailboxes[0].patched, 1);
     assert_eq!(third.mailboxes[0].deleted, 0);
     assert_eq!(third.mailboxes[0].unchanged, 1);
     let changed: Value = ts
@@ -666,13 +674,24 @@ async fn tc_89_second_run_delivers_only_changed_messages() {
             item["version"] != old["version"]
         })
         .count();
-    assert_eq!(changed_versions, 1, "only the flagged item changes version");
+    assert_eq!(changed_versions, 0, "a flag change keeps every version");
+    let flagged = changed_items
+        .iter()
+        .find(|item| item["fields"]["flags"] == json!(["\\Seen", "\\Flagged"]))
+        .expect("the flagged item carries its new flags");
+    let unflagged = changed_items
+        .iter()
+        .find(|item| item["fields"]["flags"] == json!([]))
+        .expect("the other item keeps its empty flags");
+    assert_ne!(flagged["id"], unflagged["id"]);
 }
 
-// TC-89, TC-92: a changed message with the same external id is replaced, its
-// new text becomes searchable and its old text disappears after the next run.
+// TC-89, TC-90, TC-92: a message that changes folder is a full delivery with
+// the same external id, so its new text becomes searchable and its old text
+// disappears after the next run. The mail version is the folder, so a folder
+// move is the change that replaces the stored text.
 #[tokio::test]
-async fn tc_89_tc_92_changed_message_replaces_text_and_search_finds_only_new_text() {
+async fn tc_89_tc_90_tc_92_changed_message_replaces_text_and_search_finds_only_new_text() {
     let ts = TestHausteich::start().await;
     let mut mail = BTreeMap::new();
     mail.insert(
@@ -687,13 +706,14 @@ async fn tc_89_tc_92_changed_message_replaces_text_and_search_finds_only_new_tex
             ),
         )]),
     );
+    mail.insert("Archive".to_string(), MockMailbox::new(Vec::new()));
     let imap = MockImapServer::start(mail).await;
     let source = approved_source(&ts, "Personal").await;
     let state = single_mailbox_state(source.clone());
     let config = config(
         &ts,
         ts.dir.path().join("state.json"),
-        vec![mailbox("Personal", imap.port(), &["INBOX"])],
+        vec![mailbox("Personal", imap.port(), &["INBOX", "Archive"])],
     );
     let rinnsal = Rinnsal::new(config).expect("rinnsal");
 
@@ -725,8 +745,11 @@ async fn tc_89_tc_92_changed_message_replaces_text_and_search_finds_only_new_tex
         .expect("search JSON");
     assert_eq!(old_search["hits"].as_array().unwrap().len(), 1);
 
+    // The message moves to Archive and arrives with a new body. The folder
+    // change is the new version, so the whole item is delivered again.
+    imap.set_messages("INBOX", Vec::new());
     imap.set_messages(
-        "INBOX",
+        "Archive",
         vec![MockMessage::new(
             10,
             &["\\Seen", "\\Answered"],
@@ -762,10 +785,12 @@ async fn tc_89_tc_92_changed_message_replaces_text_and_search_finds_only_new_tex
         .json()
         .expect("item JSON");
     assert_eq!(item["text"], "replacementbeta new body\r\n");
-    assert!(item["tags"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("\\Answered")));
+    assert_eq!(
+        item["fields"]["flags"],
+        json!(["\\Seen", "\\Answered"]),
+        "a full delivery carries the flags at that moment"
+    );
+    assert_eq!(item["tags"], json!([]), "the flags are not tags");
 
     let old_hits: Value = ts
         .client

@@ -1,10 +1,10 @@
 //! In-memory tree of item addresses (not content) for the IMAP Rinnsal.
 //!
 //! While the Rinnsal runs it keeps, per synced mailbox, a record of where each
-//! item lives in the mailbox: the folder, its UID and its flags. It holds no
-//! message bodies, so its size scales with the number of messages, not their
-//! size. Two index views over the same nodes answer the two questions the
-//! fetch and reconcile paths ask:
+//! item lives in the mailbox: the folder and its UID. It holds neither flags
+//! nor message bodies, so its size scales with the number of messages, not
+//! their size, and a flag change is never cached here. Two index views over the
+//! same nodes answer the two questions the fetch and reconcile paths ask:
 //!
 //! - global `item id -> address` for the O(1) original lookup;
 //! - per-folder `uid -> item id` for reconcile after a UIDVALIDITY change.
@@ -16,7 +16,6 @@ use std::collections::{HashMap, HashSet};
 pub struct ItemAddress {
     pub folder: String,
     pub uid: u64,
-    pub flags: Vec<String>,
 }
 
 /// Metadata `EXAMINE` reports for one folder: its UIDVALIDITY token and the
@@ -127,18 +126,17 @@ impl AddressTree {
     /// absent from `items` are dropped.
     pub fn rebuild_folder<I>(&mut self, folder: &str, meta: FolderMeta, items: I)
     where
-        I: IntoIterator<Item = (u64, String, Vec<String>)>,
+        I: IntoIterator<Item = (u64, String)>,
     {
         self.by_item.retain(|_, address| address.folder != folder);
         let mut by_uid = HashMap::new();
-        for (uid, item_id, flags) in items {
+        for (uid, item_id) in items {
             by_uid.insert(uid, item_id.clone());
             self.by_item.insert(
                 item_id,
                 ItemAddress {
                     folder: folder.to_string(),
                     uid,
-                    flags,
                 },
             );
         }
@@ -155,7 +153,6 @@ mod tests {
         ItemAddress {
             folder: folder.to_string(),
             uid,
-            flags: vec!["\\Seen".to_string()],
         }
     }
 
@@ -233,7 +230,7 @@ mod tests {
                 uidvalidity: Some("2".to_string()),
                 uidnext: Some(31),
             },
-            vec![(30, "a".to_string(), vec!["\\Seen".to_string()])],
+            vec![(30, "a".to_string())],
         );
 
         assert_eq!(tree.get("a"), Some(&address("INBOX", 30)));

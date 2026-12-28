@@ -33,7 +33,7 @@ pub fn parse_message(
 
     let message_id = message_id(&message);
     let item_id = item_id_of_parsed(&message, raw);
-    let version = version(folder, flags);
+    let version = version(folder);
     let (format, text) = select_body(&message);
     let title = message
         .subject()
@@ -104,6 +104,7 @@ pub fn parse_message(
     fields.insert("recipients".to_string(), json!(recipients));
     fields.insert("thread".to_string(), json!(thread));
     fields.insert("attachments".to_string(), Value::Array(attachments));
+    fields.insert("flags".to_string(), json!(flags));
 
     Ok(ParsedMessage {
         folder: folder.to_string(),
@@ -117,7 +118,7 @@ pub fn parse_message(
             author,
             date,
             container: Some(folder.to_string()),
-            tags: flags.to_vec(),
+            tags: Vec::new(),
             privacy: None,
             role: None,
             parent: None,
@@ -233,22 +234,19 @@ fn format_date_utc(date: &DateTime) -> String {
     DateTime::from_timestamp(date.to_timestamp()).to_rfc3339()
 }
 
-/// The opaque version of an item, a function of its folder and flags only. The
-/// incremental reconcile recomputes this from a folder and a cheap flags fetch,
-/// so it can tell whether a known message changed without reading its body.
-pub fn version(folder: &str, flags: &[String]) -> String {
-    let mut sorted_flags: Vec<&str> = flags.iter().map(String::as_str).collect();
-    sorted_flags.sort_unstable();
-
+/// The opaque version of an item, a function of its folder only. IMAP flags are
+/// an item field (`fields.flags`), not part of the version, so marking a message
+/// read neither replaces it nor rebuilds its chunks. The reconcile recomputes
+/// this from the folder alone and patches only the flags that differ.
+///
+/// The `v2` domain and prefix differ from the earlier folder+flags scheme, so a
+/// message stored under it is delivered once more and moves its flags into
+/// `fields.flags`.
+pub fn version(folder: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"mail-item-version-v1\0");
+    hasher.update(b"mail-item-version-v2\0");
     hasher.update(folder.as_bytes());
-    hasher.update(b"\0");
-    for flag in sorted_flags {
-        hasher.update(flag.as_bytes());
-        hasher.update(b"\0");
-    }
-    format!("v1-{}", hex(&hasher.finalize()))
+    format!("v2-{}", hex(&hasher.finalize()))
 }
 
 fn sha256_hex(input: &[u8]) -> String {
