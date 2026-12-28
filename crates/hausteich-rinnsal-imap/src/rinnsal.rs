@@ -11,7 +11,7 @@ use hausteich_client::{
 };
 use serde_json::json;
 
-use crate::attachment::{PlannedContent, PlannedItem};
+use crate::attachment::{self, AttachmentLimits, PlannedContent, PlannedItem};
 use crate::cache::ContentCache;
 use crate::config::{ConfigError, MailboxConfig, RinnsalConfig};
 use crate::conversion::{ConversionRequest, ConvertedPart, Converter, NotConfigured};
@@ -33,6 +33,14 @@ pub const CONTENT_CACHE_CAPACITY: usize = 64;
 /// Bound on the total bytes the content cache holds, so memory stays bounded
 /// regardless of how large individual bodies are.
 pub const CONTENT_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Attachment places recorded for one mailbox message whose body was read.
+struct RecordedPlaces {
+    root_id: String,
+    folder: String,
+    uid: u64,
+    places: Vec<(String, Vec<String>)>,
+}
 
 /// One resolved original: its media type and its bytes.
 #[derive(Debug, Clone)]
@@ -528,10 +536,8 @@ impl Rinnsal {
         mailbox: &MailboxConfig,
         task: &FetchTask,
     ) -> Result<Option<Original>, RinnsalError> {
-        if let Some(root_id) = attachment_root(&task.id, task.locator.as_deref()) {
-            return self
-                .attachment_original(source, mailbox, &task.id, root_id)
-                .await;
+        if attachment_root(&task.id, task.locator.as_deref()).is_some() {
+            return self.attachment_original(source, mailbox, &task.id).await;
         }
         Ok(self
             .original_for(mailbox, &task.id, task.locator.as_deref())
@@ -543,40 +549,69 @@ impl Rinnsal {
     }
 
     /// Serves the original of one attachment item: the part's decoded bytes and
-    /// media type. The part is found by re-reading the mailbox message the tree
-    /// hangs from and planning its attachments again, so the id decides and a
-    /// locator is never trusted on its own.
+    /// media type.
+    ///
+    /// The part is the recorded path under its mailbox message. A cache hit is
+    /// served only while that message is still at the cached folder and UID.
+    /// On a miss the mailbox message is read and only that path is walked; the
+    /// id is recomputed along the path and must match. An item with no recorded
+    /// place is gone. The locator is not followed on its own.
     async fn attachment_original(
         &self,
         source: &StoredSource,
         mailbox: &MailboxConfig,
         item_id: &str,
-        root_id: &str,
     ) -> Result<Option<Original>, RinnsalError> {
-        let Some(raw) = self.root_message(source, mailbox, root_id).await? else {
+        let Some(place) = self.with_tree(&mailbox.name, |tree| {
+            tree.attachment_place(item_id).cloned()
+        }) else {
             return Ok(None);
         };
-        if item_id_of(&raw).as_deref() != Some(root_id) {
+        let root_address = self.with_tree(&mailbox.name, |tree| tree.get(&place.root_id).cloned());
+        if let Some(address) = &root_address {
+            let cached = self.with_cache_mut(&mailbox.name, |cache| {
+                cache.get_at(item_id, &address.folder, address.uid)
+            });
+            if let Some((bytes, Some(media_type))) = cached {
+                return Ok(Some(Original { media_type, bytes }));
+            }
+        }
+
+        let Some(raw) = self.root_message(source, mailbox, &place.root_id).await? else {
+            return Ok(None);
+        };
+        if item_id_of(&raw).as_deref() != Some(place.root_id.as_str()) {
             return Ok(None);
         }
-        let folder = self
-            .with_tree(&mailbox.name, |tree| {
-                tree.get(root_id).map(|address| address.folder.clone())
-            })
-            .unwrap_or_default();
-        let parsed = parse_message(&raw, &folder, &[]).map_err(|source| RinnsalError::Mail {
-            mailbox: mailbox.name.clone(),
-            folder,
-            source,
-        })?;
-        Ok(parsed
-            .attachments
-            .into_iter()
-            .find(|item| item.id == item_id)
-            .map(|item| Original {
-                media_type: item.original_media_type,
-                bytes: item.original,
-            }))
+        let Some(walked) = attachment::original_at_path(
+            &raw,
+            &place.root_id,
+            &place.path,
+            &AttachmentLimits::default(),
+        ) else {
+            return Ok(None);
+        };
+        if walked.id != item_id {
+            return Ok(None);
+        }
+        let address = self.with_tree(&mailbox.name, |tree| tree.get(&place.root_id).cloned());
+        if let Some(address) = address {
+            if walked.bytes.len() <= MAX_ORIGINAL_BYTES {
+                self.with_cache_mut(&mailbox.name, |cache| {
+                    cache.insert_with_media_type(
+                        item_id.to_string(),
+                        address.folder,
+                        address.uid,
+                        Arc::clone(&walked.bytes),
+                        walked.media_type.clone(),
+                    );
+                });
+            }
+        }
+        Ok(Some(Original {
+            media_type: walked.media_type,
+            bytes: walked.bytes,
+        }))
     }
 
     /// The raw bytes of a mailbox message: from the address tree or the content
@@ -873,6 +908,9 @@ impl Rinnsal {
         let mut to_deliver: Vec<ParsedMessage> = Vec::new();
         let mut to_patch: Vec<(String, Vec<String>)> = Vec::new();
         let mut unchanged = 0usize;
+        // Places for messages whose body was read in this pass. A message that
+        // was not re-read keeps the places already recorded.
+        let mut planned_places: Vec<RecordedPlaces> = Vec::new();
 
         for folder in folders {
             let status = session
@@ -1047,6 +1085,16 @@ impl Rinnsal {
                         uid,
                     },
                 );
+                planned_places.push(RecordedPlaces {
+                    root_id: parsed.item_id.clone(),
+                    folder: folder.clone(),
+                    uid,
+                    places: parsed
+                        .attachments
+                        .iter()
+                        .map(|item| (item.id.clone(), item.path.clone()))
+                        .collect(),
+                });
                 to_deliver.push(parsed);
             }
         }
@@ -1143,8 +1191,18 @@ impl Rinnsal {
 
         // Replace this mailbox's tree with the reconciled snapshot. Other
         // mailboxes keep their own trees, so a later sync of those mailboxes
-        // still sees their own addresses.
+        // still sees their own addresses. Places for messages whose body was
+        // read are recorded first; replace_all keeps the rest while their
+        // mailbox message stays, and drops a place whose message left.
         self.with_tree_mut(&mailbox.name, |tree| {
+            for recorded in planned_places {
+                tree.record_attachment_places(
+                    &recorded.root_id,
+                    &recorded.folder,
+                    recorded.uid,
+                    recorded.places,
+                );
+            }
             tree.replace_all(present, folder_meta);
         });
 
