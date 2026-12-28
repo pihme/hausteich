@@ -1135,6 +1135,99 @@ async fn tc_18_tc_119_patch_title_format_and_text_rebuild_chunks() {
 // a body that is not an object, refuses a value a delivery would refuse, an
 // unheld parent and a patch that would strip an attachment item's role or
 // parent, and leaves the stored item unchanged when it refuses.
+// TC-119: a present `null` is invalid for every attribute of a patch. It
+// answers 422 and changes nothing; an absent attribute keeps its stored value.
+// `null` is not a second way to say "absent" and never clears a value.
+#[tokio::test]
+async fn tc_119_a_null_attribute_is_refused_and_the_item_keeps_its_values() {
+    let ts = TestServer::start().await;
+    let source = approve_source(&ts, "INBOX", "mail").await;
+
+    let body = json!({
+        "version": "v1",
+        "format": "text/plain",
+        "text": "The original body.",
+        "title": "Original title",
+        "author": "Alice",
+        "date": "2026-03-14T09:26:53Z",
+        "container": "INBOX",
+        "tags": ["work"],
+        "privacy": "sensitive",
+        "role": "attachment",
+        "parent": "parent-msg",
+        "locator": "imap://INBOX/1",
+        "fields": {"flags": ["\\Seen"]}
+    });
+    // The parent the attachment role points at has to exist.
+    assert_eq!(
+        put_item(
+            &ts,
+            &source,
+            "parent-msg",
+            &json!({
+                "version": "p1",
+                "format": "text/plain",
+                "text": "The parent message body."
+            })
+        )
+        .await
+        .status,
+        201
+    );
+    assert_eq!(put_item(&ts, &source, "null-1", &body).await.status, 201);
+    let before: Value = get_item(&ts, &source, "null-1")
+        .await
+        .json()
+        .expect("item JSON");
+
+    for attribute in [
+        "version",
+        "format",
+        "text",
+        "title",
+        "author",
+        "date",
+        "container",
+        "tags",
+        "privacy",
+        "role",
+        "parent",
+        "locator",
+        "fields",
+    ] {
+        let mut patch = serde_json::Map::new();
+        patch.insert(attribute.to_string(), Value::Null);
+        let response = patch_item(&ts, &source, "null-1", &Value::Object(patch)).await;
+        assert_eq!(
+            response.status,
+            422,
+            "a null {attribute} must be refused: {}",
+            response.text()
+        );
+        assert_eq!(
+            get_item(&ts, &source, "null-1")
+                .await
+                .json::<Value>()
+                .expect("item JSON"),
+            before,
+            "a refused null {attribute} leaves the item unchanged"
+        );
+    }
+
+    // A null among valid attributes refuses the whole patch: nothing is applied.
+    let mixed = json!({"title": "Changed", "author": null});
+    let response = patch_item(&ts, &source, "null-1", &mixed).await;
+    assert_eq!(response.status, 422, "body: {}", response.text());
+    assert_eq!(
+        get_item(&ts, &source, "null-1")
+            .await
+            .json::<Value>()
+            .expect("item JSON"),
+        before,
+        "a refused patch applies none of its attributes"
+    );
+}
+
 #[tokio::test]
 async fn tc_119_patch_refusals_leave_the_item_unchanged() {
     let ts = TestServer::start().await;

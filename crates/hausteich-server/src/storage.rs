@@ -300,22 +300,22 @@ pub struct ItemInput {
 }
 
 /// A partial update to one stored item. `None` means the attribute is absent
-/// from the patch and keeps its stored value; `Some(None)` on an optional
-/// attribute clears it.
+/// from the patch and keeps its stored value. A patch never clears an
+/// attribute: a present `null` is refused before it becomes an [`ItemPatch`].
 #[derive(Debug, Clone, Default)]
 pub struct ItemPatch {
     pub version: Option<String>,
     pub format: Option<String>,
     pub text: Option<String>,
-    pub title: Option<Option<String>>,
-    pub author: Option<Option<String>>,
-    pub date: Option<Option<String>>,
-    pub container: Option<Option<String>>,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub date: Option<String>,
+    pub container: Option<String>,
     pub tags: Option<Vec<String>>,
     pub privacy: Option<String>,
-    pub role: Option<Option<String>>,
-    pub parent: Option<Option<String>>,
-    pub locator: Option<Option<String>>,
+    pub role: Option<String>,
+    pub parent: Option<String>,
+    pub locator: Option<String>,
     pub fields: Option<Map<String, Value>>,
 }
 
@@ -1810,30 +1810,21 @@ fn merge_patch(current: &StoredItem, patch: &ItemPatch) -> ItemInput {
             .clone()
             .unwrap_or_else(|| current.format.clone()),
         text: patch.text.clone().unwrap_or_else(|| current.text.clone()),
-        title: patch.title.clone().unwrap_or_else(|| current.title.clone()),
-        author: patch
-            .author
-            .clone()
-            .unwrap_or_else(|| current.author.clone()),
-        date: patch.date.clone().unwrap_or_else(|| current.date.clone()),
+        title: patch.title.clone().or_else(|| current.title.clone()),
+        author: patch.author.clone().or_else(|| current.author.clone()),
+        date: patch.date.clone().or_else(|| current.date.clone()),
         container: patch
             .container
             .clone()
-            .unwrap_or_else(|| current.container.clone()),
+            .or_else(|| current.container.clone()),
         tags: patch.tags.clone().unwrap_or_else(|| current.tags.clone()),
         privacy: patch
             .privacy
             .clone()
             .unwrap_or_else(|| current.privacy.clone()),
-        role: patch.role.clone().unwrap_or_else(|| current.role.clone()),
-        parent: patch
-            .parent
-            .clone()
-            .unwrap_or_else(|| current.parent.clone()),
-        locator: patch
-            .locator
-            .clone()
-            .unwrap_or_else(|| current.locator.clone()),
+        role: patch.role.clone().or_else(|| current.role.clone()),
+        parent: patch.parent.clone().or_else(|| current.parent.clone()),
+        locator: patch.locator.clone().or_else(|| current.locator.clone()),
         fields,
     }
 }
