@@ -11,16 +11,15 @@ use hausteich_client::{
 };
 use serde_json::json;
 
-use crate::attachment::{self, AttachmentLimits, PlannedContent, PlannedItem};
+use crate::attachment::{self, AttachmentLimits, PlannedItem};
 use crate::cache::ContentCache;
 use crate::config::{ConfigError, MailboxConfig, RinnsalConfig};
-use crate::conversion::{ConversionRequest, ConvertedPart, Converter, NotConfigured};
+use crate::conversion::{Converter, NotConfigured};
 use crate::docling::DoclingConverter;
 use crate::imap::{ImapClient, ImapError, ImapSession};
 use crate::mail::{
     item_id_of, item_id_of_headers, parse_message, version, MailError, ParsedMessage,
 };
-use crate::pagecount;
 use crate::state::{RinnsalState, StateError, StoredSource};
 use crate::tree::{AddressTree, FolderMeta, ItemAddress};
 
@@ -1275,8 +1274,8 @@ impl Rinnsal {
     }
 
     /// Delivers one attachment item. `false` means the part stays in its
-    /// parent's list only: its bytes are already stored, or the conversion
-    /// process did not return a document.
+    /// parent's list only: its bytes are already stored, or no pond item was
+    /// built.
     async fn deliver_attachment(
         &self,
         stored: &StoredSource,
@@ -1291,40 +1290,8 @@ impl Rinnsal {
             // The same bytes are stored already: no delivery and no conversion.
             return Ok(false);
         }
-        let (format, text) = match &item.content {
-            PlannedContent::Text { format, text } => (format.to_string(), text.clone()),
-            PlannedContent::Convert(kind) => {
-                let request = ConversionRequest {
-                    kind: *kind,
-                    name: &item.title,
-                    media_type: &item.original_media_type,
-                    bytes: &item.original,
-                    budget_seconds: pagecount::budget_seconds(
-                        &item.original_media_type,
-                        &item.original,
-                    ),
-                };
-                let Some(ConvertedPart { format, text }) = self.converter.convert(request).await
-                else {
-                    return Ok(false);
-                };
-                (format, text)
-            }
-        };
-        let payload = ItemPayload {
-            version: item.version.clone(),
-            format,
-            text,
-            title: Some(item.title.clone()),
-            author: item.author.clone(),
-            date: item.date.clone(),
-            container: item.container.clone(),
-            tags: item.tags.clone(),
-            privacy: item.privacy.clone(),
-            role: Some("attachment".to_string()),
-            parent: Some(item.parent.clone()),
-            locator: Some(item.locator.clone()),
-            fields: item.fields.clone(),
+        let Some(payload) = attachment::pond_item(item, self.converter.as_ref()).await else {
+            return Ok(false);
         };
         self.put_tree_item(stored, &item.id, &payload).await?;
         Ok(true)
@@ -1478,5 +1445,130 @@ async fn configured_folders(
         session.list_folders().await
     } else {
         Ok(mailbox.folders.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use hausteich_client::ItemSummary;
+    use serde_json::Map;
+
+    use super::*;
+    use crate::attachment::{PlannedContent, PlannedItem};
+    use crate::config::{MailboxConfig, RinnsalConfig};
+    use crate::conversion::{ConversionFuture, ConversionKind, ConversionRequest, Converter};
+    use crate::state::StoredSource;
+
+    /// Counts conversion calls and returns nothing, so a delivery never puts.
+    struct CountingNone {
+        calls: AtomicUsize,
+    }
+
+    impl Converter for CountingNone {
+        fn convert<'a>(&'a self, _request: ConversionRequest<'a>) -> ConversionFuture<'a> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { None })
+        }
+    }
+
+    fn config() -> RinnsalConfig {
+        RinnsalConfig {
+            server_url: "https://hausteich.example.test:8443".to_string(),
+            fingerprint: "ab".repeat(32),
+            rinnsal_name: "imap-home".to_string(),
+            state_file: PathBuf::from("hausteich-rinnsal-imap-state.json"),
+            poll_interval_ms: 500,
+            sync_interval_secs: 300,
+            mailboxes: vec![MailboxConfig {
+                name: "Personal".to_string(),
+                host: "imap.example.test".to_string(),
+                port: 993,
+                tls: true,
+                username: "alice@example.test".to_string(),
+                password: "synthetic-password".to_string(),
+                folders: vec!["INBOX".to_string()],
+            }],
+            docling: None,
+        }
+    }
+
+    fn convert_item() -> PlannedItem {
+        PlannedItem {
+            id: "root~doc".to_string(),
+            version: "version-a".to_string(),
+            parent: "root".to_string(),
+            locator: "root".to_string(),
+            path: vec!["doc.pdf".to_string()],
+            title: "doc.pdf".to_string(),
+            author: None,
+            date: None,
+            container: Some("INBOX".to_string()),
+            tags: Vec::new(),
+            privacy: None,
+            fields: Map::new(),
+            content: PlannedContent::Convert(ConversionKind::Document),
+            original: Arc::new(b"%PDF-1.4".to_vec()),
+            original_media_type: "application/pdf".to_string(),
+        }
+    }
+
+    fn summary(id: &str, version: &str) -> ItemSummary {
+        ItemSummary {
+            id: id.to_string(),
+            version: version.to_string(),
+            title: None,
+            author: None,
+            date: None,
+            container: None,
+            tags: Vec::new(),
+            privacy: None,
+            role: Some("attachment".to_string()),
+            parent: Some("root".to_string()),
+            locator: Some("root".to_string()),
+            fields: Map::new(),
+        }
+    }
+
+    // The same stored version skips conversion. A part the pond does not hold
+    // is offered, and a refusal puts nothing.
+    #[tokio::test]
+    async fn a_stored_attachment_version_does_not_build_a_pond_item() {
+        let converter = Arc::new(CountingNone {
+            calls: AtomicUsize::new(0),
+        });
+        let rinnsal = Rinnsal::with_converter(config(), converter.clone()).expect("rinnsal");
+        let item = convert_item();
+        let stored = StoredSource {
+            mailbox: "Personal".to_string(),
+            id: "src".to_string(),
+            name: "Personal".to_string(),
+            kind: "mail".to_string(),
+            token: "synthetic-token".to_string(),
+        };
+        let mut pond = BTreeMap::new();
+        pond.insert(item.id.clone(), summary(&item.id, &item.version));
+
+        let delivered = rinnsal
+            .deliver_attachment(&stored, &item, &pond)
+            .await
+            .expect("a matching version is not a delivery error");
+        assert!(!delivered);
+        assert_eq!(
+            converter.calls.load(Ordering::SeqCst),
+            0,
+            "the same version is not converted"
+        );
+
+        let delivered = rinnsal
+            .deliver_attachment(&stored, &item, &BTreeMap::new())
+            .await
+            .expect("a refusal is not a delivery error");
+        assert!(!delivered);
+        assert_eq!(converter.calls.load(Ordering::SeqCst), 1);
     }
 }
