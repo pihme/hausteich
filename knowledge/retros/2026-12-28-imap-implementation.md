@@ -3,7 +3,7 @@ type: Retro
 title: Retro of the IMAP first-cut implementation
 description: "Unadopted process candidates from the 2026-12-28 implementation session: subagent session ids, disk budgets, retry-until-green, the in-progress label, CI cost per push, and the replaced watcher prompt."
 tags: [retro, process, imap, disk, subagents]
-generated: { by: agent/mcp, at: "2026-12-28T21:03:39Z" }
+generated: { by: agent/mcp, at: "2026-12-28T22:51:10Z" }
 status: draft
 ---
 
@@ -31,3 +31,4 @@ The expensive misses were coordination and disk, not the code: every defect the 
 - [IMAP first-cut implementation](../history/2026-12-28-imap-implementation.md): The session these candidates come from.
 - [Retro of the IMAP spec session](2026-12-28-imap-spec.md): The earlier retro from the same day.
 - [IMAP first-cut implementation](../history/2026-12-28-imap-implementation.md): The retro candidates come from the implementation session it links to.
+- [Retro of the IMAP architecture review](2026-12-28-imap-architecture-review.md): The later retro. It does not repeat the disk or in-progress candidates.

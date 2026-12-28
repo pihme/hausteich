@@ -3,7 +3,7 @@ type: Fact
 title: The pond has two different 503s
 description: "An empty 503 body is original_unavailable (no long-poll waiter); a JSON busy error is StorageError::Busy. The body tells them apart."
 tags: [errors, http, fetch, sqlite]
-generated: { by: agent/mcp, at: "2026-12-28T21:07:55Z" }
+generated: { by: agent/mcp, at: "2026-12-28T22:45:31Z" }
 status: stable
 ---
 
@@ -21,3 +21,4 @@ The empty-body 503 is issue #69: a second `get_original` issued while the Rinnsa
 # Related Concepts
 - [IMAP first-cut implementation](../history/2026-12-28-imap-implementation.md): The session that first misread these two and corrected it.
 - [IMAP first-cut implementation](../history/2026-12-28-imap-implementation.md): The session first misread the two 503s and corrected the diagnosis.
+- [Attachment path, pond item, Docling classification, and the long-poll waiter](../history/2026-12-28-imap-architecture-review.md): This session kept the empty 503 distinct and closed the waiter gap that produced it.

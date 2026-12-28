@@ -3,7 +3,7 @@ type: Process
 title: How session history is recorded
 description: Session notes live under history/ and share one outline so later review can improve processes and guidelines.
 tags: [history, process]
-generated: { by: agent/mcp, at: "2026-12-28T17:26:51Z" }
+generated: { by: agent/mcp, at: "2026-12-28T22:45:19Z" }
 status: stable
 ---
 
@@ -22,3 +22,4 @@ Use the same headings in every session note:
 # Related Concepts
 - [IMAP attachments, flags, patch, and list](2026-12-28-imap-spec.md): First session note filed with this outline.
 - [How a knowledge folder is added](../convention/okf-folders.md): How to add the history folder, or another folder like it, without a reserved id.
+- [Attachment path, pond item, Docling classification, and the long-poll waiter](2026-12-28-imap-architecture-review.md): Session note filed with this outline.

@@ -3,7 +3,7 @@ type: Session
 title: IMAP first-cut implementation
 description: "Implementation session that merged #62-#67 through PR #68 on one integration branch, with a two-axis review, one fix pass, and two disk failures caused by 660 MB test binaries; left #69, #71 and #72 open."
 tags: [history, session, imap, implementation, review]
-generated: { by: agent/mcp, at: "2026-12-28T20:57:25Z" }
+generated: { by: agent/mcp, at: "2026-12-28T22:45:26Z" }
 status: stable
 ---
 
@@ -95,3 +95,4 @@ The healthiest state the session reached was after the work finished: targets de
 # Related Concepts
 - [IMAP attachments, flags, patch, and list](2026-12-28-imap-spec.md): The spec session whose six issues this session implemented.
 - [How session history is recorded](recording.md): The outline this note follows.
+- [Attachment path, pond item, Docling classification, and the long-poll waiter](2026-12-28-imap-architecture-review.md): The later session that closed #69 and carried the attachment candidates.

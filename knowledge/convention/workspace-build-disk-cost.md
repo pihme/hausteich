@@ -3,7 +3,7 @@ type: Fact
 title: A workspace build costs 15-25 GB
 description: "The 512 MB embedding model is linked into every ~660 MB integration-test binary, so one build in a fresh worktree writes 15-25 GB; delete a merged worktree's target."
 tags: [build, disk, cargo, tests]
-generated: { by: agent/mcp, at: "2026-12-28T21:07:55Z" }
+generated: { by: agent/mcp, at: "2026-12-28T22:45:39Z" }
 status: stable
 ---
 
@@ -35,3 +35,4 @@ Freeing things that are not the build: `cargo clean` in the main checkout, `dock
 # Related Concepts
 - [IMAP first-cut implementation](../history/2026-12-28-imap-implementation.md): The session that measured this and hit the limit twice.
 - [IMAP first-cut implementation](../history/2026-12-28-imap-implementation.md): Measured during that session, which hit zero bytes free twice.
+- [Attachment path, pond item, Docling classification, and the long-poll waiter](../history/2026-12-28-imap-architecture-review.md): This session kept to one package test at a time and turned test debug info off.
