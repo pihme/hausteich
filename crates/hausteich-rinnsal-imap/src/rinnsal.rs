@@ -557,8 +557,10 @@ impl Rinnsal {
         mailbox: &MailboxConfig,
         task: &FetchTask,
     ) -> Result<Option<Original>, RinnsalError> {
-        if attachment_root(&task.id, task.locator.as_deref()).is_some() {
-            return self.attachment_original(source, mailbox, &task.id).await;
+        if let Some(root_id) = attachment_root(&task.id, task.locator.as_deref()) {
+            return self
+                .attachment_original(source, mailbox, &task.id, root_id)
+                .await;
         }
         Ok(self
             .original_for(mailbox, &task.id, task.locator.as_deref())
@@ -575,18 +577,23 @@ impl Rinnsal {
     /// The part is the recorded path under its mailbox message. A cache hit is
     /// served only while that message is still at the cached folder and UID.
     /// On a miss the mailbox message is read and only that path is walked; the
-    /// id is recomputed along the path and must match. An item with no recorded
-    /// place is gone. The locator is not followed on its own.
+    /// id is recomputed along the path and must match. When this process has no
+    /// recorded place, the mailbox message is planned again and the part is
+    /// taken from that plan. A part that is not in the message is gone. The
+    /// locator is the mailbox message's id, not a path of its own.
     async fn attachment_original(
         &self,
         source: &StoredSource,
         mailbox: &MailboxConfig,
         item_id: &str,
+        root_id: &str,
     ) -> Result<Option<Original>, RinnsalError> {
         let Some(place) = self.with_tree(&mailbox.name, |tree| {
             tree.attachment_place(item_id).cloned()
         }) else {
-            return Ok(None);
+            return self
+                .attachment_original_replanned(source, mailbox, item_id, root_id)
+                .await;
         };
         let root_address = self.with_tree(&mailbox.name, |tree| tree.get(&place.root_id).cloned());
         if let Some(address) = &root_address {
@@ -632,6 +639,41 @@ impl Rinnsal {
         Ok(Some(Original {
             media_type: walked.media_type,
             bytes: walked.bytes,
+        }))
+    }
+
+    /// Plans one mailbox message again and serves the attachment it still
+    /// contains. Sync does not re-read an unchanged body, so a restarted
+    /// process has no recorded place until this read.
+    async fn attachment_original_replanned(
+        &self,
+        source: &StoredSource,
+        mailbox: &MailboxConfig,
+        item_id: &str,
+        root_id: &str,
+    ) -> Result<Option<Original>, RinnsalError> {
+        let Some(raw) = self.root_message(source, mailbox, root_id).await? else {
+            return Ok(None);
+        };
+        if item_id_of(&raw).as_deref() != Some(root_id) {
+            return Ok(None);
+        }
+        let parsed =
+            parse_message(raw.as_slice(), "", &[]).map_err(|error| RinnsalError::Mail {
+                mailbox: mailbox.name.clone(),
+                folder: String::new(),
+                source: error,
+            })?;
+        let Some(item) = parsed
+            .attachments
+            .into_iter()
+            .find(|item| item.id == item_id)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Original {
+            media_type: item.original_media_type,
+            bytes: item.original,
         }))
     }
 

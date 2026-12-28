@@ -1958,10 +1958,10 @@ async fn attachment_place_a_new_uid_does_not_serve_cached_bytes() {
     service.abort();
 }
 
-// An attachment item the pond still holds, with no place recorded in this
-// process, is gone. The locator is not a reason to plan the message again.
+// A restarted process has no recorded places. An attachment that is still in
+// the mailbox is served by reading that message again.
 #[tokio::test]
-async fn attachment_place_without_a_recorded_place_is_gone() {
+async fn attachment_original_after_restart_is_served_from_the_mailbox() {
     let wanted = b"wanted-member\n";
     let archive = tar_bytes(&[TarEntry::File("wanted.log", wanted)]);
     let raw = multipart(
@@ -1975,18 +1975,15 @@ async fn attachment_place_without_a_recorded_place_is_gone() {
     h.sync().await;
     let member_id = attachment_id(&attachment_id(&h.message_id, "logs.tar"), "wanted.log");
 
-    let counts = hausteich_rinnsal_imap::archive::ArchiveCounts::new();
-    let restarted = Rinnsal::new(h.rinnsal.config().clone())
-        .expect("restart")
-        .with_archive_counts(counts.clone());
+    let restarted = Rinnsal::new(h.rinnsal.config().clone()).expect("restart");
     let before = h.imap.commands().len();
     let service = spawn_fetches(&restarted, &h.state);
     wait_until_online(&h.ts, &h.source.id).await;
 
     let response = h.original(&member_id).await;
-    assert_eq!(response.status, 410, "{}", response.text());
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(response.body, wanted);
     h.imap.wait_idle().await;
-    assert_eq!(counts.opens(), 0, "no recorded place is not a full re-plan");
     let delta = h
         .imap
         .commands()
@@ -1995,8 +1992,8 @@ async fn attachment_place_without_a_recorded_place_is_gone() {
         .map(|line| line.to_ascii_uppercase())
         .collect::<Vec<_>>();
     assert!(
-        full_body_fetches(&delta).is_empty(),
-        "the mailbox message is not read to plan again: {delta:?}"
+        !full_body_fetches(&delta).is_empty(),
+        "the mailbox message is read so the part can be planned again: {delta:?}"
     );
     service.abort();
 }
