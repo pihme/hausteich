@@ -47,6 +47,7 @@ fn config(
         poll_interval_ms: 10,
         sync_interval_secs: 300,
         mailboxes,
+        docling: None,
     }
 }
 
