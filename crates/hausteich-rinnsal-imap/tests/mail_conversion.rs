@@ -1,17 +1,6 @@
+use hausteich_rinnsal_imap::attachment::attachment_id;
 use hausteich_rinnsal_imap::mail::parse_message;
 use serde_json::json;
-use sha2::{Digest, Sha256};
-
-/// The id an attachment item gets: its parent's id, `~`, the hash of its name.
-fn attachment_id(parent: &str, name: &str) -> String {
-    let digest = Sha256::digest(name.as_bytes());
-    let mut hex = String::new();
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    format!("{parent}~{hex}")
-}
 
 // TC-15, TC-35: HTML body is delivered as text/html when present with quoted
 // replies and signatures unchanged; metadata and custom fields are filled.
