@@ -19,6 +19,7 @@ use crate::archive::{self, ArchiveKind, ArchiveLimits};
 use crate::conversion::{ConversionKind, ConversionRequest, ConvertedPart, Converter};
 use crate::hash::sha256_hex;
 use crate::headers;
+use crate::pagecount;
 
 /// A part above this size stays in the list and is not opened or delivered.
 pub const MAX_PART_BYTES: usize = 50 * 1024 * 1024;
@@ -111,6 +112,10 @@ pub async fn pond_item(item: &PlannedItem, converter: &dyn Converter) -> Option<
                 name: &item.title,
                 media_type: &item.original_media_type,
                 bytes: &item.original,
+                budget_seconds: pagecount::budget_seconds(
+                    &item.original_media_type,
+                    &item.original,
+                ),
             };
             let ConvertedPart { format, text } = converter.convert(request).await?;
             (format, text)
@@ -446,31 +451,18 @@ fn text_format(media_type: &str) -> Option<&'static str> {
 }
 
 fn conversion_of_media_type(media_type: &str) -> Option<ConversionKind> {
-    if media_type.starts_with("image/") {
-        return Some(ConversionKind::Picture);
-    }
     if is_document_type(media_type) {
         return Some(ConversionKind::Document);
     }
-    None
+    match pagecount::recognize(media_type) {
+        Some(ConversionKind::Picture) => Some(ConversionKind::Picture),
+        Some(ConversionKind::Document) | None => None,
+    }
 }
 
-fn is_document_type(media_type: &str) -> bool {
-    matches!(
-        media_type,
-        "application/pdf"
-            | "application/msword"
-            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-            | "application/vnd.ms-excel"
-            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            | "application/vnd.ms-powerpoint"
-            | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-            | "application/vnd.oasis.opendocument.text"
-            | "application/vnd.oasis.opendocument.spreadsheet"
-            | "application/vnd.oasis.opendocument.presentation"
-            | "application/rtf"
-            | "application/x-rtf"
-    )
+/// Whether the plan sends this media type to the Docling conversion process.
+pub(crate) fn is_document_type(media_type: &str) -> bool {
+    pagecount::recognize(media_type) == Some(ConversionKind::Document)
 }
 
 /// How one archive member is typed by its filename extension.
@@ -506,55 +498,47 @@ impl MemberKind {
     }
 
     /// Types one member from its path and, for a name without an extension,
-    /// from its bytes.
+    /// from its bytes. A known extension maps to a media type, and the shared
+    /// document or picture decision then says whether a conversion process
+    /// has to read it.
     fn of(name: &str, bytes: Option<&[u8]>) -> Self {
         if let Some(kind) = archive::kind_of_name(name) {
             return Self::listed(archive_media_type(kind));
         }
-        match extension_of(name).as_deref() {
-            Some("txt" | "log" | "csv" | "json" | "xml") => Self::text("text/plain", "text/plain"),
-            Some("md") => Self::text("text/markdown", "text/markdown"),
-            Some("html" | "htm") => Self::text("text/html", "text/html"),
-            Some("pdf") => Self::convert("application/pdf", ConversionKind::Document),
-            Some("doc") => Self::convert("application/msword", ConversionKind::Document),
-            Some("docx") => Self::convert(
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                ConversionKind::Document,
-            ),
-            Some("xls") => Self::convert("application/vnd.ms-excel", ConversionKind::Document),
-            Some("xlsx") => Self::convert(
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                ConversionKind::Document,
-            ),
-            Some("ppt") => Self::convert("application/vnd.ms-powerpoint", ConversionKind::Document),
-            Some("pptx") => Self::convert(
-                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                ConversionKind::Document,
-            ),
-            Some("odt") => Self::convert(
-                "application/vnd.oasis.opendocument.text",
-                ConversionKind::Document,
-            ),
-            Some("ods") => Self::convert(
-                "application/vnd.oasis.opendocument.spreadsheet",
-                ConversionKind::Document,
-            ),
-            Some("odp") => Self::convert(
-                "application/vnd.oasis.opendocument.presentation",
-                ConversionKind::Document,
-            ),
-            Some("rtf") => Self::convert("application/rtf", ConversionKind::Document),
-            Some("png") => Self::convert("image/png", ConversionKind::Picture),
-            Some("jpg" | "jpeg") => Self::convert("image/jpeg", ConversionKind::Picture),
-            Some("gif") => Self::convert("image/gif", ConversionKind::Picture),
-            Some("tif" | "tiff") => Self::convert("image/tiff", ConversionKind::Picture),
-            Some("webp") => Self::convert("image/webp", ConversionKind::Picture),
-            Some("bmp") => Self::convert("image/bmp", ConversionKind::Picture),
-            Some(_) => Self::listed("application/octet-stream"),
-            None => match bytes {
+        let Some(extension) = extension_of(name) else {
+            return match bytes {
                 Some(bytes) if !bytes.contains(&0) => Self::text("text/plain", "text/plain"),
                 _ => Self::listed("application/octet-stream"),
-            },
+            };
+        };
+        let media_type = match extension.as_str() {
+            "txt" | "log" | "csv" | "json" | "xml" => {
+                return Self::text("text/plain", "text/plain");
+            }
+            "md" => return Self::text("text/markdown", "text/markdown"),
+            "html" | "htm" => return Self::text("text/html", "text/html"),
+            "pdf" => "application/pdf",
+            "doc" => "application/msword",
+            "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "xls" => "application/vnd.ms-excel",
+            "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "ppt" => "application/vnd.ms-powerpoint",
+            "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "odt" => "application/vnd.oasis.opendocument.text",
+            "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+            "odp" => "application/vnd.oasis.opendocument.presentation",
+            "rtf" => "application/rtf",
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "tif" | "tiff" => "image/tiff",
+            "webp" => "image/webp",
+            "bmp" => "image/bmp",
+            _ => return Self::listed("application/octet-stream"),
+        };
+        match conversion_of_media_type(media_type) {
+            Some(kind) => Self::convert(media_type, kind),
+            None => Self::listed(media_type),
         }
     }
 }

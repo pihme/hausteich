@@ -29,6 +29,9 @@ pub struct ConversionRequest<'a> {
     pub media_type: &'a str,
     /// The part's decoded bytes.
     pub bytes: &'a [u8],
+    /// Seconds this call may take. The Rinnsal sets it from the page count
+    /// before it asks the conversion process. [`NotConfigured`] does not use it.
+    pub budget_seconds: u64,
 }
 
 /// What a conversion process returns for one part.

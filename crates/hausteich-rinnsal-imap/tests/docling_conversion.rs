@@ -10,6 +10,8 @@ use common::{
 use hausteich_client::ItemSummary;
 use hausteich_rinnsal_imap::attachment::attachment_id;
 use hausteich_rinnsal_imap::config::{DoclingConfig, MailboxConfig, RinnsalConfig};
+use hausteich_rinnsal_imap::conversion::{ConversionKind, ConversionRequest, Converter};
+use hausteich_rinnsal_imap::docling::DoclingConverter;
 use hausteich_rinnsal_imap::rinnsal::Rinnsal;
 use hausteich_rinnsal_imap::state::{RinnsalState, StoredSource};
 use serde_json::Value;
@@ -518,7 +520,7 @@ fn assert_docling_options(request: &common::DoclingRequest, timeout: &str) {
     assert_eq!(request.field("include_images"), Some("false"));
     assert_eq!(request.field("do_ocr"), Some("true"));
     assert_eq!(request.field("force_ocr"), Some("false"));
-    assert_eq!(request.field("ocr_preset"), Some("auto"));
+    assert_eq!(request.field("ocr_preset"), Some("easyocr"));
     assert_eq!(request.field_values("ocr_lang"), ["en", "de", "es", "pt"]);
     assert_eq!(request.field("pipeline"), Some("standard"));
     assert_eq!(request.field("do_pdf_heading_hierarchy"), Some("true"));
@@ -639,6 +641,41 @@ async fn wait_budget_follows_pages_slides_stored_pages_rows_and_ceiling() {
             "application/vnd.docling.document+json"
         );
     }
+}
+
+// The converter waits the budget on the request. It does not count pages again:
+// three pages would otherwise wait 90 seconds, and this budget is one second.
+#[tokio::test]
+async fn the_converter_waits_the_budget_it_was_given() {
+    let mock = MockDocling::start(
+        KEY,
+        DoclingBehavior {
+            poll_never_finishes: true,
+            ..DoclingBehavior::default()
+        },
+    )
+    .await;
+    let converter = DoclingConverter::new(&docling(&mock)).expect("converter");
+    let bytes = pdf(3);
+    let started = Instant::now();
+    let converted = converter
+        .convert(ConversionRequest {
+            kind: ConversionKind::Document,
+            name: "three-pages.pdf",
+            media_type: "application/pdf",
+            bytes: &bytes,
+            budget_seconds: 1,
+        })
+        .await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "the converter waited {elapsed:?} instead of the one-second budget"
+    );
+    assert!(converted.is_none(), "an unfinished task is no document");
+    let posts = mock.posts();
+    assert_eq!(posts.len(), 1, "the submit was accepted");
+    assert_eq!(posts[0].field("document_timeout"), Some("1"));
 }
 
 // TC-54: picture data present in the document is gone from what is stored.
