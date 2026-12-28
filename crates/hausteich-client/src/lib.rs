@@ -103,13 +103,32 @@ pub struct ItemPayload {
     pub fields: serde_json::Map<String, serde_json::Value>,
 }
 
-/// One entry from `GET /v1/sources/{source}/items`: an external id, its version
-/// and the stored custom fields. The IMAP Rinnsal reads `fields.flags` from a
-/// list entry to compare the mailbox flags without fetching a message body.
+/// One entry from `GET /v1/sources/{source}/items`: every stored attribute
+/// except `text` and `format`. The IMAP Rinnsal reads `fields.flags` from a list
+/// entry to compare the mailbox flags without fetching a message body, and
+/// `parent` to find an attachment item's message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemSummary {
     pub id: String,
     pub version: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub container: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub privacy: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub locator: Option<String>,
     #[serde(default)]
     pub fields: serde_json::Map<String, serde_json::Value>,
 }

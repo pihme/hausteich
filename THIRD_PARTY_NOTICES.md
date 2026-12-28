@@ -8,6 +8,7 @@ This file is generated from dependency metadata. Update it with every dependency
 
 | Crate | Version | License |
 | --- | --- | --- |
+| adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
 | ahash | 0.8.17 | MIT OR Apache-2.0 |
 | aho-corasick | 1.1.5 | Unlicense OR MIT |
 | anyhow | 1.0.105 | MIT OR Apache-2.0 |
@@ -25,14 +26,18 @@ This file is generated from dependency metadata. Update it with every dependency
 | block-buffer | 0.12.3 | MIT OR Apache-2.0 |
 | bumpalo | 3.20.4 | MIT OR Apache-2.0 |
 | bytes | 1.12.2 | MIT |
+| bzip2 | 0.6.1 | MIT OR Apache-2.0 |
 | castaway | 0.2.4 | MIT |
 | cc | 1.16.0 | MIT OR Apache-2.0 |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 |
+| cfg_aliases | 0.2.2 | MIT |
 | compact_str | 0.9.1 | MIT |
 | console | 0.15.11 | MIT |
 | const-oid | 0.10.3 | Apache-2.0 OR MIT |
+| constant_time_eq | 0.6.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | core_detect | 1.0.0 | MIT/Apache-2.0 |
 | cpufeatures | 0.3.2 | MIT OR Apache-2.0 |
+| crc32fast | 1.5.6 | MIT OR Apache-2.0 |
 | crossbeam-deque | 0.8.8 | MIT OR Apache-2.0 |
 | crossbeam-epoch | 0.9.21 | MIT OR Apache-2.0 |
 | crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 |
@@ -54,12 +59,15 @@ This file is generated from dependency metadata. Update it with every dependency
 | encode_unicode | 1.0.0 | Apache-2.0 OR MIT |
 | encodify | 1.0.4 | Apache-2.0 OR MIT |
 | encoding_rs | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause |
+| equivalent | 1.0.3 | Apache-2.0 OR MIT |
 | errno | 0.3.15 | MIT OR Apache-2.0 |
 | esaxx-rs | 0.1.10 | Apache-2.0 |
 | fallible-iterator | 0.3.0 | MIT/Apache-2.0 |
 | fallible-streaming-iterator | 0.1.9 | MIT/Apache-2.0 |
 | fastrand | 2.5.0 | Apache-2.0 OR MIT |
+| filetime | 0.2.30 | MIT/Apache-2.0 |
 | find-msvc-tools | 0.1.18 | MIT OR Apache-2.0 |
+| flate2 | 1.2.0 | MIT OR Apache-2.0 |
 | fnv | 1.0.7 | Apache-2.0 / MIT |
 | form_urlencoded | 1.2.3 | MIT OR Apache-2.0 |
 | futures-core | 0.3.34 | MIT OR Apache-2.0 |
@@ -69,6 +77,7 @@ This file is generated from dependency metadata. Update it with every dependency
 | getrandom | 0.3.4 | MIT OR Apache-2.0 |
 | getrandom | 0.4.4 | MIT OR Apache-2.0 |
 | half | 2.7.1 | MIT OR Apache-2.0 |
+| hashbrown | 0.17.2 | MIT OR Apache-2.0 |
 | hashify | 0.3.3 | Apache-2.0 OR MIT |
 | http | 1.6.0 | MIT OR Apache-2.0 |
 | http-body | 1.1.0 | MIT |
@@ -79,15 +88,18 @@ This file is generated from dependency metadata. Update it with every dependency
 | hyper | 1.13.1 | MIT |
 | hyper-util | 0.1.22 | MIT |
 | ident_case | 1.0.1 | MIT/Apache-2.0 |
+| indexmap | 2.15.0 | Apache-2.0 OR MIT |
 | indicatif | 0.17.11 | MIT |
 | itertools | 0.14.0 | MIT OR Apache-2.0 |
 | itoa | 1.0.19 | MIT OR Apache-2.0 |
 | js-sys | 0.3.108 | MIT OR Apache-2.0 |
 | lazy_static | 1.5.1 | MIT OR Apache-2.0 |
+| libbz2-rs-sys | 0.2.8 | bzip2-1.0.6 |
 | libc | 0.2.192 | MIT OR Apache-2.0 |
 | libsqlite3-sys | 0.41.0 | MIT |
 | linux-raw-sys | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | log | 0.4.35 | MIT OR Apache-2.0 |
+| lzma-rust2 | 0.26.1 | Apache-2.0 |
 | macro_rules_attribute | 0.2.3 | Apache-2.0 OR MIT OR Zlib |
 | macro_rules_attribute-proc_macro | 0.2.3 | Apache-2.0 OR MIT OR Zlib |
 | mail-parser | 1.1.2 | Apache-2.0 OR MIT |
@@ -95,11 +107,13 @@ This file is generated from dependency metadata. Update it with every dependency
 | memchr | 2.8.4 | Unlicense OR MIT |
 | mime | 0.3.18 | MIT OR Apache-2.0 |
 | minimal-lexical | 0.2.1 | MIT/Apache-2.0 |
+| miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 |
 | mio | 1.2.6 | MIT |
 | model2vec-rs | 0.6.1 | MIT (LICENSE file; metadata license field is empty) |
 | monostate | 0.1.18 | MIT OR Apache-2.0 |
 | monostate-impl | 0.1.18 | MIT OR Apache-2.0 |
 | multiversion_no_op | 1.0.0 | Apache-2.0 OR MIT |
+| nix | 0.32.0 | MIT |
 | nom | 7.1.3 | MIT |
 | num-bigint | 0.4.8 | MIT OR Apache-2.0 |
 | num-conv | 0.2.2 | MIT OR Apache-2.0 |
@@ -158,6 +172,7 @@ This file is generated from dependency metadata. Update it with every dependency
 | sha2 | 0.11.3 | MIT OR Apache-2.0 |
 | shlex | 2.0.1 | MIT OR Apache-2.0 |
 | signal-hook-registry | 1.4.9 | MIT OR Apache-2.0 |
+| simd-adler32 | 0.3.10 | MIT |
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 |
 | slab | 0.4.12 | MIT |
 | smallvec | 1.16.7 | MIT OR Apache-2.0 |
@@ -170,6 +185,7 @@ This file is generated from dependency metadata. Update it with every dependency
 | syn | 3.0.10 | MIT OR Apache-2.0 |
 | sync_wrapper | 1.0.3 | Apache-2.0 |
 | synstructure | 0.13.2 | MIT |
+| tar | 0.4.47 | MIT OR Apache-2.0 |
 | tempfile | 3.27.0 | MIT OR Apache-2.0 |
 | thiserror | 2.0.24 | MIT OR Apache-2.0 |
 | thiserror-impl | 2.0.24 | MIT OR Apache-2.0 |
@@ -184,6 +200,7 @@ This file is generated from dependency metadata. Update it with every dependency
 | tower-layer | 0.3.3 | MIT |
 | tower-service | 0.3.3 | MIT |
 | try-lock | 0.2.5 | MIT |
+| typed-path | 0.13.0 | MIT OR Apache-2.0 |
 | typenum | 1.20.1 | MIT OR Apache-2.0 |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | unicode-normalization-alignments | 0.1.12 | MIT/Apache-2.0 |
@@ -223,8 +240,9 @@ This file is generated from dependency metadata. Update it with every dependency
 | zerocopy | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | zerocopy-derive | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | zeroize | 1.9.2 | Apache-2.0 OR MIT |
+| zeroize_derive | 1.5.0 | Apache-2.0 OR MIT |
+| zip | 9.10.1 | MIT |
 | zmij | 1.0.23 | MIT |
-
 ## Bundled native components and model weights
 
 | Component | Version | License | Notes |

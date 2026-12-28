@@ -1,5 +1,17 @@
 use hausteich_rinnsal_imap::mail::parse_message;
 use serde_json::json;
+use sha2::{Digest, Sha256};
+
+/// The id an attachment item gets: its parent's id, `~`, the hash of its name.
+fn attachment_id(parent: &str, name: &str) -> String {
+    let digest = Sha256::digest(name.as_bytes());
+    let mut hex = String::new();
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("{parent}~{hex}")
+}
 
 // TC-15, TC-35: HTML body is delivered as text/html when present with quoted
 // replies and signatures unchanged; metadata and custom fields are filled.
@@ -87,9 +99,12 @@ fn tc_15_tc_35_html_message_maps_all_fields_and_keeps_quotes_and_signature() {
     );
     assert_eq!(
         payload.fields.get("attachments"),
-        Some(&json!([
-            {"name": "offer.pdf", "media_type": "application/pdf", "size": 14}
-        ]))
+        Some(&json!([{
+            "name": "offer.pdf",
+            "media_type": "application/pdf",
+            "size": 14,
+            "id": attachment_id(&parsed.item_id, "offer.pdf"),
+        }]))
     );
 }
 
@@ -212,9 +227,10 @@ fn tc_34_item_id_is_stable_across_folders_and_version_tracks_the_folder() {
     assert_eq!(first.payload.locator, None);
 }
 
-// TC-15, TC-35, TC-36: multipart/related embeds an inline picture and
+// TC-15, TC-35, TC-36, TC-102: multipart/related embeds an inline picture and
 // multipart/mixed carries a text attachment; every attachment is listed in the
-// manifest with decoded filename, media type and decoded byte size.
+// manifest with decoded filename, media type, decoded byte size and the id its
+// item would have.
 #[test]
 fn tc_15_tc_35_tc_36_mime_related_mixed_and_attachment_manifest() {
     let raw = concat!(
@@ -256,8 +272,18 @@ fn tc_15_tc_35_tc_36_mime_related_mixed_and_attachment_manifest() {
     assert_eq!(
         parsed.payload.fields.get("attachments"),
         Some(&json!([
-            {"name": "diagram €.png", "media_type": "image/png", "size": 19},
-            {"name": "list.csv", "media_type": "text/csv", "size": 18}
+            {
+                "name": "diagram €.png",
+                "media_type": "image/png",
+                "size": 19,
+                "id": attachment_id(&parsed.item_id, "diagram €.png"),
+            },
+            {
+                "name": "list.csv",
+                "media_type": "text/csv",
+                "size": 18,
+                "id": attachment_id(&parsed.item_id, "list.csv"),
+            }
         ]))
     );
     assert_eq!(
