@@ -6,7 +6,7 @@ use common::{MockImapServer, MockMailbox, MockMessage, TestHausteich};
 use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
 use hausteich_rinnsal_imap::rinnsal::Rinnsal;
 use hausteich_rinnsal_imap::state::{RinnsalState, StoredSource};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 fn raw_message(subject: &str, message_id: &str, body: &str) -> Vec<u8> {
     format!(
@@ -483,4 +483,359 @@ async fn uidvalidity_change_between_syncs_rebuilds_the_folder_subtree_from_heade
     }
 
     service.abort();
+}
+
+// TC-34, TC-104: a flag change is not a delivery. The version is a function of
+// the folder only, so the sync compares the mailbox flags with `fields.flags`
+// on the pond list and patches only that field: no message body is fetched,
+// the stored text and its chunks stay, and `tags` stays empty for mail.
+#[tokio::test]
+async fn tc_34_tc_104_flag_change_patches_fields_flags_without_body_fetch() {
+    let ts = TestHausteich::start().await;
+    let raw = raw_message(
+        "Read later",
+        "flagpatch@example.test",
+        "flagpatchstays stored body",
+    );
+    let mut mail = BTreeMap::new();
+    mail.insert(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![MockMessage::new(1, &["\\Seen"], raw.clone())]),
+    );
+    let imap = MockImapServer::start(mail).await;
+    let source = approved_source(&ts, "Personal").await;
+    let state = state_for(source.clone());
+    let rinnsal = Rinnsal::new(config(
+        &ts,
+        ts.dir.path().join("state.json"),
+        vec![mailbox("Personal", imap.port(), &["INBOX"])],
+    ))
+    .expect("rinnsal");
+
+    let first = rinnsal.sync_once(&state).await.expect("initial sync");
+    assert_eq!(first.mailboxes[0].delivered, 1);
+    let item_id = item_id_for_locator(&ts, &source.id, "flagpatch@example.test").await;
+    let before = item_detail(&ts, &source.id, &item_id).await;
+    assert_eq!(before["tags"], json!([]), "mail tags stay empty");
+    assert_eq!(before["fields"]["flags"], json!(["\\Seen"]));
+    let version = before["version"].clone();
+
+    // Only the flags change. The next run patches `fields.flags`.
+    imap.set_messages(
+        "INBOX",
+        vec![MockMessage::new(1, &["\\Seen", "\\Flagged"], raw)],
+    );
+    imap.wait_idle().await;
+    let before_commands = imap.commands().len();
+
+    let second = rinnsal.sync_once(&state).await.expect("flag sync");
+    assert_eq!(
+        second.mailboxes[0].delivered, 0,
+        "a flag change is not a delivery"
+    );
+    assert_eq!(
+        second.mailboxes[0].patched, 1,
+        "one item's flags are patched"
+    );
+    assert_eq!(second.mailboxes[0].deleted, 0);
+    assert_eq!(second.mailboxes[0].messages, 1);
+    imap.wait_idle().await;
+
+    let delta: Vec<String> = imap
+        .commands()
+        .into_iter()
+        .skip(before_commands)
+        .map(|line| line.to_ascii_uppercase())
+        .collect();
+    assert!(
+        !delta.iter().any(|line| line.contains("BODY.PEEK[]")),
+        "a flag change must not fetch the body: {delta:?}"
+    );
+    assert!(
+        !delta
+            .iter()
+            .any(|line| line.contains("BODY.PEEK[HEADER.FIELDS")),
+        "a flag change must not fetch headers: {delta:?}"
+    );
+
+    let after = item_detail(&ts, &source.id, &item_id).await;
+    assert_eq!(after["version"], version, "the folder did not change");
+    assert_eq!(after["fields"]["flags"], json!(["\\Seen", "\\Flagged"]));
+    assert_eq!(after["tags"], json!([]), "the patch leaves tags empty");
+    assert_eq!(after["text"], before["text"], "the stored text stays");
+    assert_eq!(
+        after["fields"]["attachments"], before["fields"]["attachments"],
+        "the patch leaves the other custom fields"
+    );
+
+    let list: Value = ts
+        .client
+        .get(&format!("/v1/sources/{}/items", source.id))
+        .await
+        .expect("list items")
+        .json()
+        .expect("list JSON");
+    assert_eq!(
+        list["items"][0]["fields"]["flags"],
+        json!(["\\Seen", "\\Flagged"]),
+        "the item list carries the patched flags"
+    );
+
+    // The stored text is still searchable: a patch does not rebuild the chunks.
+    let hits: Value = ts
+        .client
+        .post_json(
+            "/v1/search",
+            &json!({"query": "flagpatchstays", "limit": 10}),
+        )
+        .await
+        .expect("search")
+        .json()
+        .expect("search JSON");
+    let hits = hits["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 1, "the patched item is still one hit");
+    assert_eq!(hits[0]["id"], item_id);
+    assert_eq!(hits[0]["fields"]["flags"], json!(["\\Seen", "\\Flagged"]));
+    assert!(
+        hits[0]["passages"][0]["text"]
+            .as_str()
+            .expect("passage text")
+            .contains("flagpatchstays"),
+        "the stored text is unchanged: {hits:?}"
+    );
+}
+
+// TC-104, TC-119: the mailbox flags are compared with `fields.flags` ignoring
+// order. An equal set sends nothing, so the source's last-item-change marker
+// stays where it was and the stored flag order stays as delivered.
+#[tokio::test]
+async fn tc_104_tc_119_same_flag_set_in_any_order_writes_nothing() {
+    let ts = TestHausteich::start().await;
+    let raw = raw_message("Order", "flagorder@example.test", "flagorder stored body");
+    let mut mail = BTreeMap::new();
+    mail.insert(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![MockMessage::new(
+            1,
+            &["\\Seen", "\\Flagged"],
+            raw.clone(),
+        )]),
+    );
+    let imap = MockImapServer::start(mail).await;
+    let source = approved_source(&ts, "Personal").await;
+    let state = state_for(source.clone());
+    let rinnsal = Rinnsal::new(config(
+        &ts,
+        ts.dir.path().join("state.json"),
+        vec![mailbox("Personal", imap.port(), &["INBOX"])],
+    ))
+    .expect("rinnsal");
+
+    let first = rinnsal.sync_once(&state).await.expect("initial sync");
+    assert_eq!(first.mailboxes[0].delivered, 1);
+    let item_id = item_id_for_locator(&ts, &source.id, "flagorder@example.test").await;
+    let written = ts.last_item_change(&source.id).await;
+    assert!(!written.is_empty(), "the delivery recorded a change");
+
+    // The same two flags in the other order. A set comparison sees no change.
+    imap.set_messages(
+        "INBOX",
+        vec![MockMessage::new(1, &["\\Flagged", "\\Seen"], raw.clone())],
+    );
+    imap.wait_idle().await;
+    let before_commands = imap.commands().len();
+    // Leave the clock room so any write would land on a different millisecond.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    let second = rinnsal.sync_once(&state).await.expect("reordered sync");
+    assert_eq!(second.mailboxes[0].delivered, 0);
+    assert_eq!(
+        second.mailboxes[0].patched, 0,
+        "an equal flag set sends no patch"
+    );
+    assert_eq!(second.mailboxes[0].unchanged, 1);
+    imap.wait_idle().await;
+
+    let delta: Vec<String> = imap
+        .commands()
+        .into_iter()
+        .skip(before_commands)
+        .map(|line| line.to_ascii_uppercase())
+        .collect();
+    assert!(
+        !delta.iter().any(|line| line.contains("BODY.PEEK[]")),
+        "an equal flag set must not fetch the body: {delta:?}"
+    );
+    assert_eq!(
+        ts.last_item_change(&source.id).await,
+        written,
+        "an equal flag set writes nothing"
+    );
+
+    let after = item_detail(&ts, &source.id, &item_id).await;
+    assert_eq!(
+        after["fields"]["flags"],
+        json!(["\\Seen", "\\Flagged"]),
+        "the stored flags keep their order because nothing was written"
+    );
+}
+
+// TC-104: after a restart the address tree is empty, so every UID looks new and
+// each item is identified from its headers. The flags are compared with the
+// pond's item list: an equal set writes nothing, a different set is patched,
+// and neither fetches a body.
+#[tokio::test]
+async fn tc_104_restart_compares_flags_with_the_item_list() {
+    let ts = TestHausteich::start().await;
+    let raw = raw_message("Restart", "restart@example.test", "restart stored body");
+    let mut mail = BTreeMap::new();
+    mail.insert(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![MockMessage::new(1, &[], raw.clone())]),
+    );
+    let imap = MockImapServer::start(mail).await;
+    let source = approved_source(&ts, "Personal").await;
+    let state = state_for(source.clone());
+    let state_file = ts.dir.path().join("state.json");
+    let first_rinnsal = Rinnsal::new(config(
+        &ts,
+        state_file.clone(),
+        vec![mailbox("Personal", imap.port(), &["INBOX"])],
+    ))
+    .expect("rinnsal");
+    let first = first_rinnsal.sync_once(&state).await.expect("initial sync");
+    assert_eq!(first.mailboxes[0].delivered, 1);
+    let item_id = item_id_for_locator(&ts, &source.id, "restart@example.test").await;
+    let written = ts.last_item_change(&source.id).await;
+
+    // A restart: a fresh process has no address tree, only the state file.
+    let rinnsal = Rinnsal::new(config(
+        &ts,
+        state_file,
+        vec![mailbox("Personal", imap.port(), &["INBOX"])],
+    ))
+    .expect("restarted rinnsal");
+    imap.wait_idle().await;
+    let before_commands = imap.commands().len();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    let after_restart = rinnsal.sync_once(&state).await.expect("restart sync");
+    assert_eq!(after_restart.mailboxes[0].delivered, 0);
+    assert_eq!(after_restart.mailboxes[0].patched, 0);
+    assert_eq!(after_restart.mailboxes[0].unchanged, 1);
+    imap.wait_idle().await;
+    let delta: Vec<String> = imap
+        .commands()
+        .into_iter()
+        .skip(before_commands)
+        .map(|line| line.to_ascii_uppercase())
+        .collect();
+    assert!(
+        delta
+            .iter()
+            .any(|line| line.contains("BODY.PEEK[HEADER.FIELDS")),
+        "a restart identifies items from headers: {delta:?}"
+    );
+    assert!(
+        !delta.iter().any(|line| line.contains("BODY.PEEK[]")),
+        "a restart with equal flags must not fetch the body: {delta:?}"
+    );
+    assert_eq!(
+        ts.last_item_change(&source.id).await,
+        written,
+        "a restart with equal flags writes nothing"
+    );
+
+    // After the restart a changed flag set is still a patch, not a delivery.
+    imap.set_messages("INBOX", vec![MockMessage::new(1, &["\\Answered"], raw)]);
+    imap.wait_idle().await;
+    let before_commands = imap.commands().len();
+    let flag_change = rinnsal.sync_once(&state).await.expect("restart flag sync");
+    assert_eq!(flag_change.mailboxes[0].delivered, 0);
+    assert_eq!(flag_change.mailboxes[0].patched, 1);
+    imap.wait_idle().await;
+    let delta: Vec<String> = imap
+        .commands()
+        .into_iter()
+        .skip(before_commands)
+        .map(|line| line.to_ascii_uppercase())
+        .collect();
+    assert!(
+        !delta.iter().any(|line| line.contains("BODY.PEEK[]")),
+        "a restart still patches flags without a body fetch: {delta:?}"
+    );
+    let after = item_detail(&ts, &source.id, &item_id).await;
+    assert_eq!(after["fields"]["flags"], json!(["\\Answered"]));
+}
+
+// TC-34, TC-35: a message stored under the old folder+flags version is
+// delivered exactly once more. That delivery moves its flags out of `tags`
+// into the custom field `fields.flags`, after which the same folder and flags
+// compare equal and nothing is written.
+#[tokio::test]
+async fn tc_34_tc_35_item_stored_under_the_old_version_is_delivered_once() {
+    let ts = TestHausteich::start().await;
+    let raw = raw_message("Legacy", "legacy@example.test", "legacy re-delivered body");
+    let mut mail = BTreeMap::new();
+    mail.insert(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![MockMessage::new(1, &["\\Seen"], raw.clone())]),
+    );
+    let imap = MockImapServer::start(mail).await;
+    let source = approved_source(&ts, "Personal").await;
+    let state = state_for(source.clone());
+    let item_id =
+        hausteich_rinnsal_imap::mail::item_id_of(&raw).expect("the message has a Message-ID");
+
+    // The pond item as the earlier scheme stored it: folder+flags version and
+    // the flags in `tags`.
+    let legacy = hausteich_client::ItemPayload {
+        version: "v1-0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0".to_string(),
+        format: "text/plain".to_string(),
+        text: "legacy re-delivered body\r\n".to_string(),
+        title: Some("Legacy".to_string()),
+        container: Some("INBOX".to_string()),
+        tags: vec!["\\Seen".to_string()],
+        ..Default::default()
+    };
+    let put = ts
+        .client
+        .put_item(&source.id, &item_id, &source.token, &legacy)
+        .await
+        .expect("legacy delivery");
+    assert_eq!(put.status, 201, "body: {}", put.text());
+    let legacy_list: Value = ts
+        .client
+        .get(&format!("/v1/sources/{}/items", source.id))
+        .await
+        .expect("list")
+        .json()
+        .expect("list JSON");
+    assert_eq!(
+        legacy_list["items"][0]["version"], legacy.version,
+        "the pond holds the old version"
+    );
+
+    let config = config(
+        &ts,
+        ts.dir.path().join("state.json"),
+        vec![mailbox("Personal", imap.port(), &["INBOX"])],
+    );
+    let rinnsal = Rinnsal::new(config).expect("rinnsal");
+    let first = rinnsal.sync_once(&state).await.expect("migration sync");
+    assert_eq!(
+        first.mailboxes[0].delivered, 1,
+        "a message under the old version is delivered once more"
+    );
+    assert_eq!(first.mailboxes[0].patched, 0);
+
+    let migrated = item_detail(&ts, &source.id, &item_id).await;
+    assert_ne!(migrated["version"], legacy.version);
+    assert_eq!(migrated["tags"], json!([]), "the flags leave `tags`");
+    assert_eq!(migrated["fields"]["flags"], json!(["\\Seen"]));
+
+    let second = rinnsal.sync_once(&state).await.expect("second sync");
+    assert_eq!(second.mailboxes[0].delivered, 0);
+    assert_eq!(second.mailboxes[0].patched, 0);
+    assert_eq!(second.mailboxes[0].unchanged, 1);
 }

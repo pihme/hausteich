@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hausteich_client::{ClientError, FetchTask, PinnedClient, ProposedSource, RegistrationState};
+use hausteich_client::{
+    ClientError, FetchTask, ItemSummary, PinnedClient, ProposedSource, RegistrationState,
+};
+use serde_json::json;
 
 use crate::cache::ContentCache;
 use crate::config::{ConfigError, MailboxConfig, RinnsalConfig};
@@ -51,7 +54,11 @@ pub struct MailboxSyncReport {
     pub delivered: usize,
     /// Number of items removed from Hausteich in this pass.
     pub deleted: usize,
-    /// Number of items already present with the same version.
+    /// Number of items updated in place by a patch, without a new version. An
+    /// IMAP flag change takes this path, so it is neither a delivery nor an
+    /// unchanged item.
+    pub patched: usize,
+    /// Number of items already present with the same version and flags.
     pub unchanged: usize,
 }
 
@@ -134,6 +141,24 @@ pub enum RinnsalError {
     ListingRejected {
         source_name: String,
         source_id: String,
+        status: u16,
+        body: String,
+    },
+    #[error("could not patch item {item_id} of source {source_name:?} ({source_id}): {source}")]
+    PatchClient {
+        source_name: String,
+        source_id: String,
+        item_id: String,
+        #[source]
+        source: Box<ClientError>,
+    },
+    #[error(
+        "patch of item {item_id} on source {source_name:?} ({source_id}) failed with HTTP {status}: {body}"
+    )]
+    PatchRejected {
+        source_name: String,
+        source_id: String,
+        item_id: String,
         status: u16,
         body: String,
     },
@@ -616,7 +641,7 @@ impl Rinnsal {
             let Ok(parsed) = parse_message(&message.raw, &message.folder, &message.flags) else {
                 continue;
             };
-            items.push((uid, parsed.item_id, parsed.flags));
+            items.push((uid, parsed.item_id));
         }
         self.with_tree_mut(&mailbox.name, |tree| {
             tree.rebuild_folder(
@@ -702,19 +727,22 @@ impl Rinnsal {
                 source,
             })?;
 
-        // The pond's current versions, once per mailbox, against which the
-        // reconcile decides whether an item is new, changed or unchanged.
-        let pond_versions = self.pond_versions(stored).await?;
+        // The pond's item list, once per mailbox. It carries every stored
+        // attribute except `text` and `format`, so the reconcile reads each
+        // item's version and its stored flags from it.
+        let pond_items = self.pond_items(stored).await?;
 
         // Reconcile each folder incrementally against the address tree. The
-        // tree holds each item's (folder, UID, flags), so a folder can be
-        // re-checked with a UID list and a flags fetch, and only messages that
-        // are new or changed get a body fetch. A move between folders keeps one
-        // stable item: the same id is found in a different folder and re-PUT
-        // with the new container, never deleted and re-added.
+        // tree holds each item's (folder, UID), so a folder can be re-checked
+        // with a UID list and a flags fetch, and only messages that are new or
+        // whose folder changed get a body fetch. A move between folders keeps
+        // one stable item: the same id is found in a different folder and
+        // re-PUT with the new container, never deleted and re-added. A flag
+        // change is a patch of `fields.flags`, never a delivery.
         let mut present: HashMap<String, ItemAddress> = HashMap::new();
         let mut folder_meta: HashMap<String, FolderMeta> = HashMap::new();
         let mut to_deliver: Vec<ParsedMessage> = Vec::new();
+        let mut to_patch: Vec<(String, Vec<String>)> = Vec::new();
         let mut unchanged = 0usize;
 
         for folder in folders {
@@ -790,6 +818,10 @@ impl Rinnsal {
                 }
             }
 
+            // The version depends on the folder only: a flag change leaves it
+            // alone and is reconciled through `fields.flags`.
+            let folder_version = version(&folder);
+
             folder_meta.insert(
                 folder.clone(),
                 FolderMeta {
@@ -833,18 +865,24 @@ impl Rinnsal {
                         }
                     };
 
-                // The version is a pure function of folder and flags, so an
-                // unchanged message is recognised without reading its body.
-                if pond_versions.get(&item_id).map(String::as_str)
-                    == Some(version(&folder, &flags).as_str())
+                // The version is the folder, so a message that stayed in its
+                // folder is recognised without reading its body. Its flags are
+                // compared with the stored `fields.flags`, ignoring order: an
+                // equal set writes nothing, a different set is patched.
+                if let Some(stored_item) = pond_items
+                    .get(&item_id)
+                    .filter(|item| item.version == folder_version)
                 {
-                    unchanged += 1;
+                    if same_flags(&flags, &stored_flags(stored_item)) {
+                        unchanged += 1;
+                    } else {
+                        to_patch.push((item_id.clone(), flags));
+                    }
                     present.insert(
                         item_id,
                         ItemAddress {
                             folder: folder.clone(),
                             uid,
-                            flags,
                         },
                     );
                     continue;
@@ -874,7 +912,6 @@ impl Rinnsal {
                     ItemAddress {
                         folder: folder.clone(),
                         uid,
-                        flags,
                     },
                 );
                 to_deliver.push(parsed);
@@ -917,8 +954,43 @@ impl Rinnsal {
             }
         }
 
+        let mut patched = 0;
+        for (item_id, flags) in to_patch {
+            let patch = json!({ "fields": { "flags": flags } });
+            let response = self
+                .client
+                .patch_item(&stored.id, &item_id, &stored.token, &patch)
+                .await
+                .map_err(|source| RinnsalError::PatchClient {
+                    source_name: stored.name.clone(),
+                    source_id: stored.id.clone(),
+                    item_id: item_id.clone(),
+                    source: Box::new(source),
+                })?;
+            match response.status {
+                200 => patched += 1,
+                401 | 403 => {
+                    return Err(RinnsalError::SourceTokenRejected {
+                        source_name: stored.name.clone(),
+                        source_id: stored.id.clone(),
+                        status: response.status,
+                        body: response.text(),
+                    })
+                }
+                status => {
+                    return Err(RinnsalError::PatchRejected {
+                        source_name: stored.name.clone(),
+                        source_id: stored.id.clone(),
+                        item_id,
+                        status,
+                        body: response.text(),
+                    })
+                }
+            }
+        }
+
         let mut deleted = 0;
-        for item_id in pond_versions
+        for item_id in pond_items
             .keys()
             .filter(|item_id| !present.contains_key(*item_id))
         {
@@ -967,15 +1039,17 @@ impl Rinnsal {
             messages,
             delivered,
             deleted,
+            patched,
             unchanged,
         })
     }
 
-    /// Lists a source's items from the pond and returns their versions by id.
-    async fn pond_versions(
+    /// Lists a source's items from the pond and returns them by id. Each entry
+    /// carries the stored version and the stored custom fields.
+    async fn pond_items(
         &self,
         stored: &StoredSource,
-    ) -> Result<BTreeMap<String, String>, RinnsalError> {
+    ) -> Result<BTreeMap<String, ItemSummary>, RinnsalError> {
         let pond_items =
             self.client
                 .list_all_items(&stored.id)
@@ -1007,9 +1081,37 @@ impl Rinnsal {
                 })?;
         Ok(pond_items
             .into_iter()
-            .map(|item| (item.id, item.version))
+            .map(|item| (item.id.clone(), item))
             .collect())
     }
+}
+
+/// The flags Hausteich stores for one item in `fields.flags`, empty when the
+/// entry carries none. Hausteich stores a custom field as it is given, so a
+/// value that is not a list of strings counts as no flags.
+fn stored_flags(item: &ItemSummary) -> Vec<String> {
+    item.fields
+        .get("flags")
+        .and_then(|value| value.as_array())
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether two flag lists are the same set: the order and repeats do not
+/// matter, so a mailbox that lists the same flags differently writes nothing.
+fn same_flags(mailbox: &[String], stored: &[String]) -> bool {
+    fn normalized(flags: &[String]) -> Vec<&str> {
+        let mut flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+        flags.sort_unstable();
+        flags.dedup();
+        flags
+    }
+    normalized(mailbox) == normalized(stored)
 }
 
 /// The folders a mailbox reads: the configured list, or every selectable

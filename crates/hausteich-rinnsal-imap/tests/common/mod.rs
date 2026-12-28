@@ -544,6 +544,25 @@ impl TestHausteich {
         self.server.fingerprint()
     }
 
+    /// Reads one source's `data-last-item-change` marker from the dashboard.
+    /// An empty string means the source has never recorded an item change. The
+    /// marker moves on every write to a stored item, so an unchanged marker
+    /// means the sync wrote nothing.
+    pub async fn last_item_change(&self, source_id: &str) -> String {
+        let page = self.client.get("/").await.expect("admin UI loads");
+        let html = page.text();
+        let marker = format!("data-source-id=\"{source_id}\"");
+        let start = html
+            .find(&marker)
+            .unwrap_or_else(|| panic!("dashboard has a row for source {source_id}"));
+        let row = &html[start..];
+        let key = "data-last-item-change=\"";
+        let value_start = row.find(key).expect("source row carries the marker") + key.len();
+        let rest = &row[value_start..];
+        let end = rest.find('"').expect("marker value is quoted");
+        rest[..end].to_string()
+    }
+
     /// Waits for the first pending registration and returns its id.
     pub async fn wait_for_pending_registration(&self) -> String {
         for _ in 0..200 {
