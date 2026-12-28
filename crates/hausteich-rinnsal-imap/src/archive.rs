@@ -358,7 +358,7 @@ fn scan_zip(
             walk.account(size);
             continue;
         }
-        let Some((counted, bytes)) = read_member(&mut walk, &mut file, size) else {
+        let Some((counted, bytes)) = read_member(&walk, &mut file, size) else {
             break;
         };
         if let Some(done) = keep_member(&mut walk, action, name, size, counted, bytes) {
@@ -471,7 +471,7 @@ where
             walk.account(size);
             continue;
         }
-        let Some((counted, bytes)) = read_member(&mut walk, &mut entry, size) else {
+        let Some((counted, bytes)) = read_member(&walk, &mut entry, size) else {
             break;
         };
         if let Some(done) = keep_member(&mut walk, action, name, size, counted, bytes) {
