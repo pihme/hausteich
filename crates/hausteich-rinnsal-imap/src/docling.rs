@@ -374,9 +374,33 @@ where
     });
     let response = sender.send_request(request).await?;
     let status = response.status().as_u16();
-    let body = response.into_body().collect().await?.to_bytes().to_vec();
+    let body = read_response_body(response.into_body(), MAX_RESPONSE_BYTES).await?;
     connection.abort();
     Ok(Response { status, body })
+}
+
+/// Largest answer read from the conversion process.
+const MAX_RESPONSE_BYTES: usize = 200 * 1024 * 1024;
+
+async fn read_response_body<B>(mut body: B, limit: usize) -> Result<Vec<u8>, DoclingError>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+    B::Error: Into<DoclingError>,
+{
+    let mut data = Vec::new();
+    while let Some(frame) = body.frame().await {
+        if let Ok(chunk) = frame.map_err(Into::into)?.into_data() {
+            if chunk.len() > limit.saturating_sub(data.len()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "docling answer exceeds its byte limit",
+                )
+                .into());
+            }
+            data.extend_from_slice(&chunk);
+        }
+    }
+    Ok(data)
 }
 
 fn require_success(response: &Response) -> Result<(), DoclingError> {
@@ -484,5 +508,33 @@ fn strip_picture_data(value: &mut Value) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_conversion_answer_is_read_only_up_to_the_limit() {
+        let body = || {
+            Full::new(Bytes::from_static(b"0123456789"))
+                .map_err(|never| -> DoclingError { match never {} })
+        };
+        assert_eq!(
+            read_response_body(body(), 10).await.expect("exact answer"),
+            b"0123456789"
+        );
+        assert!(read_response_body(body(), 9).await.is_err());
+        assert!(read_response_body(body(), 0).await.is_err());
+        assert_eq!(
+            read_response_body(
+                Full::new(Bytes::new()).map_err(|never| -> DoclingError { match never {} }),
+                0
+            )
+            .await
+            .expect("empty answer"),
+            b""
+        );
     }
 }

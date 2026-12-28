@@ -168,11 +168,7 @@ pub fn open(kind: ArchiveKind, bytes: &[u8], limits: &ArchiveLimits) -> Vec<Memb
             limits,
             |_| Scan::Keep,
         ),
-        ArchiveKind::TarXz => scan_tar(
-            lzma_rust2::XzReader::new(Cursor::new(bytes), false),
-            limits,
-            |_| Scan::Keep,
-        ),
+        ArchiveKind::TarXz => scan_tar(xz_reader(bytes), limits, |_| Scan::Keep),
     }
 }
 
@@ -206,13 +202,18 @@ where
             limits,
             |name| scan_of(&mut want, name),
         ),
-        ArchiveKind::TarXz => scan_tar(
-            lzma_rust2::XzReader::new(Cursor::new(bytes), false),
-            limits,
-            |name| scan_of(&mut want, name),
-        ),
+        ArchiveKind::TarXz => scan_tar(xz_reader(bytes), limits, |name| scan_of(&mut want, name)),
     };
     members.into_iter().next()
+}
+
+/// Memory the xz decoder may use for its dictionary. All standard xz presets
+/// (up to -9, a 64 MiB dictionary) fit; a header asking for more is refused
+/// before the dictionary is allocated.
+const XZ_MEMORY_LIMIT_KIB: u32 = 128 * 1024;
+
+fn xz_reader(bytes: &[u8]) -> lzma_rust2::XzReader<Cursor<&[u8]>> {
+    lzma_rust2::XzReader::new_mem_limit(Cursor::new(bytes), false, XZ_MEMORY_LIMIT_KIB)
 }
 
 fn scan_of(want: &mut impl FnMut(&str) -> bool, name: &str) -> Scan {
@@ -261,11 +262,6 @@ impl<'a> Walk<'a> {
         self.seen += 1;
     }
 
-    fn push(&mut self, name: String, size: u64, bytes: Option<Vec<u8>>) {
-        self.account(size);
-        self.members.push(Member { name, size, bytes });
-    }
-
     fn wants_bytes(&self, size: u64) -> bool {
         size <= self.limits.max_member_bytes
     }
@@ -275,23 +271,47 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// Reads a member's bytes when it is under the member cap.
+/// Reads one member's bytes for zip and tar alike.
 ///
-/// `None` means the read failed and the walk stops. `Some(None)` means the
-/// member is listed and its bytes are not taken.
-fn take_bytes(
-    wants_bytes: bool,
-    read: impl FnOnce(&mut Vec<u8>) -> bool,
-) -> Option<Option<Vec<u8>>> {
-    if !wants_bytes {
-        return Some(None);
-    }
+/// The outer `None` means the read failed or the member would cross the total
+/// budget, and the walk stops. `Some((counted, None))` means the member is
+/// listed and its bytes are not taken.
+fn read_member(
+    walk: &Walk<'_>,
+    reader: &mut impl Read,
+    size: u64,
+) -> Option<(u64, Option<Vec<u8>>)> {
+    let limits = walk.limits;
+    let wants_bytes = walk.wants_bytes(size);
     let mut data = Vec::new();
-    if !read(&mut data) {
+    let mut read_ok = true;
+    if wants_bytes {
+        // The declared size is not trusted: read at most one byte past the
+        // member limit, so a member that decompresses to more than it declares
+        // is detected without buffering all of it.
+        let cap = limits.max_member_bytes.saturating_add(1);
+        read_ok = reader.take(cap).read_to_end(&mut data).is_ok();
+    }
+    let actual = data.len() as u64;
+    let oversized = wants_bytes && actual > limits.max_member_bytes;
+    if wants_bytes && !read_ok && !oversized {
+        // An unreadable member ends the walk; the members before it stay.
         return None;
     }
-    note_member_read();
-    Some(Some(data))
+    // Count the bytes actually read when they exceed the declared size, so a
+    // lying header cannot slip past the total budget.
+    let counted = if wants_bytes { size.max(actual) } else { size };
+    if walk.total_bytes.saturating_add(counted) > limits.max_total_bytes {
+        return None;
+    }
+    let bytes = if !wants_bytes || oversized {
+        // Listed without bytes, like a member declared above the limit.
+        None
+    } else {
+        note_member_read();
+        Some(data)
+    };
+    Some((counted, bytes))
 }
 
 fn keep_member(
@@ -299,12 +319,14 @@ fn keep_member(
     action: Scan,
     name: String,
     size: u64,
+    counted: u64,
     bytes: Option<Vec<u8>>,
 ) -> Option<Vec<Member>> {
     if matches!(action, Scan::Take) {
         return Some(vec![Member { name, size, bytes }]);
     }
-    walk.push(name, size, bytes);
+    walk.account(counted);
+    walk.members.push(Member { name, size, bytes });
     None
 }
 
@@ -337,42 +359,62 @@ fn scan_zip(
             walk.account(size);
             continue;
         }
-        let wants_bytes = walk.wants_bytes(size);
-        let mut data = Vec::new();
-        let mut read_ok = true;
-        if wants_bytes {
-            // The header-declared size is not trusted: read at most one byte
-            // past the member limit, so a member that decompresses to more
-            // than it declares is detected without buffering all of it.
-            let cap = limits.max_member_bytes.saturating_add(1);
-            read_ok = (&mut file).take(cap).read_to_end(&mut data).is_ok();
-        }
-        let actual = data.len() as u64;
-        let oversized = wants_bytes && actual > limits.max_member_bytes;
-        if wants_bytes && !read_ok && !oversized {
-            // An unreadable member ends the walk; the members before it stay.
+        let Some((counted, bytes)) = read_member(&walk, &mut file, size) else {
             break;
-        }
-        // Count the bytes actually decompressed when they exceed the declared
-        // size, so a lying header cannot slip past the total budget.
-        let counted = if wants_bytes { size.max(actual) } else { size };
-        if walk.total_bytes.saturating_add(counted) > limits.max_total_bytes {
-            break;
-        }
-        let bytes = if !wants_bytes || oversized {
-            // Listed without bytes, like a member declared above the limit.
-            None
-        } else {
-            note_member_read();
-            Some(data)
         };
-        if matches!(action, Scan::Take) {
-            return vec![Member { name, size, bytes }];
+        if let Some(done) = keep_member(&mut walk, action, name, size, counted, bytes) {
+            return done;
         }
-        walk.account(counted);
-        walk.members.push(Member { name, size, bytes });
     }
     walk.finish()
+}
+
+/// Bytes a tar stream may carry beyond the summed member bytes: headers,
+/// padding, directories, links and extension records (PAX, GNU long names and
+/// long links).
+const TAR_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Bounds every byte read from a tar stream, including the extension records
+/// the tar crate buffers before it returns an entry, and the payloads skipped
+/// between members.
+struct TarStream<R> {
+    inner: R,
+    remaining: u64,
+    exceeded: bool,
+}
+
+impl<R: Read> Read for TarStream<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let exceeded = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "tar stream exceeds its byte limit",
+            )
+        };
+        if self.exceeded {
+            return Err(exceeded());
+        }
+        if self.remaining == 0 {
+            // A stream that ends exactly at the limit is still a valid end.
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe)? {
+                0 => Ok(0),
+                _ => {
+                    self.exceeded = true;
+                    Err(exceeded())
+                }
+            };
+        }
+        let len = usize::try_from(self.remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let read = self.inner.read(&mut buf[..len])?;
+        self.remaining -= read as u64;
+        Ok(read)
+    }
 }
 
 fn scan_tar<R, F>(reader: R, limits: &ArchiveLimits, mut choose: F) -> Vec<Member>
@@ -380,7 +422,25 @@ where
     R: Read,
     F: FnMut(&str) -> Scan,
 {
-    let mut archive = tar::Archive::new(reader);
+    let stream_limit = limits.max_total_bytes.saturating_add(TAR_METADATA_BYTES);
+    scan_tar_within(reader, limits, stream_limit, &mut choose)
+}
+
+fn scan_tar_within<R, F>(
+    reader: R,
+    limits: &ArchiveLimits,
+    stream_limit: u64,
+    mut choose: F,
+) -> Vec<Member>
+where
+    R: Read,
+    F: FnMut(&str) -> Scan,
+{
+    let mut archive = tar::Archive::new(TarStream {
+        inner: reader,
+        remaining: stream_limit,
+        exceeded: false,
+    });
     let mut walk = Walk::new(limits);
     let Ok(entries) = archive.entries() else {
         return walk.finish();
@@ -393,9 +453,8 @@ where
         if !entry_type.is_file() {
             continue;
         }
-        let Ok(size) = entry.header().size() else {
-            break;
-        };
+        // The effective size: a PAX size record overrides the header's size.
+        let size = entry.size();
         let Ok(path) = entry.path() else {
             break;
         };
@@ -408,17 +467,15 @@ where
         }
         let action = choose(&name);
         if matches!(action, Scan::Pass) {
-            // The next entry skips unread payload from the header size, so
+            // The next entry skips unread payload from the effective size, so
             // this member's bytes are not copied out.
             walk.account(size);
             continue;
         }
-        let Some(bytes) = take_bytes(walk.wants_bytes(size), |data| {
-            entry.read_to_end(data).is_ok()
-        }) else {
+        let Some((counted, bytes)) = read_member(&walk, &mut entry, size) else {
             break;
         };
-        if let Some(done) = keep_member(&mut walk, action, name, size, bytes) {
+        if let Some(done) = keep_member(&mut walk, action, name, size, counted, bytes) {
             return done;
         }
     }
@@ -699,5 +756,472 @@ mod tests {
                 "declared {declared}: the lying member is not delivered by name"
             );
         }
+    }
+
+    /// Appends one raw tar entry, declaring `declared` bytes in its header
+    /// whatever the data holds.
+    fn raw_tar_entry(
+        out: &mut Vec<u8>,
+        kind: tar::EntryType,
+        name: &str,
+        declared: u64,
+        data: &[u8],
+    ) {
+        let mut header = tar::Header::new_gnu();
+        header.set_path(name).expect("tar path");
+        header.set_entry_type(kind);
+        header.set_size(declared);
+        header.set_mode(0o644);
+        header.set_cksum();
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(data);
+        let padding = (512 - data.len() % 512) % 512;
+        out.resize(out.len() + padding, 0);
+    }
+
+    fn raw_pax_size(out: &mut Vec<u8>, size: u64) {
+        let body = format!(" size={size}\n");
+        let mut len = body.len() + 1;
+        while body.len() + len.to_string().len() != len {
+            len = body.len() + len.to_string().len();
+        }
+        let record = format!("{len}{body}");
+        raw_tar_entry(
+            out,
+            tar::EntryType::XHeader,
+            "PaxHeader",
+            record.len() as u64,
+            record.as_bytes(),
+        );
+    }
+
+    /// a.log, then middle.log with the given header and optional PAX size,
+    /// then c.log.
+    fn tar_with_declared_sizes(header_size: u64, pax_size: Option<u64>, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        raw_tar_entry(&mut out, tar::EntryType::Regular, "a.log", 5, b"aaaaa");
+        if let Some(pax) = pax_size {
+            raw_pax_size(&mut out, pax);
+        }
+        raw_tar_entry(
+            &mut out,
+            tar::EntryType::Regular,
+            "middle.log",
+            header_size,
+            data,
+        );
+        raw_tar_entry(&mut out, tar::EntryType::Regular, "c.log", 5, b"ccccc");
+        out.extend_from_slice(&[0; 1024]);
+        out
+    }
+
+    fn tar_formats(bytes: &[u8]) -> Vec<(ArchiveKind, Vec<u8>)> {
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(bytes).expect("gzip write");
+        let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+        bz.write_all(bytes).expect("bzip2 write");
+        let mut xz = lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(1))
+            .expect("xz writer");
+        xz.write_all(bytes).expect("xz write");
+        vec![
+            (ArchiveKind::Tar, bytes.to_vec()),
+            (ArchiveKind::TarGzip, gz.finish().expect("gzip")),
+            (ArchiveKind::TarBzip2, bz.finish().expect("bzip2")),
+            (ArchiveKind::TarXz, xz.finish().expect("xz")),
+        ]
+    }
+
+    fn assert_within(members: &[Member], limits: &ArchiveLimits) {
+        for member in members {
+            if let Some(data) = &member.bytes {
+                assert!(
+                    data.len() as u64 <= limits.max_member_bytes,
+                    "{} is delivered with {} bytes",
+                    member.name,
+                    data.len()
+                );
+            }
+        }
+    }
+
+    // #87: the header declares a small size, the PAX record declares the real,
+    // large one. The member is listed without bytes, by listing and by name.
+    #[test]
+    fn a_tar_member_whose_pax_size_exceeds_its_small_header_is_listed_without_bytes() {
+        let big = vec![b'x'; 20_000];
+        let limits = ArchiveLimits {
+            max_member_bytes: 1_000,
+            ..ArchiveLimits::default()
+        };
+        for declared in [0, 10, 1_000] {
+            let tar = tar_with_declared_sizes(declared, Some(20_000), &big);
+            for (kind, bytes) in tar_formats(&tar) {
+                let members = open(kind, &bytes, &limits);
+                assert_eq!(
+                    listing(&members),
+                    [
+                        ("a.log", Some(&b"aaaaa"[..])),
+                        ("middle.log", None),
+                        ("c.log", Some(&b"ccccc"[..]))
+                    ],
+                    "{kind:?}, header {declared}"
+                );
+                assert_eq!(members[1].size, 20_000, "{kind:?}");
+                assert_within(&members, &limits);
+                let named = read_named_member(kind, &bytes, &limits, |name| name == "middle.log");
+                assert_eq!(
+                    named,
+                    Some(Member {
+                        name: "middle.log".to_string(),
+                        size: 20_000,
+                        bytes: None
+                    }),
+                    "{kind:?}, header {declared}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_tar_member_whose_pax_size_exceeds_the_total_budget_ends_the_walk() {
+        let data = vec![b'x'; 600];
+        let tar = tar_with_declared_sizes(1, Some(600), &data);
+        let limits = ArchiveLimits {
+            max_member_bytes: 1_000,
+            max_total_bytes: 500,
+            ..ArchiveLimits::default()
+        };
+        for (kind, bytes) in tar_formats(&tar) {
+            let members = open(kind, &bytes, &limits);
+            assert_eq!(
+                listing(&members),
+                [("a.log", Some(&b"aaaaa"[..]))],
+                "{kind:?}"
+            );
+            for name in ["middle.log", "c.log"] {
+                assert_eq!(
+                    read_named_member(kind, &bytes, &limits, |n| n == name),
+                    None,
+                    "{kind:?}, {name}"
+                );
+            }
+        }
+    }
+
+    // The PAX record overrides the header in both directions: a large header
+    // size does not hide a small member, and a small PAX size delivers only
+    // the bytes it covers.
+    #[test]
+    fn a_tar_member_follows_its_pax_size_when_the_header_overstates_or_understates() {
+        let limits = ArchiveLimits {
+            max_member_bytes: 1_000,
+            ..ArchiveLimits::default()
+        };
+        let overstated = tar_with_declared_sizes(20_000, Some(6), b"middle");
+        for (kind, bytes) in tar_formats(&overstated) {
+            let members = open(kind, &bytes, &limits);
+            assert_eq!(
+                listing(&members),
+                [
+                    ("a.log", Some(&b"aaaaa"[..])),
+                    ("middle.log", Some(&b"middle"[..])),
+                    ("c.log", Some(&b"ccccc"[..]))
+                ],
+                "{kind:?}"
+            );
+            assert_eq!(members[1].size, 6, "{kind:?}");
+            let named = read_named_member(kind, &bytes, &limits, |name| name == "middle.log");
+            assert_eq!(
+                named.and_then(|m| m.bytes).as_deref(),
+                Some(&b"middle"[..]),
+                "{kind:?}"
+            );
+        }
+
+        let big = vec![b'x'; 20_000];
+        for (header, pax) in [
+            (20_000, Some(10)),
+            (10, None),
+            (20_000, None),
+            (1_000, None),
+        ] {
+            let tar = tar_with_declared_sizes(header, pax, &big);
+            for (kind, bytes) in tar_formats(&tar) {
+                let members = open(kind, &bytes, &limits);
+                assert_eq!(
+                    members
+                        .first()
+                        .map(|m| (m.name.as_str(), m.bytes.as_deref())),
+                    Some(("a.log", Some(&b"aaaaa"[..]))),
+                    "{kind:?}, header {header}, pax {pax:?}"
+                );
+                assert_within(&members, &limits);
+                let middle = members.iter().find(|m| m.name == "middle.log");
+                let effective = pax.unwrap_or(header);
+                let expected =
+                    (effective <= limits.max_member_bytes).then(|| vec![b'x'; effective as usize]);
+                assert_eq!(
+                    middle.map(|m| m.bytes.clone()),
+                    Some(expected.clone()),
+                    "{kind:?}, header {header}, pax {pax:?}"
+                );
+                let named = read_named_member(kind, &bytes, &limits, |name| name == "middle.log");
+                assert_eq!(
+                    named.map(|m| m.bytes),
+                    Some(expected),
+                    "{kind:?}, header {header}, pax {pax:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_tar_member_whose_header_or_pax_size_runs_past_the_end_keeps_earlier_members() {
+        let limits = ArchiveLimits {
+            max_member_bytes: 1_000,
+            ..ArchiveLimits::default()
+        };
+        for (header, pax) in [(900, None), (3, Some(900)), (3, Some(50_000))] {
+            let mut tar = Vec::new();
+            raw_tar_entry(&mut tar, tar::EntryType::Regular, "a.log", 5, b"aaaaa");
+            if let Some(pax) = pax {
+                raw_pax_size(&mut tar, pax);
+            }
+            raw_tar_entry(&mut tar, tar::EntryType::Regular, "middle.log", header, b"");
+            tar.extend_from_slice(b"abc");
+            for (kind, bytes) in tar_formats(&tar) {
+                let members = open(kind, &bytes, &limits);
+                assert_eq!(
+                    members
+                        .first()
+                        .map(|m| (m.name.as_str(), m.bytes.as_deref())),
+                    Some(("a.log", Some(&b"aaaaa"[..]))),
+                    "{kind:?}, header {header}, pax {pax:?}"
+                );
+                assert_within(&members, &limits);
+            }
+        }
+    }
+
+    /// A reader that yields far more than any declared size and counts what
+    /// was taken from it.
+    struct CountingReader {
+        remaining: usize,
+        consumed: usize,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.remaining);
+            buf[..n].fill(b'x');
+            self.remaining -= n;
+            self.consumed += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn the_shared_member_read_stops_one_byte_past_the_limit() {
+        let limits = ArchiveLimits {
+            max_member_bytes: 1_000,
+            max_total_bytes: 10_000,
+            ..ArchiveLimits::default()
+        };
+        let walk = Walk::new(&limits);
+        let mut reader = CountingReader {
+            remaining: 20_000,
+            consumed: 0,
+        };
+        assert_eq!(read_member(&walk, &mut reader, 10), Some((1_001, None)));
+        assert_eq!(reader.consumed, 1_001);
+
+        let mut exact = CountingReader {
+            remaining: 1_000,
+            consumed: 0,
+        };
+        let (counted, bytes) = read_member(&walk, &mut exact, 10).expect("exact member");
+        assert_eq!(counted, 1_000);
+        assert_eq!(bytes.map(|b| b.len()), Some(1_000));
+
+        let tight = ArchiveLimits {
+            max_total_bytes: 500,
+            ..limits
+        };
+        let walk = Walk::new(&tight);
+        let mut reader = CountingReader {
+            remaining: 600,
+            consumed: 0,
+        };
+        assert_eq!(read_member(&walk, &mut reader, 10), None);
+    }
+
+    #[test]
+    fn tar_extension_records_are_bounded_by_the_whole_stream_limit() {
+        let big = vec![b'x'; 20_000];
+        let limits = ArchiveLimits {
+            max_member_bytes: 1_000,
+            max_total_bytes: 10_000,
+            ..ArchiveLimits::default()
+        };
+        for kind in [
+            tar::EntryType::GNULongName,
+            tar::EntryType::GNULongLink,
+            tar::EntryType::XHeader,
+            tar::EntryType::XGlobalHeader,
+            tar::EntryType::Directory,
+        ] {
+            let mut tar = Vec::new();
+            raw_tar_entry(&mut tar, tar::EntryType::Regular, "a.log", 5, b"aaaaa");
+            raw_tar_entry(&mut tar, kind, "extension", big.len() as u64, &big);
+            raw_tar_entry(&mut tar, tar::EntryType::Regular, "c.log", 5, b"ccccc");
+            tar.extend_from_slice(&[0; 1024]);
+            let mut reader = Cursor::new(tar.clone());
+            let members = scan_tar_within(&mut reader, &limits, 4_096, |_| Scan::Keep);
+            assert_eq!(
+                listing(&members),
+                [("a.log", Some(&b"aaaaa"[..]))],
+                "{kind:?}"
+            );
+            assert!(
+                reader.position() <= 4_097,
+                "{kind:?}: {}",
+                reader.position()
+            );
+            let named = scan_tar_within(&mut Cursor::new(tar), &limits, 4_096, |name| {
+                if name == "c.log" {
+                    Scan::Take
+                } else {
+                    Scan::Pass
+                }
+            });
+            assert!(named.is_empty(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn compressed_tar_extension_records_above_the_stream_limit_keep_earlier_members() {
+        let limits = ArchiveLimits {
+            max_member_bytes: 1_000,
+            max_total_bytes: 10_000,
+            ..ArchiveLimits::default()
+        };
+        let big = vec![b'x'; (limits.max_total_bytes + TAR_METADATA_BYTES) as usize];
+        let mut tar = Vec::new();
+        raw_tar_entry(&mut tar, tar::EntryType::Regular, "a.log", 5, b"aaaaa");
+        raw_tar_entry(
+            &mut tar,
+            tar::EntryType::GNULongName,
+            "././@LongLink",
+            big.len() as u64,
+            &big,
+        );
+        raw_tar_entry(&mut tar, tar::EntryType::Regular, "c.log", 5, b"ccccc");
+        tar.extend_from_slice(&[0; 1024]);
+        for (kind, bytes) in tar_formats(&tar) {
+            let members = open(kind, &bytes, &limits);
+            assert_eq!(
+                listing(&members),
+                [("a.log", Some(&b"aaaaa"[..]))],
+                "{kind:?}"
+            );
+            assert_eq!(
+                read_named_member(kind, &bytes, &limits, |name| name == "c.log"),
+                None,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_tar_extension_records_and_long_names_are_still_read() {
+        let long = format!("{}.log", "n".repeat(180));
+        let tar = tar_with_files(&[("a.log", b"aaaaa"), (long.as_str(), b"long")]);
+        for (kind, bytes) in tar_formats(&tar) {
+            let members = open(kind, &bytes, &ArchiveLimits::default());
+            assert_eq!(
+                listing(&members),
+                [
+                    ("a.log", Some(&b"aaaaa"[..])),
+                    (long.as_str(), Some(&b"long"[..]))
+                ],
+                "{kind:?}"
+            );
+        }
+
+        let mut exact = TarStream {
+            inner: Cursor::new(vec![1u8, 2, 3]),
+            remaining: 3,
+            exceeded: false,
+        };
+        let mut data = Vec::new();
+        exact
+            .read_to_end(&mut data)
+            .expect("a stream ending at the limit");
+        assert_eq!(data, [1, 2, 3]);
+    }
+
+    #[test]
+    fn an_xz_archive_asking_for_an_excessive_dictionary_is_not_opened() {
+        use std::io::Write;
+        let tar = tar_with_files(&[("a.log", b"aaaaa")]);
+        let encode = |dict_size: u32| {
+            let mut options = lzma_rust2::XzOptions::with_preset(1);
+            options.lzma_options.dict_size = dict_size;
+            let mut xz = lzma_rust2::XzWriter::new(Vec::new(), options).expect("xz writer");
+            xz.write_all(&tar).expect("xz write");
+            xz.finish().expect("xz")
+        };
+        let normal = encode(1 << 20);
+        assert_eq!(
+            listing(&open(
+                ArchiveKind::TarXz,
+                &normal,
+                &ArchiveLimits::default()
+            )),
+            [("a.log", Some(&b"aaaaa"[..]))]
+        );
+
+        // Rewrite the dictionary property of the LZMA2 filter to 256 MiB and
+        // repair the block header's CRC32.
+        let mut excessive = normal;
+        let header_len = (usize::from(excessive[12]) + 1) * 4;
+        let crc_at = 12 + header_len - 4;
+        let filter = (14..crc_at - 2)
+            .find(|&i| excessive[i] == 0x21 && excessive[i + 1] == 1)
+            .expect("LZMA2 filter");
+        excessive[filter + 2] = 32;
+        let mut crc = u32::MAX;
+        for &byte in &excessive[12..crc_at] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        excessive[crc_at..crc_at + 4].copy_from_slice(&(!crc).to_le_bytes());
+
+        let mut decoder = xz_reader(&excessive);
+        let mut data = Vec::new();
+        let error = decoder
+            .read_to_end(&mut data)
+            .expect_err("dictionary limit");
+        assert!(
+            error.to_string().contains("mem_limit"),
+            "unexpected error: {error}"
+        );
+        assert!(open(ArchiveKind::TarXz, &excessive, &ArchiveLimits::default()).is_empty());
+        assert_eq!(
+            read_named_member(
+                ArchiveKind::TarXz,
+                &excessive,
+                &ArchiveLimits::default(),
+                |name| name == "a.log"
+            ),
+            None
+        );
     }
 }
