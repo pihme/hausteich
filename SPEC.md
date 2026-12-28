@@ -118,7 +118,7 @@ Hausteich never opens a connection, not to a source and not to a Rinnsal. A Rinn
 
 Every Rinnsal is a long-running process. It compares each of its sources with the pond's list (3.4), delivers what is new or changed and removes what is gone, and stays connected to hand out originals (3.5): the raw message, the file, the archived document. It holds the credentials for its sources; Hausteich never does. A Rinnsal is expected to be online while its process runs. It is offline when its process stops, its computer is off or it cannot reach Hausteich, for example on a laptop that is switched off; then only the stored text is available.
 
-Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts: they record what the first implementation must leave room for, without fixing every detail.
+Section 4.1 is the first cut and is detailed, and so are the Docling conversion process (4.4) and pictures (4.5). Sections 4.2 and 4.3 are later cuts: they record what the first implementation must leave room for, without fixing every detail.
 
 ### 4.1 IMAP
 
@@ -167,7 +167,7 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 - Item id: the archive's document id. Version: the document's modification time.
 - Text: the text the archive already extracted. Title: the document title, author: the correspondent, date: the document date, tags: the archive's tags, locator: the document's address in the archive.
 
-### 4.4 Docling conversion process (later cut, outline)
+### 4.4 Docling conversion process
 
 - **Docling conversion is a separate process**, not part of a Rinnsal or Hausteich: it runs on the home server, takes a document and returns a Docling document. It is pinned to docling-serve v1.43.0, the CPU image. The search core accepts any `DoclingDocument`, records its schema version, and warns on an unknown version.
 - The Rinnsal submits one file to `POST /v1/convert/file/async` and polls until the task finishes. The home server sets `DOCLING_SERVE_API_KEY`. The Rinnsal sends it as `X-Api-Key`, keeps it with its source credentials, and never logs it. Hausteich never sees it. Remote services stay disabled, and callbacks stay disabled.
@@ -182,7 +182,7 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 - A call that does not finish within its budget, a process that is not reachable, or a process that returns an error, leaves the part in the list. It is tried again the next time the message body is read and the part has no item yet (4.1).
 - The archive's documents do not need it: paperless-ngx has their text already.
 
-### 4.5 Pictures (later cut, outline)
+### 4.5 Pictures
 
 - **No picture data in the pond.** A Docling document can carry its pictures as embedded data. A Rinnsal removes them before it delivers the document. The Docling conversion process may also drop pictures it finds in a PDF. The pond holds text only.
 - **OCR is a separate process**, not part of a Rinnsal or Hausteich. A Rinnsal sends pictures to it and receives the recognised text. The Docling conversion process uses it for scanned pages and pictures inside documents. The first implementation uses the same docling-serve call as 4.4, with `to_formats=text` and the same OCR settings. The 15-word count is on `text_content`. That Docling document is not stored. The budget for one picture is the one-page budget.
