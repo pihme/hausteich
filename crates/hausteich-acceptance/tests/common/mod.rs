@@ -1,3 +1,12 @@
+//! The acceptance suite's harness.
+//!
+//! The server harness here is a copy of
+//! `crates/hausteich-rinnsal-folder/tests/common/mod.rs` and
+//! `crates/hausteich-rinnsal-paperless/tests/common/mod.rs`. It stays a test
+//! file here because a library copy would put `hausteich-server` into
+//! `hausteich-acceptance`'s dependencies, which this crate's own library build
+//! keeps out.
+
 #![allow(dead_code)]
 
 use std::time::Duration;

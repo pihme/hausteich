@@ -20,5 +20,6 @@ tokio-rustls.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
+hausteich-acceptance = { path = "../hausteich-acceptance" }
 hausteich-server = { path = "../hausteich-server" }
 tempfile = "3"

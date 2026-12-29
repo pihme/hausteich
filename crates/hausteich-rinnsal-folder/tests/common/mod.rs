@@ -1,5 +1,10 @@
 //! A synthetic folder tree and a synthetic home directory for the folder
 //! Rinnsal tests. Nothing here touches a real account or the network.
+//!
+//! `TestHausteich` below is a copy of the one in
+//! `crates/hausteich-acceptance/tests/common/mod.rs` and
+//! `crates/hausteich-rinnsal-paperless/tests/common/mod.rs`: sharing it would
+//! need `hausteich-server` as a dependency of `hausteich-acceptance`.
 
 #![allow(dead_code)]
 
