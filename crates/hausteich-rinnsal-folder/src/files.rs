@@ -5,7 +5,7 @@
 //! served as are read through the walked path, so a symlink is followed there
 //! too, and never through the locator, which is a name.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// Errors of the root check.
 #[derive(Debug, thiserror::Error)]
@@ -94,14 +94,6 @@ pub fn components_of(id: &str) -> Option<Vec<String>> {
     Some(components)
 }
 
-/// Whether a path's last component is a plain file name this walk may serve.
-pub fn is_plain_name(name: &str) -> bool {
-    Path::new(name)
-        .components()
-        .all(|component| matches!(component, Component::Normal(_)))
-        && !name.is_empty()
-}
-
 /// Whether a component's name starts with `.`, which skips it and everything
 /// under it (REQ-42).
 pub fn is_dot_name(name: &str) -> bool {
@@ -156,8 +148,5 @@ mod tests {
         assert_eq!(components_of("../escape.txt"), None);
         assert_eq!(components_of("a//b"), None);
         assert_eq!(components_of("a/./b"), None);
-        assert!(is_plain_name("notes.txt"));
-        assert!(!is_plain_name(""));
-        assert!(!is_plain_name("a/b"));
     }
 }
