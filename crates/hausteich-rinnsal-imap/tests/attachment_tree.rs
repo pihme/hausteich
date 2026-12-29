@@ -5,11 +5,11 @@ use std::io::Write;
 
 use common::{MockImapServer, MockMailbox, MockMessage, TestHausteich};
 use hausteich_client::ItemSummary;
-use hausteich_rinnsal_imap::attachment::attachment_id;
-use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
 use hausteich_rinnsal::conversion::{
     ConversionFuture, ConversionKind, ConversionRequest, ConvertedPart, Converter, NotConfigured,
 };
+use hausteich_rinnsal_imap::attachment::attachment_id;
+use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
 use hausteich_rinnsal_imap::rinnsal::Rinnsal;
 use hausteich_rinnsal_imap::state::{RinnsalState, StoredSource};
 use serde_json::{json, Value};

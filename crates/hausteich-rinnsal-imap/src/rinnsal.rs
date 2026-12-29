@@ -468,7 +468,8 @@ impl Rinnsal {
 
     async fn fetch_source_loop(&self, source: StoredSource) -> Result<(), RinnsalError> {
         if let Some(counts) = self.archive_counts.clone() {
-            return hausteich_rinnsal::archive::counting_scope(counts, self.drive_fetches(source)).await;
+            return hausteich_rinnsal::archive::counting_scope(counts, self.drive_fetches(source))
+                .await;
         }
         self.drive_fetches(source).await
     }
@@ -1572,8 +1573,10 @@ mod tests {
     use super::*;
     use crate::attachment::{PlannedContent, PlannedItem};
     use crate::config::{MailboxConfig, RinnsalConfig};
-    use hausteich_rinnsal::conversion::{ConversionFuture, ConversionKind, ConversionRequest, Converter};
     use crate::state::StoredSource;
+    use hausteich_rinnsal::conversion::{
+        ConversionFuture, ConversionKind, ConversionRequest, Converter,
+    };
 
     /// Counts conversion calls and returns nothing, so a delivery never puts.
     struct CountingNone {
@@ -1613,13 +1616,14 @@ mod tests {
     // so two parts never overlap on the wire.
     #[test]
     fn every_clone_and_the_fetch_task_share_one_conversion_queue() {
-        let converter: Arc<dyn Converter> = Arc::new(DoclingConverter::new(&hausteich_rinnsal::DoclingConfig {
-            url: "http://docling.example.test:5001".to_string(),
-            api_key: "synthetic-docling-key".to_string(),
-        })
-        .expect("converter"));
-        let rinnsal =
-            Rinnsal::with_converter(config(), Arc::clone(&converter)).expect("rinnsal");
+        let converter: Arc<dyn Converter> = Arc::new(
+            DoclingConverter::new(&hausteich_rinnsal::DoclingConfig {
+                url: "http://docling.example.test:5001".to_string(),
+                api_key: "synthetic-docling-key".to_string(),
+            })
+            .expect("converter"),
+        );
+        let rinnsal = Rinnsal::with_converter(config(), Arc::clone(&converter)).expect("rinnsal");
         let sync = rinnsal.conversion_queue();
         assert!(
             Arc::ptr_eq(&sync, &converter),

@@ -14,7 +14,8 @@ use hausteich_rinnsal::docling::DoclingConverter;
 use hausteich_rinnsal::DoclingConfig;
 
 const KEY: &str = "synthetic-docling-key";
-const FIFTEEN_WORDS: &str = "eins zwei drei vier fünf sechs sieben acht neun zehn elf zwölf dreizehn vierzehn fünfzehn";
+const FIFTEEN_WORDS: &str =
+    "eins zwei drei vier fünf sechs sieben acht neun zehn elf zwölf dreizehn vierzehn fünfzehn";
 
 /// How many conversions the stand-in has opened and not yet finished, and
 /// whether two of them were ever open at the same time.

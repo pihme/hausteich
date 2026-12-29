@@ -26,10 +26,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use crate::DoclingConfig;
 use crate::conversion::{
     ConversionFuture, ConversionKind, ConversionRequest, ConvertedPart, Converter,
 };
+use crate::DoclingConfig;
 
 /// The format a converted document is delivered as.
 pub const DOCLING_FORMAT: &str = "application/vnd.docling.document+json";
