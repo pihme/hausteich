@@ -8,15 +8,14 @@
 mod common;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use common::{MockDocument, MockPaperless, TestHausteich, TOKEN};
-use hausteich_client::{ClientError, ItemSummary, ProposedSource};
+use hausteich_client::{ItemSummary, ProposedSource};
 use hausteich_rinnsal_paperless::config::{PaperlessConfig, RinnsalConfig};
 use hausteich_rinnsal_paperless::hausteich_rinnsal::hash::sha256_hex;
 use hausteich_rinnsal_paperless::rinnsal::{
-    PondListing, RegistrationDecision, Rinnsal, RinnsalError, SyncReport,
+    RegistrationDecision, Rinnsal, RinnsalError, SyncReport,
 };
 use hausteich_rinnsal_paperless::state::{RinnsalState, StoredSource};
 use serde_json::{json, Value};
@@ -341,13 +340,9 @@ async fn tc_120_the_hash_falls_back_to_the_upload_and_is_not_written_back() {
 // source it serves.
 //
 // This is the test the #91 merger found missing: before, the listing's `401`
-// and `403` were mapped but nothing failed if the mapping was removed.
-//
-// Hausteich's item list answers every token today, even none (see the ticket
-// report), so the refusal is supplied through the sync's listing seam with the
-// body Hausteich writes for a refused token, and the rest of the sync runs for
-// real: the store is the real server, and the archive is a stand-in it must not
-// reach.
+// and `403` were mapped but nothing failed if the mapping was removed. The
+// refusal is Hausteich's own: the store is the real server, the listing is the
+// real list route, and the archive is a stand-in it must not reach.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_listing_token_refusal_names_the_source() {
     let ts = TestHausteich::start().await;
@@ -355,46 +350,12 @@ async fn the_listing_token_refusal_names_the_source() {
     let other = approve_one(&ts, "paperless-other").await;
     assert_ne!(source.id, other.id);
 
-    // Hausteich's own wording for a refused token, taken from a route that
-    // refuses one: the registration poll with no secret.
-    let refused = ts
-        .client
-        .get("/v1/registrations/no-such-registration")
-        .await
-        .expect("registration poll");
-    assert_eq!(refused.status, 401);
-    let refused_body = refused.text();
-    assert!(refused_body.contains("invalid registration secret"));
-
-    // And Hausteich's own refusal for another source's token, from the fetch
-    // long-poll, which authorizes before it waits.
-    let foreign = ts
-        .client
-        .long_poll_fetch(&source.id, &other.token)
-        .await
-        .expect_err("another source's token is refused");
-    assert_eq!(
-        foreign.to_string(),
-        format!(
-            "unexpected HTTP status 403: {}",
-            r#"{"error":"source token does not belong to this source"}"#
-        )
-    );
-    let foreign_body = r#"{"error":"source token does not belong to this source"}"#.to_string();
-
-    for (label, token, status, body) in [
+    for (label, token) in [
         (
             "a token Hausteich does not know",
-            "synthetic-token-never-issued".to_string(),
-            401u16,
-            refused_body.clone(),
+            "synthetic-token-never-issued",
         ),
-        (
-            "another source's token",
-            other.token.clone(),
-            403,
-            foreign_body.clone(),
-        ),
+        ("another source's token", other.token.as_str()),
     ] {
         let paperless = MockPaperless::start(vec![MockDocument::new(1, "A", b"a".to_vec())]).await;
         let config = config(&ts, &paperless);
@@ -405,26 +366,10 @@ async fn the_listing_token_refusal_names_the_source() {
                 id: source.id.clone(),
                 name: source.name.clone(),
                 kind: source.kind.clone(),
-                token: token.clone(),
+                token: token.to_string(),
             },
         );
-        let answer = body.clone();
-        let asked_source: Arc<std::sync::Mutex<Option<String>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let recorded = Arc::clone(&asked_source);
-        let listing: PondListing = Arc::new(move |_client, asked, _token| {
-            *recorded.lock().expect("record lock") = Some(asked);
-            let answer = answer.clone();
-            Box::pin(async move {
-                Err(ClientError::UnexpectedStatus {
-                    status,
-                    body: answer,
-                })
-            })
-        });
-        let rinnsal = Rinnsal::new(config.clone())
-            .expect("rinnsal")
-            .with_pond_listing(listing);
+        let rinnsal = Rinnsal::new(config.clone()).expect("rinnsal");
         let error = rinnsal
             .sync_once(&state)
             .await
@@ -433,13 +378,16 @@ async fn the_listing_token_refusal_names_the_source() {
             RinnsalError::SourceTokenRejected {
                 source_name,
                 source_id,
-                status: rejected,
-                body: raised_body,
+                status,
+                body,
             } => {
                 assert_eq!(source_name, "paperless");
                 assert_eq!(source_id, &source.id);
-                assert_eq!(*rejected, status);
-                assert_eq!(raised_body, &body);
+                assert_eq!(*status, expected_status(token, &source.token, &other.token));
+                assert!(
+                    !body.is_empty(),
+                    "the refusal carries Hausteich's body: {body}"
+                );
             }
             other => {
                 panic!("{label} must be the source's refusal, not a bare client error: {other:?}")
@@ -451,27 +399,32 @@ async fn the_listing_token_refusal_names_the_source() {
             "the message names the source: {message}"
         );
         assert!(
-            message.contains(&format!("rejected its token with HTTP {status}")),
+            message.contains("rejected its token with HTTP"),
             "the message reports the refusal: {message}"
         );
         assert!(
-            !message.contains(&token),
+            !message.contains(token),
             "the token is not echoed: {message}"
         );
-        assert!(!matches!(error, RinnsalError::ListingClient { .. }));
-        assert!(!matches!(error, RinnsalError::ListingRejected { .. }));
-        // The listing was the first call, for this source, and the sync ended
-        // there: the archive was not read.
-        assert_eq!(
-            asked_source.lock().expect("record lock").as_deref(),
-            Some(source.id.as_str()),
-            "the listing is the first call, for this source"
-        );
+        // The listing was the first call and the sync ended there: the archive
+        // was not read.
         assert!(
             paperless.requests().is_empty(),
             "the archive is not read once the listing is refused: {:?}",
             paperless.requests()
         );
+    }
+}
+
+/// The status Hausteich answers a listing with `token` for `own`: `401` for a
+/// token it does not know, `403` for another source's.
+fn expected_status(token: &str, own: &str, other: &str) -> u16 {
+    if token == own {
+        200
+    } else if token == other {
+        403
+    } else {
+        401
     }
 }
 

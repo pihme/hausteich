@@ -798,7 +798,9 @@ impl Rinnsal {
         }
     }
 
-    /// Lists a source's items from the pond and returns them by id.
+    /// Lists a source's items from the pond and returns them by id. Every page
+    /// carries the source's token, so a revoked token fails the sync here,
+    /// naming the source, rather than reconciling against an empty page.
     ///
     /// A refused token is raised here first on every sync, so it names the
     /// source rather than surfacing as a bare client error.
@@ -806,35 +808,31 @@ impl Rinnsal {
         &self,
         stored: &StoredSource,
     ) -> Result<BTreeMap<String, ItemSummary>, RinnsalError> {
-        let items =
-            self.client
-                .list_all_items(&stored.id)
-                .await
-                .map_err(|source| match source {
-                    ClientError::UnexpectedStatus { status, body }
-                        if matches!(status, 401 | 403) =>
-                    {
-                        RinnsalError::SourceTokenRejected {
-                            source_name: stored.name.clone(),
-                            source_id: stored.id.clone(),
-                            status,
-                            body,
-                        }
-                    }
-                    ClientError::UnexpectedStatus { status, body } => {
-                        RinnsalError::ListingRejected {
-                            source_name: stored.name.clone(),
-                            source_id: stored.id.clone(),
-                            status,
-                            body,
-                        }
-                    }
-                    other => RinnsalError::ListingClient {
+        let items = self
+            .client
+            .list_items_with_token(&stored.id, &stored.token)
+            .await
+            .map_err(|source| match source {
+                ClientError::UnexpectedStatus { status, body } if matches!(status, 401 | 403) => {
+                    RinnsalError::SourceTokenRejected {
                         source_name: stored.name.clone(),
                         source_id: stored.id.clone(),
-                        source: Box::new(other),
-                    },
-                })?;
+                        status,
+                        body,
+                    }
+                }
+                ClientError::UnexpectedStatus { status, body } => RinnsalError::ListingRejected {
+                    source_name: stored.name.clone(),
+                    source_id: stored.id.clone(),
+                    status,
+                    body,
+                },
+                other => RinnsalError::ListingClient {
+                    source_name: stored.name.clone(),
+                    source_id: stored.id.clone(),
+                    source: Box::new(other),
+                },
+            })?;
         Ok(items
             .into_iter()
             .map(|item| (item.id.clone(), item))

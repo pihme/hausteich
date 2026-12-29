@@ -318,6 +318,15 @@ impl PinnedClient {
         self.send("GET", path, None, None, None).await
     }
 
+    /// A `GET` that carries a bearer token when one is given.
+    pub async fn get_with_token(
+        &self,
+        path: &str,
+        token: Option<&str>,
+    ) -> Result<ClientResponse, ClientError> {
+        self.send("GET", path, token, None, None).await
+    }
+
     pub async fn post_json<T: Serialize>(
         &self,
         path: &str,
@@ -416,11 +425,22 @@ impl PinnedClient {
     }
 
     /// Lists one page of a source's items in id order, starting after `after`.
+    /// No token is sent, so the list is the open home-network read.
     pub async fn list_items(
         &self,
         source_id: &str,
         after: Option<&str>,
         limit: usize,
+    ) -> Result<Vec<ItemSummary>, ClientError> {
+        self.list_items_page(source_id, after, limit, None).await
+    }
+
+    async fn list_items_page(
+        &self,
+        source_id: &str,
+        after: Option<&str>,
+        limit: usize,
+        token: Option<&str>,
     ) -> Result<Vec<ItemSummary>, ClientError> {
         let mut path = format!(
             "/v1/sources/{}/items?limit={limit}",
@@ -430,7 +450,7 @@ impl PinnedClient {
             path.push_str("&after=");
             path.push_str(&encode_path_segment(after));
         }
-        let response = self.send("GET", &path, None, None, None).await?;
+        let response = self.send("GET", &path, token, None, None).await?;
         if response.status != 200 {
             return Err(ClientError::UnexpectedStatus {
                 status: response.status,
@@ -467,27 +487,14 @@ impl PinnedClient {
         let mut items = Vec::new();
         let mut after: Option<String> = None;
         loop {
-            let mut path = format!(
-                "/v1/sources/{}/items?limit={PAGE_LIMIT}",
-                encode_path_segment(source_id)
-            );
-            if let Some(after) = after.as_deref() {
-                path.push_str("&after=");
-                path.push_str(&encode_path_segment(after));
-            }
-            let response = self.send("GET", &path, token, None, None).await?;
-            if response.status != 200 {
-                return Err(ClientError::UnexpectedStatus {
-                    status: response.status,
-                    body: response.text(),
-                });
-            }
-            let page: ItemListResponse = response.json()?;
-            let page_len = page.items.len();
-            if let Some(last) = page.items.last() {
+            let page = self
+                .list_items_page(source_id, after.as_deref(), PAGE_LIMIT, token)
+                .await?;
+            let page_len = page.len();
+            if let Some(last) = page.last() {
                 after = Some(last.id.clone());
             }
-            items.extend(page.items);
+            items.extend(page);
             if page_len < PAGE_LIMIT {
                 break;
             }

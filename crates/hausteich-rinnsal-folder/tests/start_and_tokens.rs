@@ -222,6 +222,11 @@ async fn tc_9_a_revoked_token_names_the_source_on_the_listing_path() {
         "never echoes the token: {message}"
     );
     assert_eq!(answering.requests(), 1, "the listing is the first call");
+    assert!(
+        answering.saw_token(REVOKED_TOKEN),
+        "the listing presents the source's token: the server saw {:?}",
+        answering.tokens()
+    );
 }
 
 // TC-9: a token refused on a mutation names the source and never echoes the
@@ -327,6 +332,8 @@ struct AnsweringServer {
     addr: std::net::SocketAddr,
     fingerprint: String,
     requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The `Authorization` header of each request, empty when none was sent.
+    tokens: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -357,6 +364,8 @@ impl AnsweringServer {
         let addr = listener.local_addr().expect("answering addr");
         let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&requests);
+        let tokens = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&tokens);
         let body = body.as_bytes().to_vec();
         let handle = tokio::spawn(async move {
             loop {
@@ -366,14 +375,22 @@ impl AnsweringServer {
                 let acceptor = acceptor.clone();
                 let body = body.clone();
                 let counter = Arc::clone(&counter);
+                let seen = Arc::clone(&seen);
                 tokio::spawn(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     let Ok(mut stream) = acceptor.accept(stream).await else {
                         return;
                     };
                     let mut buffer = [0u8; 4096];
-                    let _ = stream.read(&mut buffer).await;
+                    let read = stream.read(&mut buffer).await.unwrap_or(0);
                     counter.fetch_add(1, Ordering::SeqCst);
+                    seen.lock().expect("seen").push(
+                        String::from_utf8_lossy(&buffer[..read])
+                            .lines()
+                            .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+                            .map(|line| line.to_string())
+                            .unwrap_or_default(),
+                    );
                     let head = format!(
                         "HTTP/1.1 {status} Answer\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
@@ -388,6 +405,7 @@ impl AnsweringServer {
             addr,
             fingerprint,
             requests,
+            tokens,
             handle,
         }
     }
@@ -402,6 +420,14 @@ impl AnsweringServer {
 
     fn requests(&self) -> usize {
         self.requests.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn tokens(&self) -> Vec<String> {
+        self.tokens.lock().expect("seen").clone()
+    }
+
+    fn saw_token(&self, token: &str) -> bool {
+        self.tokens().iter().any(|header| header.contains(token))
     }
 }
 
