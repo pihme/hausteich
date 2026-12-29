@@ -1019,6 +1019,15 @@ mod tests {
         assert_eq!(
             response
                 .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json"),
+            "a busy database answers 503 with a JSON body (REQ-121), \
+             not the empty 503 of a source with no waiter"
+        );
+        assert_eq!(
+            response
+                .headers()
                 .get(header::RETRY_AFTER)
                 .and_then(|value| value.to_str().ok()),
             Some("1")
