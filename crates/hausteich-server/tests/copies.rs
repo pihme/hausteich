@@ -209,14 +209,16 @@ async fn tc_122_copies_lists_items_with_the_same_content_hash_across_sources() {
 
     // Open: a GET with no token at all.
     let answer = copies(&ts, &mailbox.id, "msg-1").await;
+    let mut expected = vec![
+        (files.id.clone(), "offer.txt".to_string()),
+        (documents.id.clone(), "4217".to_string()),
+        (mailbox.id.clone(), "msg-1".to_string()),
+        (mailbox.id.clone(), "msg-1/2".to_string()),
+    ];
+    expected.sort();
     assert_eq!(
         entries(&answer),
-        vec![
-            (files.id.clone(), "offer.txt".to_string()),
-            (documents.id.clone(), "4217".to_string()),
-            (mailbox.id.clone(), "msg-1".to_string()),
-            (mailbox.id.clone(), "msg-1/2".to_string()),
-        ],
+        expected,
         "every source with the same hash comes back, including the queried item"
     );
 

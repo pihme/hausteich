@@ -396,6 +396,18 @@ pub struct ItemSummary {
     pub fields: Map<String, Value>,
 }
 
+/// One entry of the copies read: another item carrying the same original
+/// bytes. It is a reference, not the item, so it carries no text and no hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemCopy {
+    pub source: String,
+    pub kind: String,
+    pub id: String,
+    pub title: Option<String>,
+    pub locator: Option<String>,
+    pub parent: Option<String>,
+}
+
 /// One passage of a grouped search hit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchPassage {
@@ -1234,6 +1246,53 @@ impl Storage {
         })
     }
 
+    /// Lists the items that carry the same `content_hash` as one item, across
+    /// every source, the queried item among them. An item without a hash has
+    /// no copies, so it answers with itself alone. The list is computed for the
+    /// request from the stored items; nothing is written (REQ-122).
+    pub fn item_copies(
+        &self,
+        source_id: &str,
+        external_id: &str,
+    ) -> Result<Vec<ItemCopy>, StorageError> {
+        self.with_read(|conn| {
+            let item = load_item(conn, source_id, external_id)?.ok_or(StorageError::ItemNotFound)?;
+            match item.content_hash.as_deref() {
+                Some(hash) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT s.id, s.kind, i.external_id, i.title, i.locator, i.parent
+                         FROM items i
+                         JOIN sources s ON s.id = i.source_id
+                         WHERE i.content_hash = ?1
+                         ORDER BY s.id COLLATE BINARY, i.external_id COLLATE BINARY",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![hash], |row| {
+                            Ok(ItemCopy {
+                                source: row.get(0)?,
+                                kind: row.get(1)?,
+                                id: row.get(2)?,
+                                title: row.get(3)?,
+                                locator: row.get(4)?,
+                                parent: row.get(5)?,
+                            })
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(rows)
+                }
+                // No stored hash is not "same hash null": only the item itself.
+                None => Ok(vec![ItemCopy {
+                    source: item.source_id,
+                    kind: source_kind(conn, source_id)?,
+                    id: item.external_id,
+                    title: item.title,
+                    locator: item.locator,
+                    parent: item.parent,
+                }]),
+            }
+        })
+    }
+
     /// Removes one item and all descendants that name it as `parent`, together
     /// with their indexed chunks, in one host transaction. An unknown id is a
     /// no-op.
@@ -1692,6 +1751,18 @@ fn load_item(
     Ok(conn
         .query_row(&sql, params![source_id, external_id], row_to_item)
         .optional()?)
+}
+
+/// The kind of one registered source: `mail`, `file` or `document`.
+fn source_kind(conn: &Connection, source_id: &str) -> Result<String, StorageError> {
+    Ok(conn
+        .query_row(
+            "SELECT kind FROM sources WHERE id = ?1",
+            params![source_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(StorageError::SourceNotFound)?)
 }
 
 fn load_item_doc_id(
