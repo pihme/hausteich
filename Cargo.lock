@@ -940,6 +940,7 @@ dependencies = [
 name = "hausteich-rinnsal-paperless"
 version = "0.1.0"
 dependencies = [
+ "hausteich-acceptance",
  "hausteich-client",
  "hausteich-rinnsal",
  "hausteich-server",
