@@ -23,10 +23,11 @@ pub struct FolderDeliverer {
 
 impl FolderDeliverer {
     /// The deliverer for one approved source. A source whose root left the
-    /// config has no walk: its fetches answer gone.
+    /// config keeps its walk from the path the state holds (REQ-124), so it
+    /// stays served until the owner revokes it.
     pub(crate) fn new(rinnsal: Rinnsal, source: StoredSource) -> Result<Self, RinnsalError> {
         let root = rinnsal
-            .root_of(&source)
+            .root_of_or_stored(&source)
             .ok_or_else(|| RinnsalError::MissingSource {
                 root: source.root.clone(),
                 state_file: rinnsal.config().state_file.clone(),

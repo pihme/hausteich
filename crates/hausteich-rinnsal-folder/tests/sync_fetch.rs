@@ -133,6 +133,7 @@ async fn approved_source(ts: &TestHausteich) -> StoredSource {
     let source = sources.into_iter().next().expect("one source");
     StoredSource {
         root: "docs".to_string(),
+        root_path: String::new(),
         id: source.id,
         name: source.name,
         kind: source.kind,
@@ -248,6 +249,11 @@ async fn tc_41_tc_43_a_root_is_a_source_and_a_file_is_an_item() {
     };
     assert_eq!(state.sources.len(), 1);
     assert_eq!(state.sources[0].root, "docs");
+    assert_eq!(
+        state.sources[0].root_path,
+        fixture.root().to_string_lossy(),
+        "the approved source keeps the root's path, which a removed root needs"
+    );
     assert_eq!(state.sources[0].kind, "file");
     assert_eq!(state.sources[0].name, "laptop docs");
     let source = state.sources[0].clone();
@@ -358,6 +364,36 @@ fn tc_41_a_refused_root_keeps_the_process_from_starting() {
 
     // A directory outside the home directory is a root: home may be anywhere.
     Rinnsal::new(ts_config(fixture.root())).expect("a root outside home starts");
+}
+
+// TC-124: a source whose root left the config is still served, so its fetches
+// do not stop the process; the sync deletes what the rules no longer deliver.
+#[tokio::test]
+async fn tc_124_a_removed_root_is_still_served() {
+    let ts = TestHausteich::start().await;
+    let fixture = common::Fixture::new();
+    fixture.write("note.txt", "of the removed root");
+    let source = approved_source(&ts).await;
+    let mut source = source;
+    source.root_path = fixture.root().to_string_lossy().into_owned();
+    let state = state_for(source.clone());
+    let mut other = common::Fixture::new();
+    other.write("kept.txt", "of the root still configured");
+    let mut narrowed = config(&ts, ts.dir.path().join("s.json"), &other);
+    narrowed.blacklist = Vec::new();
+    narrowed.skip_names = Vec::new();
+    let rinnsal = Rinnsal::new(narrowed).expect("rinnsal");
+    rinnsal.sync_once(&state).await.expect("the sync walk");
+    assert_eq!(pond(&ts, &source.id).await.len(), 1, "the walk delivers");
+
+    let service = tokio::spawn({
+        let rinnsal = rinnsal.clone();
+        let state = state.clone();
+        async move { rinnsal.serve_fetches(&state).await }
+    });
+    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    service.abort();
+    let _ = service.await;
 }
 
 // TC-43: a later sync reads the file only when the size or the modification

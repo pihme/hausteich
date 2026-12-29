@@ -71,14 +71,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn print_sync_report(report: &SyncReport) {
     for root in &report.roots {
         println!(
-            "Synced {} file(s) for root {:?} to source {} ({} delivered, {} patched, {} deleted, {} unchanged).",
+            "Synced {} file(s) for root {:?} to source {} ({} delivered, {} patched, {} deleted, {} unchanged, {} unstored).",
             root.files,
             root.root,
             root.source_id,
             root.delivered,
             root.patched,
             root.deleted,
-            root.unchanged
+            root.unchanged,
+            root.unstored
         );
     }
 }
