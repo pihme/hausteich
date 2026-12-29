@@ -917,6 +917,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "hausteich-rinnsal-paperless"
+version = "0.1.0"
+dependencies = [
+ "hausteich-client",
+ "hausteich-rinnsal",
+ "hausteich-server",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
+]
+
+[[package]]
 name = "hausteich-server"
 version = "0.1.0"
 dependencies = [

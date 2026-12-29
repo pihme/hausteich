@@ -443,18 +443,51 @@ impl PinnedClient {
 
     /// Lists all of a source's items by paging through the item list.
     pub async fn list_all_items(&self, source_id: &str) -> Result<Vec<ItemSummary>, ClientError> {
+        self.list_items_paged(source_id, None).await
+    }
+
+    /// Lists all of a source's items, seen as that source: every page carries
+    /// the source's token. Hausteich refuses a token it does not know, or one of
+    /// another source, with `401` or `403`, and a source's Rinnsal reports that
+    /// as the source's own refusal.
+    pub async fn list_items_with_token(
+        &self,
+        source_id: &str,
+        token: &str,
+    ) -> Result<Vec<ItemSummary>, ClientError> {
+        self.list_items_paged(source_id, Some(token)).await
+    }
+
+    async fn list_items_paged(
+        &self,
+        source_id: &str,
+        token: Option<&str>,
+    ) -> Result<Vec<ItemSummary>, ClientError> {
         const PAGE_LIMIT: usize = 100;
         let mut items = Vec::new();
         let mut after: Option<String> = None;
         loop {
-            let page = self
-                .list_items(source_id, after.as_deref(), PAGE_LIMIT)
-                .await?;
-            let page_len = page.len();
-            if let Some(last) = page.last() {
+            let mut path = format!(
+                "/v1/sources/{}/items?limit={PAGE_LIMIT}",
+                encode_path_segment(source_id)
+            );
+            if let Some(after) = after.as_deref() {
+                path.push_str("&after=");
+                path.push_str(&encode_path_segment(after));
+            }
+            let response = self.send("GET", &path, token, None, None).await?;
+            if response.status != 200 {
+                return Err(ClientError::UnexpectedStatus {
+                    status: response.status,
+                    body: response.text(),
+                });
+            }
+            let page: ItemListResponse = response.json()?;
+            let page_len = page.items.len();
+            if let Some(last) = page.items.last() {
                 after = Some(last.id.clone());
             }
-            items.extend(page);
+            items.extend(page.items);
             if page_len < PAGE_LIMIT {
                 break;
             }

@@ -2,7 +2,7 @@
 
 Working title. A private store for one household's own data, the small counterpart of a data lake: the pond by the house. Part of [Doce Lar](https://github.com/pihme/doce-lar).
 
-Status: the tracer bullet is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, the owner dashboard and original-fetch status, item intake with chunking/indexing, versioned replacement, deletion with parent cascade, paged item listing, item reads, the copies read across sources, search, WAL-mode SQLite storage with concurrent searches and writer connections, the original fetch path, atomic Rinnsal and source revocation, and the stdio MCP adapter. The IMAP Rinnsal registers one or more mailboxes as sources, performs incremental sync of message bodies, metadata and an attachment tree (text files, forwarded messages, archive members, Docling-converted PDFs and office files, and pictures whose OCR reading holds at least 15 words as child items), and while it runs holds a fetch long-poll open for each source so it can return the raw message or the part read-only. It compares each mailbox with the pond's paged item list, delivers only new or changed messages, patches a flag change onto the stored item in place without fetching the body, updates moved messages in place and removes messages that disappeared. The folder and paperless-ngx Rinnsale follow in later issues.
+Status: the tracer bullet is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, the owner dashboard and original-fetch status, item intake with chunking/indexing, versioned replacement, deletion with parent cascade, paged item listing, item reads, the copies read across sources, search, WAL-mode SQLite storage with concurrent searches and writer connections, the original fetch path, atomic Rinnsal and source revocation, and the stdio MCP adapter. The IMAP Rinnsal registers one or more mailboxes as sources, performs incremental sync of message bodies, metadata and an attachment tree (text files, forwarded messages, archive members, Docling-converted PDFs and office files, and pictures whose OCR reading holds at least 15 words as child items), and while it runs holds a fetch long-poll open for each source so it can return the raw message or the part read-only. It compares each mailbox with the pond's paged item list, delivers only new or changed messages, patches a flag change onto the stored item in place without fetching the body, updates moved messages in place and removes messages that disappeared. The folder Rinnsal follows in a later issue.
 
 ## What it is
 
@@ -32,10 +32,11 @@ The workspace under `crates/` has:
 - `crates/hausteich-client` — the pinned HTTPS client used by Rinnsale, the MCP adapter and tests (SHA-256 certificate pinning, registration polling, item delivery, paged item listing, deletion, item reads, the copies read, search and original fetch long-poll/delivery/error protocol).
 - `crates/hausteich-rinnsal` — the library every Rinnsal calls: the Docling conversion client (one file in flight per process), the page counter and wait budget, the archive opener (declared size versus bytes read), the conversion seam, content hashing, and the fetch long-poll (one open poll per source across an original delivery, a task that arrives on it queued with the next poll opened at once, and no second idle poll). A Rinnsal keeps only the walk of its own sources: it supplies how it opens and reads its own source's poll and how it hands out an original.
 - `crates/hausteich-rinnsal-imap` — the long-running IMAP Rinnsal binary. It proposes its mailboxes as sources, polls for approval, stores source tokens locally, reads configured IMAP folders read-only, delivers message bodies, metadata and the attachment tree to Hausteich, and holds the per-source fetch long-poll while running to hand out raw messages as `message/rfc822` and attachment originals as their own bytes and media type.
+- `crates/hausteich-rinnsal-paperless` — the long-running paperless-ngx Rinnsal binary. It proposes one archive as one `document` source, polls for approval, stores the source token locally, reads the archive's documents through its HTTP API with a token (read-only, nothing written back), delivers one item per document with its extracted text, metadata and content hash, and holds the fetch long-poll while running to hand out each document's uploaded file.
 - `crates/hausteich-mcp` — the separate stdio MCP adapter binary offering `search`, `get_item` and `get_original` over the query interface.
 - `crates/hausteich-acceptance` — the offline first-cut acceptance suite that assembles the server, admin UI, IMAP Rinnsal, MCP adapter and a synthetic mock IMAP mailbox.
 
-Later crates for the folder and paperless-ngx Rinnsale are added under `crates/` as separate binaries/crates, each calling `crates/hausteich-rinnsal`.
+A later crate for the folder Rinnsal is added under `crates/` as a separate binary/crate calling `crates/hausteich-rinnsal`.
 
 ## Getting started
 
@@ -118,6 +119,45 @@ Every sync reads configured folders with `EXAMINE` and fetches messages with `BO
 A delivered part becomes a child item with `role: attachment` and `parent`. A `text/plain`, `text/markdown` or `text/html` part keeps its type and any other `text/*` part is delivered as `text/plain`; an empty text part stays listed. A `message/rfc822` or `message/global` part is a forwarded message: an item with the nested message's own headers, text, recipients, thread and attachment list, whose attachments are its children. A zip, tar, `.tar.gz`, `.tar.bz2` or `.tar.xz` file (also `.tgz`, `.tbz2`, `.txz`) is an archive file: an item whose text is its member paths, opened one level, whose text members are its children. A PDF or an office file becomes an item when the Docling conversion process answers: the Rinnsal sends one file at a time to `POST /v1/convert/file/async`, waits 30 seconds per page (at least one minute, at most 20), and stores `document.json_content` with picture data removed as `application/vnd.docling.document+json`. A picture (`image/*` on a message or a forward, or a `.png`, `.jpg`, `.jpeg`, `.gif`, `.tif`, `.tiff`, `.webp` or `.bmp` member of an archive file) uses that same call with `to_formats=text` and the same OCR settings, waits the one-page budget (one minute) and becomes an item only when the reading in `document.text_content` holds at least 15 whitespace-separated words: its text is that reading as `text/plain`, the Docling document is dropped, and no picture bytes are stored. Fewer words, an error, a timeout or an unreachable process leaves the picture in the list, tried again on the next body read. A picture the mail only links to is never loaded. An attachment item's version is the SHA-256 of its decoded bytes and its `content_hash` is that same value, so an unchanged part is not converted again; an attachment that disappears from its parent is deleted, and message deletion already takes the whole tree. Each attachment item's original is its decoded bytes and media type.
 
 The process stays running, repeats the incremental sync on `sync_interval_secs` and concurrently holds `GET /v1/sources/{source}/fetches` open for every approved source. When a fetch task arrives it reads only its own configured mailbox, read-only (`EXAMINE` and `BODY.PEEK[]`). A mailbox message is matched by recomputing its external id from the message rather than following the locator, and is delivered as the exact raw bytes, `message/rfc822`. An attachment item is read along the path of part names recorded when that mailbox message was planned: one MIME part, then, if it is an archive file, only that member, or, if it is a forwarded message, only that nested part. The attachment id is recomputed along the path and must match; the locator is the mailbox message's id, not a path of its own. When this process has no recorded place, that mailbox message is planned again and the part is taken from that plan. A part that is not in the message is gone. While the mailbox message stays at the same folder and UID, a repeated fetch is served from the content cache and does not read the part again. Missing messages are reported gone; messages above the 50 MB limit are reported too large. If the connection drops it retries while the process runs; stopping the process closes the call and makes the source offline. Pass `--once` to run one sync pass and exit (no fetch service). CLI options can override the config: `--server-url`, `--fingerprint`, `--name`, `--state-file`, `--poll-interval-ms`, `--sync-interval-secs` and `--once`. Failed IMAP logins and rejected/revoked source tokens fail with clear errors without printing passwords or tokens.
+
+### Run the paperless-ngx Rinnsal
+
+Write a JSON config file with the Hausteich URL and certificate fingerprint, the state file, the archive's base URL and the archive's API token. The archive is proposed as one source of kind `document`:
+
+```json
+{
+  "server_url": "https://hausteich.local:8443",
+  "fingerprint": "00:11:22:...",
+  "rinnsal_name": "paperless",
+  "state_file": "./hausteich-rinnsal-paperless/state.json",
+  "poll_interval_ms": 500,
+  "sync_interval_secs": 300,
+  "paperless": {
+    "url": "http://paperless.local:8000",
+    "token": "paperless-api-token"
+  }
+}
+```
+
+`rinnsal-paperless.example.json` in the repository root is a complete file; its `sync_interval_secs` is 300. The file contains the archive's token, so keep it readable only by its owner: the Rinnsal never logs it and redacts it from its debug output.
+
+```bash
+nix develop ./nix/reference-env -c cargo run -p hausteich-rinnsal-paperless -- \
+  --config ./rinnsal-paperless.json
+```
+
+On first start the process calls `POST /v1/registrations` with one source of kind `document` and polls until the owner approves or denies it in the admin UI. On approval it stores the source id, name, kind and token in `state_file` (mode `0600`, in a `0700` directory when it creates one). On denial it exits cleanly.
+
+Every sync reads the archive read-only, with `Authorization: Token` and `GET` only, so nothing is written back:
+
+- `GET /api/documents/?page=…&page_size=100&truncate_content=true` lists the documents the token can see; the trash is not listed. One item per document id: the item id is the document id, and the version is the document's `modified` time, so a replaced file replaces its item and an unchanged one is recognised without reading its text.
+- `GET /api/documents/{id}/` reads a document that needs delivering. Its `content` is the item's text as `text/plain`, including when it is empty; `title` is the title, the correspondent's name is `author` (empty when there is none), `created` is the date, the tag names are the tags, a storage path's name is the container (empty when there is none) and the document type's name is `fields.document_type`. The archive's own custom fields stay in the archive.
+- `GET /api/documents/{id}/download/?original=true` reads the uploaded file, not the archive's generated PDF. It gives `content_hash`: the archive's `original_checksum` when that value is 64 hex characters, otherwise the SHA-256 of the upload.
+- The item's `locator` is `{paperless.url}/documents/{id}/`.
+
+The documents are not sent to Docling: paperless-ngx has their text already, and no archive file is opened. Each sync lists the pond's items and delivers only new or changed documents; a document that leaves the visible list (trashed, deleted, or no longer visible to the token) is deleted from the pond, and a restored document is delivered again on the next sync.
+
+The process stays running, repeats the sync on `sync_interval_secs` and concurrently holds `GET /v1/sources/{source}/fetches` open for the source through the shared long-poll in `crates/hausteich-rinnsal`. A fetch for a document in the visible list is answered with its uploaded file and its media type; a document that has left the list is answered gone. Files above the 50 MB limit are reported too large. Pass `--once` to run one sync pass and exit. CLI options can override the config: `--server-url`, `--fingerprint`, `--name`, `--state-file`, `--paperless-url`, `--paperless-token`, `--poll-interval-ms`, `--sync-interval-secs` and `--once`. A refused or revoked source token fails with a clear error naming the source, without printing the token.
 
 ### Run the MCP adapter
 

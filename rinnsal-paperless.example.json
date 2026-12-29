@@ -1,0 +1,12 @@
+{
+  "server_url": "https://hausteich.local:8443",
+  "fingerprint": "00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff",
+  "rinnsal_name": "paperless",
+  "state_file": "./hausteich-rinnsal-paperless/state.json",
+  "poll_interval_ms": 500,
+  "sync_interval_secs": 300,
+  "paperless": {
+    "url": "http://paperless.local:8000",
+    "token": "paperless-api-token"
+  }
+}
