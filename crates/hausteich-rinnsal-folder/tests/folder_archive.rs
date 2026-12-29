@@ -225,6 +225,33 @@ async fn tc_123_a_folder_archive_is_an_item_and_its_text_members_are_delivered()
 
     // REQ-43: an archive the pond holds as it is is not read again. Its members
     // are descendants, so the reconcile leaves them alone (REQ-23, REQ-124).
+    // REQ-124: the member set follows the archive file. A re-zipped archive
+    // that drops one text member and changes another leaves neither the
+    // dropped member's item nor the changed member's old text behind.
+    let rezipped = tar(&[
+        ("notes/a.txt", b"the first note, edited\n"),
+        ("photo.png", b"\x89PNG not really\n"),
+        ("big.log", &big),
+        ("inner.zip", &nested),
+        ("mail/letter.eml", b"Subject: hi\n\nbody\n"),
+    ]);
+    let path = fixture.write("bundles/notes.tar", &rezipped);
+    fixture.set_modified(&path, 1_600_000_100);
+    rinnsal.sync_once(&state).await.expect("re-zipped sync");
+    let mut ids = pond(&ts, &source.id).await;
+    ids.sort();
+    assert_eq!(
+        ids,
+        vec!["bundles/notes.tar", "bundles/notes.tar/notes/a.txt"],
+        "the dropped member's item is gone and the kept member stays"
+    );
+    let edited = item(&ts, &source.id, "bundles/notes.tar/notes/a.txt").await;
+    assert_eq!(edited["text"], json!("the first note, edited\n"));
+    assert_eq!(
+        item(&ts, &source.id, "bundles/notes.tar").await["text"],
+        json!("notes/a.txt\nphoto.png\nbig.log\ninner.zip\nmail/letter.eml\n")
+    );
+
     let again = rinnsal.sync_once(&state).await.expect("second sync");
     assert_eq!(again.roots[0].delivered, 0, "nothing is delivered again");
     assert_eq!(again.roots[0].unchanged, 1, "the archive is not read");

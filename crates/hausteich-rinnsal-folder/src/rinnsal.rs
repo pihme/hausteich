@@ -445,7 +445,8 @@ impl Rinnsal {
                     self.deliver_file(stored, &file, &bytes, stored_item).await?
                 }
                 Qualifying::Archive(bytes, members) => {
-                    self.deliver_archive(stored, &file, &bytes, &members).await?
+                    self.deliver_archive(stored, &file, &bytes, &members, &pond)
+                        .await?
                 }
                 Qualifying::Unchanged => Delivered::Unchanged,
             };
@@ -554,6 +555,7 @@ impl Rinnsal {
         file: &WalkedFile,
         bytes: &[u8],
         members: &[archive::OpenedMember],
+        pond: &BTreeMap<String, ItemSummary>,
     ) -> Result<Delivered, RinnsalError> {
         let hash = sha256_hex(bytes);
         let payload = ItemPayload {
@@ -602,6 +604,18 @@ impl Rinnsal {
             };
             let member_id = archive::member_id(&file.id, &member.name);
             self.put_item(stored, &member_id, &member_payload).await?;
+        }
+        // A stored item below this archive that the new listing does not name
+        // belongs to a member the archive no longer holds (REQ-124).
+        let prefix = format!("{}/", file.id);
+        let listed: Vec<String> = members
+            .iter()
+            .map(|member| archive::member_id(&file.id, &member.name))
+            .collect();
+        for item_id in pond.keys().filter(|item_id| {
+            item_id.starts_with(&prefix) && !listed.contains(item_id)
+        }) {
+            self.delete_item(stored, item_id).await?;
         }
         Ok(Delivered::Item)
     }
