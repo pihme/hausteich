@@ -141,7 +141,7 @@ pub fn entries(members: &[OpenedMember], archive_id: &str) -> Vec<Value> {
 /// The media type a member is listed under: the text format a text member is
 /// delivered as, a document's own type, and a member that is no item as it is.
 fn media_type_of(name: &str) -> &'static str {
-    match classify(name, &[b'a']) {
+    match classify(name, b"a") {
         FileKind::Text(format) => format,
         FileKind::Document(media_type) => media_type,
         FileKind::Image | FileKind::Other => "application/octet-stream",

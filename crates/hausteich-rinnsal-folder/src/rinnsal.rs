@@ -629,7 +629,7 @@ impl Rinnsal {
             // An unchanged archive is not opened again, and its members are
             // left as they are.
             if let Some(item) = stored_item {
-                if same_metadata(item, &file) {
+                if same_metadata(item, file) {
                     return Some(Qualifying::Unchanged);
                 }
             }

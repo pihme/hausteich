@@ -64,6 +64,7 @@ async fn approved_source(ts: &TestHausteich) -> StoredSource {
     let source = sources.into_iter().next().expect("one source");
     StoredSource {
         root: "docs".to_string(),
+        root_path: String::new(),
         id: source.id,
         name: source.name,
         kind: source.kind,

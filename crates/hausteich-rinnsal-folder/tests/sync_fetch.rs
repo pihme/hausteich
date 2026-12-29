@@ -377,7 +377,7 @@ async fn tc_124_a_removed_root_is_still_served() {
     let mut source = source;
     source.root_path = fixture.root().to_string_lossy().into_owned();
     let state = state_for(source.clone());
-    let mut other = common::Fixture::new();
+    let other = common::Fixture::new();
     other.write("kept.txt", "of the root still configured");
     let mut narrowed = config(&ts, ts.dir.path().join("s.json"), &other);
     narrowed.blacklist = Vec::new();
