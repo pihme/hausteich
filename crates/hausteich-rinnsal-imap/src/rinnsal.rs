@@ -13,11 +13,12 @@ use hausteich_client::{
 };
 use serde_json::json;
 
+use hausteich_rinnsal::conversion::{Converter, NotConfigured};
+use hausteich_rinnsal::docling::DoclingConverter;
+
 use crate::attachment::{self, AttachmentLimits, PlannedItem};
 use crate::cache::ContentCache;
 use crate::config::{ConfigError, MailboxConfig, RinnsalConfig};
-use crate::conversion::{Converter, NotConfigured};
-use crate::docling::DoclingConverter;
 use crate::imap::{ImapClient, ImapError, ImapSession};
 use crate::mail::{
     item_id_of, item_id_of_headers, parse_message, version, MailError, ParsedMessage,
@@ -272,7 +273,7 @@ pub struct Rinnsal {
     /// every part that needs a conversion stays in the list.
     converter: Arc<dyn Converter>,
     /// Set by a test that wants to count archive opens on the fetch task.
-    archive_counts: Option<crate::archive::ArchiveCounts>,
+    archive_counts: Option<hausteich_rinnsal::archive::ArchiveCounts>,
 }
 
 /// A long-poll result: a task to deliver, a transient failure to retry, or a
@@ -325,6 +326,7 @@ impl Rinnsal {
     ) -> Result<Self, RinnsalError> {
         config.validate()?;
         let client = PinnedClient::new(&config.server_url, &config.fingerprint)?;
+        let converter: Arc<dyn Converter> = converter;
         Ok(Self {
             config,
             client,
@@ -337,12 +339,20 @@ impl Rinnsal {
 
     /// Counts archive opens and member reads on this Rinnsal's fetch task.
     ///
-    /// The address tree and the content cache stay shared with `self`.
+    /// The address tree, the content cache and the converter stay shared with
+    /// `self`.
     #[doc(hidden)]
-    pub fn with_archive_counts(&self, counts: crate::archive::ArchiveCounts) -> Self {
+    pub fn with_archive_counts(&self, counts: hausteich_rinnsal::archive::ArchiveCounts) -> Self {
         let mut rinnsal = self.clone();
         rinnsal.archive_counts = Some(counts);
         rinnsal
+    }
+
+    /// The converter this Rinnsal delivers through. A clone shares it, and so
+    /// does the fetch task, so one process keeps one Docling queue (REQ-112).
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn conversion_queue(&self) -> Arc<dyn Converter> {
+        Arc::clone(&self.converter)
     }
 
     /// Runs `f` against one mailbox's address tree, creating it on first use.
@@ -458,7 +468,7 @@ impl Rinnsal {
 
     async fn fetch_source_loop(&self, source: StoredSource) -> Result<(), RinnsalError> {
         if let Some(counts) = self.archive_counts.clone() {
-            return crate::archive::counting_scope(counts, self.drive_fetches(source)).await;
+            return hausteich_rinnsal::archive::counting_scope(counts, self.drive_fetches(source)).await;
         }
         self.drive_fetches(source).await
     }
@@ -1562,7 +1572,7 @@ mod tests {
     use super::*;
     use crate::attachment::{PlannedContent, PlannedItem};
     use crate::config::{MailboxConfig, RinnsalConfig};
-    use crate::conversion::{ConversionFuture, ConversionKind, ConversionRequest, Converter};
+    use hausteich_rinnsal::conversion::{ConversionFuture, ConversionKind, ConversionRequest, Converter};
     use crate::state::StoredSource;
 
     /// Counts conversion calls and returns nothing, so a delivery never puts.
@@ -1596,6 +1606,29 @@ mod tests {
             }],
             docling: None,
         }
+    }
+
+    // REQ-112, TC-112: this process runs a converter on its sync task and
+    // another on its fetch task. Both are one converter for the Docling queue,
+    // so two parts never overlap on the wire.
+    #[test]
+    fn every_clone_and_the_fetch_task_share_one_conversion_queue() {
+        let converter: Arc<dyn Converter> = Arc::new(DoclingConverter::new(&hausteich_rinnsal::DoclingConfig {
+            url: "http://docling.example.test:5001".to_string(),
+            api_key: "synthetic-docling-key".to_string(),
+        })
+        .expect("converter"));
+        let rinnsal =
+            Rinnsal::with_converter(config(), Arc::clone(&converter)).expect("rinnsal");
+        let sync = rinnsal.conversion_queue();
+        assert!(
+            Arc::ptr_eq(&sync, &converter),
+            "a clone must hold the same converter as the Rinnsal it came from"
+        );
+        assert!(
+            Arc::ptr_eq(&rinnsal.clone().conversion_queue(), &sync),
+            "the fetch task must convert with the same converter as the sync"
+        );
     }
 
     fn convert_item() -> PlannedItem {

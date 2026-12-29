@@ -15,11 +15,12 @@ use hausteich_client::ItemPayload;
 use mail_parser::{MessageParser, MessagePart, MessageRef};
 use serde_json::{json, Map, Value};
 
-use crate::archive::{self, ArchiveKind, ArchiveLimits};
-use crate::conversion::{ConversionKind, ConversionRequest, ConvertedPart, Converter};
-use crate::hash::sha256_hex;
+use hausteich_rinnsal::archive::{self, ArchiveKind, ArchiveLimits};
+use hausteich_rinnsal::conversion::{ConversionKind, ConversionRequest, ConvertedPart, Converter};
+use hausteich_rinnsal::hash::sha256_hex;
+use hausteich_rinnsal::pagecount;
+
 use crate::headers;
-use crate::pagecount;
 
 /// A part above this size stays in the list and is not opened or delivered.
 pub const MAX_PART_BYTES: usize = 50 * 1024 * 1024;
@@ -712,12 +713,13 @@ mod tests {
 
     use serde_json::Map;
 
-    use super::*;
-    use crate::archive::ArchiveLimits;
-    use crate::conversion::{
+    use hausteich_rinnsal::archive::ArchiveLimits;
+    use hausteich_rinnsal::conversion::{
         ConversionFuture, ConversionKind, ConversionRequest, ConvertedPart, Converter,
         NotConfigured,
     };
+
+    use super::*;
     use crate::mail::parse_message_with_limits;
 
     /// A message with a plain body and the given parts.

@@ -16,12 +16,13 @@ use common::{
 };
 use hausteich_client::ItemSummary;
 use hausteich_rinnsal_imap::attachment::attachment_id;
-use hausteich_rinnsal_imap::config::{DoclingConfig, MailboxConfig, RinnsalConfig};
-use hausteich_rinnsal_imap::conversion::{
+use hausteich_rinnsal::DoclingConfig;
+use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
+use hausteich_rinnsal::conversion::{
     ConversionKind, ConversionRequest, ConvertedPart, Converter,
 };
-use hausteich_rinnsal_imap::docling::DoclingConverter;
-use hausteich_rinnsal_imap::pagecount;
+use hausteich_rinnsal::docling::DoclingConverter;
+use hausteich_rinnsal::pagecount;
 use hausteich_rinnsal_imap::rinnsal::Rinnsal;
 use hausteich_rinnsal_imap::state::{RinnsalState, StoredSource};
 use serde_json::{json, Value};

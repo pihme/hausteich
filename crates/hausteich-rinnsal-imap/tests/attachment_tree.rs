@@ -7,7 +7,7 @@ use common::{MockImapServer, MockMailbox, MockMessage, TestHausteich};
 use hausteich_client::ItemSummary;
 use hausteich_rinnsal_imap::attachment::attachment_id;
 use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
-use hausteich_rinnsal_imap::conversion::{
+use hausteich_rinnsal::conversion::{
     ConversionFuture, ConversionKind, ConversionRequest, ConvertedPart, Converter, NotConfigured,
 };
 use hausteich_rinnsal_imap::rinnsal::Rinnsal;
@@ -1809,7 +1809,7 @@ async fn attachment_place_second_fetch_does_not_open_the_archive_again() {
     );
     let h = harness(raw, "report@example.test").await;
     h.sync().await;
-    let counts = hausteich_rinnsal_imap::archive::ArchiveCounts::new();
+    let counts = hausteich_rinnsal::archive::ArchiveCounts::new();
     let fetching = h.rinnsal.with_archive_counts(counts.clone());
 
     let service = spawn_fetches(&fetching, &h.state);
@@ -1868,7 +1868,7 @@ async fn attachment_place_a_sibling_archive_is_not_opened() {
     );
     let h = harness(raw, "report@example.test").await;
     h.sync().await;
-    let counts = hausteich_rinnsal_imap::archive::ArchiveCounts::new();
+    let counts = hausteich_rinnsal::archive::ArchiveCounts::new();
     let fetching = h.rinnsal.with_archive_counts(counts.clone());
 
     let service = spawn_fetches(&fetching, &h.state);
@@ -1903,7 +1903,7 @@ async fn attachment_place_a_new_uid_does_not_serve_cached_bytes() {
     );
     let h = harness(raw.clone(), "report@example.test").await;
     h.sync().await;
-    let counts = hausteich_rinnsal_imap::archive::ArchiveCounts::new();
+    let counts = hausteich_rinnsal::archive::ArchiveCounts::new();
     let fetching = h.rinnsal.with_archive_counts(counts.clone());
 
     let service = spawn_fetches(&fetching, &h.state);
