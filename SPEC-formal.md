@@ -16,7 +16,7 @@ folders         ──> Rinnsal for folders   ─┼─intake──> Hausteich <
 paperless-ngx   ──> Rinnsal for paperless ─┘
 ```
 
-**REQ-1** Three Rinnsale each read one kind of source and deliver its items to the pond. They are built in this order: IMAP, folders, paperless-ngx. The first cut is the Rinnsal for IMAP. The later Rinnsale are described in outline so the interfaces leave room for them without fixing their details now.
+**REQ-1** Three Rinnsale each read one kind of source and deliver its items to the pond. They are built in this order: IMAP, folders, paperless-ngx. The first cut is the Rinnsal for IMAP. The folder and paperless-ngx Rinnsale are specified. They use the same intake, and they add `content_hash` (REQ-120) and the copies read (REQ-122).
 
 **REQ-2** Hausteich stores what it is handed, cuts it into chunks, embeds and indexes them, and answers queries.
 
@@ -31,6 +31,7 @@ paperless-ngx   ──> Rinnsal for paperless ─┘
 | External id | The id a Rinnsal makes up for an item. Hausteich stores it and never interprets it. It is how a changed item replaces its older state. |
 | Locator | A URL or path a Rinnsal stores with an item, to find the original again later. Hausteich stores it and never follows it. |
 | Original | The item as it is at the source: the message, the file, the archived document. Hausteich holds only the text it was handed. |
+| Content hash | The lowercase hex SHA-256 of an item's original bytes. Items that share it are the same bytes. Hausteich stores it and matches it for the copies read. |
 | Chunk | A passage of an item, the unit that is embedded, indexed and returned as a hit. |
 | Rinnsal | A long-running helper process that draws from one or more sources and fills the pond. |
 | Privacy level | A label on an item, either `default` or `sensitive`; the default is `default`. Stored and returned; nothing acts on it yet. |
@@ -39,7 +40,7 @@ paperless-ngx   ──> Rinnsal for paperless ─┘
 | Attachment | One listed part of an item: a name, a media type, a size and the external id an attachment item would have. |
 | Attachment item | An item delivered for an attachment. It carries `role: attachment` and a parent. |
 | Forwarded message | An attachment item whose original is a nested mail (`message/rfc822` or `message/global`). |
-| Archive file | An attached zip or tar, delivered as an attachment item and opened one level deep. The word archive alone remains the paperless-ngx source. |
+| Archive file | A zip or tar opened one level. In mail it is an attachment item. In a folder it is the file. The word archive alone remains the paperless-ngx source. |
 
 ## 3. Intake: Rinnsal to Hausteich
 
@@ -81,6 +82,7 @@ REST over HTTPS (TLS), JSON bodies, paths under `/v1`.
   "role": "attachment",
   "parent": "the external id of the item this one belongs to: the message, forwarded message or archive file",
   "locator": "a URL or path that lets this Rinnsal find the original again",
+  "content_hash": "lowercase hex SHA-256 of the original bytes",
   "fields": {
     "recipients": ["…"],
     "thread": "an id shared by items that belong together",
@@ -97,11 +99,13 @@ REST over HTTPS (TLS), JSON bodies, paths under `/v1`.
 
 **REQ-15** `fields` is an object of custom fields for the Rinnsal kind. Its keys and values are defined by that Rinnsal; Hausteich stores and returns them and does not interpret them. For the IMAP Rinnsal, `fields` holds `recipients`, `thread`, `attachments` and `flags`.
 
+**REQ-120** `content_hash` is the lowercase hex SHA-256 of the original bytes. Every Rinnsal sets it when it delivers an item. Hausteich stores it and matches it for the copies read (REQ-122). A patch that sets it leaves the text and the chunks as they are. A PUT with the same version does nothing, so an item that already exists receives a missing hash by patch. For a mail attachment the hash equals the attachment version (REQ-104). For a mailbox message it is the SHA-256 of the raw message, patched the next time the body is read; a flag change does not read the body. For a folder file it equals the file version (REQ-43). For a paperless document it is `original_checksum` when that value is 64 hex characters, and otherwise the SHA-256 of the uploaded file (REQ-49). The paperless Rinnsal does not write the hash back into the archive.
+
 **REQ-16** `format` is one Hausteich can cut: `text/plain`, `text/markdown`, `text/html`, and `application/vnd.docling.document+json` for documents converted with Docling.
 
 **REQ-17** `PUT /v1/sources/{source}/items/{id}` replaces the whole item. Same `version` as stored: nothing happens, answer `200`. New external id: `201`. Known external id with a new `version`: the stored text, all item fields (common and custom) and chunks are replaced as a whole, `200`. When and how often a Rinnsal looks for changes is its own business.
 
-**REQ-119** `PATCH /v1/sources/{source}/items/{id}` updates one stored item. The caller is the source token. The body is any subset of the item attributes. An omitted attribute stays as stored. A present attribute replaces that value. `fields` merges one level: a present key replaces that custom field and the other custom fields stay. The call does not create an item. An unknown item answers `404`. A body that is not a JSON object answers `422` and changes nothing. Sending `text`, `format` or `title` rebuilds the chunks. Any other attribute, including `version` and `fields`, leaves the text and the chunks as they are. Hausteich stores a custom field as it is given and does not interpret it.
+**REQ-119** `PATCH /v1/sources/{source}/items/{id}` updates one stored item. The caller is the source token. The body is any subset of the item attributes. An omitted attribute stays as stored. A present attribute replaces that value. `fields` merges one level: a present key replaces that custom field and the other custom fields stay. The call does not create an item. An unknown item answers `404`. A body that is not a JSON object answers `422` and changes nothing. Sending `text`, `format` or `title` rebuilds the chunks. Any other attribute, including `version`, `content_hash` and `fields`, leaves the text and the chunks as they are. Hausteich stores a custom field as it is given and does not interpret it.
 
 **REQ-18** A delivery or a patch returns when the item is searchable. There is no queue in the first cut.
 
@@ -119,13 +123,15 @@ REST over HTTPS (TLS), JSON bodies, paths under `/v1`.
 
 ### 3.4 What does the pond have?
 
-**REQ-24** `GET /v1/sources/{source}/items?after={id}&limit={n}` lists one source's items in id order, page by page. Each entry carries the stored attributes except `text` and `format`: `id`, `version`, `title`, `author`, `date`, `container`, `tags`, `privacy`, `role`, `parent`, `locator` and `fields`. Chunks are not included. A Rinnsal compares this list with each of its sources to find what is new, changed or gone, so it needs no state of its own. `GET /v1/sources/{source}/items/{id}` still returns the stored text and the format.
+**REQ-24** `GET /v1/sources/{source}/items?after={id}&limit={n}` lists one source's items in id order, page by page. Each entry carries the stored attributes except `text` and `format`: `id`, `version`, `title`, `author`, `date`, `container`, `tags`, `privacy`, `role`, `parent`, `locator`, `content_hash` and `fields`. Chunks are not included. A Rinnsal compares this list with each of its sources to find what is new, changed or gone, so it needs no state of its own. `GET /v1/sources/{source}/items/{id}` still returns the stored text and the format.
 
 ### 3.5 Hand out an original
 
 **REQ-25** Hausteich never opens a connection, not to a source and not to a Rinnsal. A Rinnsal is a long-running process and stays connected while it runs, waiting to be asked.
 
 **REQ-26** `GET /v1/sources/{source}/fetches` waits until an application asks for an original from this source, and then answers with a fetch id, the external id and the locator the Rinnsal stored. A Rinnsal holds this call open for each of its sources. While the call is open, that source is online; when it ends, the source is offline. The admin UI shows this status.
+
+**REQ-121** Each source keeps one long-poll open while an original is delivered. A task that arrives on that poll is queued, and the next long-poll is opened at once. A second idle poll is not registered, because the newest waiter would take the task. A fetch that finds no waiter answers `503` with `Retry-After` and an empty body. A busy database answers `503` with a JSON body. The two answers stay distinct. Every Rinnsal uses this loop.
 
 **REQ-27** `PUT /v1/sources/{source}/fetches/{fetch}` delivers the original, with its media type, or says that it is gone.
 
@@ -143,7 +149,9 @@ REST over HTTPS (TLS), JSON bodies, paths under `/v1`.
 
 **REQ-32** Every Rinnsal is a long-running process. It compares each of its sources with the pond's list (3.4), delivers what is new or changed and removes what is gone, and stays connected to hand out originals (3.5): the raw message, the file, the archived document. It holds the credentials for its sources; Hausteich never does. A Rinnsal is expected to be online while its process runs. It is offline when its process stops, its computer is off or it cannot reach Hausteich, for example on a laptop that is switched off; then only the stored text is available.
 
-Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts: they record what the first implementation must leave room for, without fixing every detail.
+Section 4.1 is the first cut and is detailed, and so are the Docling conversion process (4.4) and pictures (4.5). Sections 4.2 and 4.3 are specified. The Docling client, the page counter, the archive opener, the fetch long-poll, content hashing and the comparison with the pond list are one shared library (REQ-126). Each Rinnsal calls it and keeps only the walk of its own sources.
+
+**REQ-126** The Docling client, the page counter, the archive opener, the fetch long-poll, content hashing and the comparison with the pond list are one shared library. Each Rinnsal calls it and keeps only the walk of its own sources.
 
 ### 4.1 IMAP
 
@@ -181,41 +189,47 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 
 **REQ-109** Only one level of an archive file is opened. A `.tar.gz` is one archive file. A member that is itself an archive file is listed and is not opened and not delivered. A mail file inside an archive file is not walked. A member's name is its path, with `\` stored as `/` and a leading `/` dropped. Directory entries and links are omitted, links are not followed, and the name is never used as a filesystem path.
 
-**REQ-110** A member is typed by its filename extension, compared case-insensitively. `.txt`, `.log`, `.csv`, `.json` and `.xml` are `text/plain`. `.md` is `text/markdown`. `.html` and `.htm` are `text/html`. A name with no extension is `text/plain` when the bytes contain no NUL byte, and stays listed otherwise. Text members are decoded as UTF-8, with the Unicode replacement character where the bytes are not UTF-8. A text member with no characters stays listed. `.pdf`, `.doc`, `.docx`, `.xls`, `.xlsx`, `.ppt`, `.pptx`, `.odt`, `.ods`, `.odp` and `.rtf` go to Docling. `.png`, `.jpg`, `.jpeg`, `.gif`, `.tif`, `.tiff`, `.webp` and `.bmp` go through the 15-word rule. Every other member stays listed. Opening stops after 1000 file members, or when the next member's declared size would make the sum exceed 200 MB; that member and every member after it are not listed. Above 50 MB, the archive file or the member stays listed and is not opened and not delivered. An archive file that cannot be read, including an encrypted one, is still delivered, with an empty listing.
+**REQ-110** A member is typed by its filename extension, compared case-insensitively. `.txt`, `.log`, `.csv`, `.json` and `.xml` are `text/plain`. `.md` is `text/markdown`. `.html` and `.htm` are `text/html`. A name with no extension is `text/plain` when the bytes contain no NUL byte, and stays listed otherwise. Text members are decoded as UTF-8, with the Unicode replacement character where the bytes are not UTF-8. A text member with no characters stays listed. `.pdf`, `.doc`, `.docx`, `.xls`, `.xlsx`, `.ppt`, `.pptx`, `.odt`, `.ods`, `.odp` and `.rtf` go to Docling. `.png`, `.jpg`, `.jpeg`, `.gif`, `.tif`, `.tiff`, `.webp` and `.bmp` go through the 15-word rule. Every other member stays listed. Opening stops after 1000 file members, or when the next member would make the summed size exceed 200 MB. The declared size is not trusted (REQ-125). For mail the member limit is 50 MB, and an archive file above 50 MB stays listed and is not opened. An archive file that cannot be read, including an encrypted one, is still delivered, with an empty listing, so the file itself can be fetched.
+
+**REQ-125** The archive opener is shared. A member whose declared size is above the caller's member limit is listed and its bytes are not read. A member inside that limit is read only up to one byte past the limit. When the bytes read exceed the limit, the member is listed and not delivered. The summed size counts the greater of the declared size and the bytes actually read. The member that would cross the member count or the 200 MB sum, and every member after it, is left out of the listing. Zip and tar follow this rule, including a tar size that disagrees with its header. Page counting (REQ-114) uses this same bounded read. Mail passes a member limit of 50 MB (REQ-110). A folder archive passes the configured `max_file_bytes` (REQ-123).
 
 **REQ-111** Attachment items, forwarded messages and archive files belong to the mail source. A search filtered with kind `mail` returns them together with messages. No role filter is added.
 
-### 4.2 Folders on a computer (later cut, outline)
+### 4.2 Folders on a computer
 
-**REQ-41** Runs on each of the owner's computers. One source per folder tree on one computer.
+**REQ-41** One process runs on each computer. The config names the computer. Each listed root is one source of kind `file`. The root has a name and a path. The proposed source name is the computer name, a space, and the root name. A root may be the home directory. A root whose path is `/`, or a parent of the home directory, is refused. A root that is a symlink is followed, unless its target is `/` or a parent of the home directory, which is refused. The example config holds the roots, the directory blacklist, the skip-name list, `max_file_bytes` of 25000000 and `sync_interval_secs` of 300, and the same Hausteich and Docling settings as the IMAP Rinnsal. The example blacklist lists `GitHub`. The example skip-names are `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `credentials.json`, `secrets.json`, and the suffixes `.pem`, `.key`, `.p12`, `.pfx`, `.kdbx` and `.env`. The code contains none of those names or that size. A missing config file, or a missing one of these keys, keeps the process from starting.
 
-**REQ-42** It reads only the folders the owner lists. It never takes a whole home directory, and it skips hidden files and files that look like keys or credentials.
+**REQ-42** A path is skipped when any component's name starts with `.`, including everything under it. A blacklist entry matches a directory component, case-sensitively, and that directory is skipped. A skip-name matches a file name without regard to case: an exact name, or a name that ends with one of the suffixes. Devices, sockets and fifos are skipped. Symlinks are followed, including a symlink that leaves the root, and the target is checked with these same rules. The id is the path the walk saw. A cycle is walked once. A symlink whose target is `/`, or a parent of the home directory, is skipped.
 
-**REQ-43** Item id: the path below the listed folder. Version: from size and modification time, or a hash. A moved file is a removed item and a new one.
+**REQ-43** A qualifying file is one item. A directory is a container. The external id is the path below the root, with `/` between components, carried as one percent-encoded path segment. The title is the file name. The container is the directory below the root, and it is empty when the file sits directly in the root. The date is the modification time. Author and tags are empty. Privacy stays `default`. The locator is the computer name, `://`, and the walked path, as in `laptop://docs/report.pdf`. The resolved path is not stored. The version is the SHA-256 of the file bytes, and `content_hash` is that same value (REQ-120). `fields` holds `size` and `modified`. A later sync reads the file only when the size or the modification time differs from those stored values, or when the pond has no item for that id. The same bytes keep the same version, so Docling is not called again. A renamed or moved file is a new id, and the old id is removed. Size and modification time come from the file, or from the symlink target when the walk followed a link. To hand out an original, the Rinnsal walks the id from the root and applies the current rules. It does not open the locator as a filesystem path. When the walk is excluded, the target is gone, or the file no longer qualifies, the original is gone.
 
-**REQ-44** Text: plain text, Markdown and HTML files as they are. Title: the file name, container: the directory, locator: computer and path.
+**REQ-44** Plain text, Markdown and HTML use the member types in REQ-110, including a file with no extension whose bytes contain no NUL. Text is decoded as UTF-8, with the Unicode replacement character where the bytes are not UTF-8. A PDF or office file goes through Docling (REQ-112) and is that file's item. A file that is not one of these, and is not an image file (REQ-46) or an archive file (REQ-123), is not delivered. A file with no bytes is not delivered. A file larger than `max_file_bytes` is not delivered.
 
-**REQ-45** PDF and office files go through the Docling conversion process (4.4) and are delivered as Docling documents.
+**REQ-45** A file that cannot be read, and a PDF or office file that Docling does not convert, leaves no item and is tried again on the next sync. The Docling call is the one in REQ-112.
 
-**REQ-46** Picture files go through 4.5.
+**REQ-46** An image file, recognized by the picture suffixes in REQ-110, is not an item and is not sent to Docling or OCR.
 
-### 4.3 paperless-ngx (later cut, outline)
+**REQ-123** An archive file uses the suffixes and the member rules in REQ-108, REQ-109 and REQ-125: one level, names, nesting and links. It is an item even when it is larger than `max_file_bytes`. Hausteich still refuses to pass through an original above 50 MB (REQ-69). Its text is the member paths, one per line, and it carries `fields.attachments`. A member is classified as a loose file in this section, not by the mail 15-word rule. A delivered member's id is the archive path, `/`, and the member path. Its parent is the archive, its role is `attachment`, its title is the member path, and its author, date, container, tags and privacy are copied from the archive item. An image member, a member larger than `max_file_bytes`, and any other member that does not qualify stays in the listing. Opening uses REQ-125 with this file's member limit in place of the mail limit of 50 MB, and stops after 1000 file members or a summed 200 MB. An archive that cannot be read is delivered with an empty listing.
 
-**REQ-47** One source for the archive. Reads through the archive's API; it never changes a document.
+**REQ-124** On each sync the Rinnsal deletes every item the current rules would not deliver. That includes a new blacklist entry, a new skip-name, a lower size limit, a root removed from the config, and a file that is gone. Deleting an archive item removes its members (REQ-23). A removed root leaves its source registered until the owner revokes it. The Rinnsal still deletes that source's items with the token it holds. When an exclusion is taken out, a later sync delivers the file again. The file remains on disk.
 
-**REQ-48** Item id: the archive's document id. Version: the document's modification time.
+### 4.3 paperless-ngx
 
-**REQ-49** Text: the text the archive already extracted. Title: the document title, author: the correspondent, date: the document date, tags: the archive's tags, locator: the document's address in the archive.
+**REQ-47** Its own long-running process beside the archive. It registers one source of kind `document`. The proposed name comes from the config; the example uses `paperless`. It authenticates to the archive with a token and only reads. It is not a plugin inside paperless-ngx. The config holds the archive base URL, the token, and the same Hausteich connection, state file and sync interval as the IMAP Rinnsal. The example uses `sync_interval_secs` of 300. It uses the shared long-poll (REQ-121), content hash (REQ-120) and pond comparison (REQ-32). It does not open archive files.
 
-### 4.4 Docling conversion process (later cut, outline)
+**REQ-48** One item per archive document id, using the latest file version. The version is `modified`. The Rinnsal reads the documents the token can see and skips the trash. A document that leaves that list is deleted from the pond. A document restored from the trash is delivered again on the next sync.
+
+**REQ-49** The text is the archive's extracted `content`, as `text/plain`. Empty content is still delivered. The title is the document title. The author is the correspondent's name, and it is empty when the document has none. The date is `created`. The tags are the tag names. The container is the storage path's name, and it is empty when the document has none. The locator is `{archive base URL}/documents/{id}/`. The original is the uploaded file (`original=true`), loaded by the document id. `fields.document_type` is the document type's name. The archive's own custom fields stay in the archive. `content_hash` follows REQ-120. These documents are not sent to Docling (REQ-53).
+
+### 4.4 Docling conversion process
 
 **REQ-50** Docling conversion is a separate process, not part of a Rinnsal or Hausteich: it runs on the home server, takes a document and returns a Docling document. It is pinned to docling-serve v1.43.0, the CPU image. The search core accepts any `DoclingDocument`, records its schema version, and warns on an unknown version.
 
-**REQ-51** A Rinnsal sends a PDF or office file there and delivers the result with the format `application/vnd.docling.document+json` (REQ-113). Text files are delivered as they are and are not sent there. Pictures go to the OCR process (4.5, REQ-115).
+**REQ-51** A Rinnsal sends a PDF or office file there and delivers the result with the format `application/vnd.docling.document+json` (REQ-113). Text files are delivered as they are and are not sent there. A picture on its own goes to the OCR process (4.5, REQ-115). A folder image file is not sent (REQ-46).
 
-**REQ-52** If the process is not reachable, returns an error, or does not finish within its budget (REQ-114), the Rinnsal leaves that part in the list. It tries again the next time it reads the message body and the part has no item yet (REQ-104).
+**REQ-52** If the process is not reachable, returns an error, or does not finish within its budget (REQ-114), the Rinnsal leaves that part in the list. For mail it tries again the next time it reads the message body and the part has no item yet (REQ-104). For a folder file it tries again on the next sync while the pond has no item (REQ-45).
 
-**REQ-112** The Rinnsal submits one file to `POST /v1/convert/file/async` and polls until the task finishes. The home server sets `DOCLING_SERVE_API_KEY`. The Rinnsal sends it as `X-Api-Key`, keeps it with its source credentials, and never logs it. Hausteich never sees it. Remote services stay disabled, and callbacks stay disabled.
+**REQ-112** The Rinnsal submits one file to `POST /v1/convert/file/async` and polls until the task finishes. Documents and pictures share one queue in that process, so one file is in flight at a time. Another Rinnsal process may have its own call in flight. The home server sets `DOCLING_SERVE_API_KEY`. The Rinnsal sends it as `X-Api-Key`, keeps it with its source credentials, and never logs it. Hausteich never sees it. Remote services stay disabled, and callbacks stay disabled. A folder image file is not sent (REQ-46).
 
 **REQ-113** A PDF or office file is requested with `to_formats=json`, `image_export_mode=placeholder`, `include_images=false`, `do_ocr=true`, `force_ocr=false`, `ocr_preset=easyocr`, `ocr_lang` of `en`, `de`, `es` and `pt`, `pipeline=standard`, `do_pdf_heading_hierarchy=true` and `table_mode=accurate`. Picture description, picture classification, chart extraction, formula enrichment and Docling's own chunker stay off. The PDF backend stays the server default. The delivered text is `document.json_content` when `status` is `success`. Any other status is a failure.
 
@@ -223,7 +237,7 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 
 **REQ-53** The archive's documents do not need Docling conversion: paperless-ngx has their text already.
 
-### 4.5 Pictures (later cut, outline)
+### 4.5 Pictures
 
 **REQ-54** No picture data goes into the pond. A Docling document can carry its pictures as embedded data. A Rinnsal removes them before it delivers the document. The Docling conversion process may also drop pictures it finds in a PDF. The pond holds text only.
 
@@ -231,7 +245,7 @@ Section 4.1 is the first cut and is detailed. Sections 4.2 to 4.5 are later cuts
 
 **REQ-56** Text in a picture inside a document is read by OCR and is part of that document's text. The original of the document, with its pictures, is fetched through the Rinnsal as for any item (3.5).
 
-**REQ-57** A picture by itself is a picture file in a folder, or a picture attached to or embedded in a mail, a forwarded message or an archive file. The Rinnsal sends it to the OCR process. If OCR recognises at least 15 words of text, it becomes an item of its own: its text is what was read, its `parent` is the item it belongs to (REQ-101), and its original is the picture. A picture below that threshold is not delivered. An OCR error leaves the picture in the list (REQ-52).
+**REQ-57** A picture by itself is a picture attached to or embedded in a mail, a forwarded message or a mail archive file. The Rinnsal sends it to the OCR process. If OCR recognises at least 15 words of text, it becomes an item of its own: its text is what was read, its `parent` is the item it belongs to (REQ-101), and its original is the picture. A picture below that threshold is not delivered. An OCR error leaves the picture in the list (REQ-52). A folder image file is not sent (REQ-46). An image member of a folder archive stays in that archive's listing and is not delivered (REQ-123).
 
 **REQ-115** A picture on its own uses the same async call as REQ-112 with `to_formats=text` and the same OCR settings (`ocr_preset=easyocr`, `ocr_lang` of `en`, `de`, `es` and `pt`). The 15-word count is on `text_content`. That Docling document is not stored. Its budget is the one-page budget (REQ-114).
 
@@ -258,6 +272,7 @@ How an AI uses the pond:
 1. It asks Hausteich, and gets hits that are already filtered and ranked.
 2. It picks what it needs from the hits.
 3. For a picked item it fetches the stored text (6.2), or the original through Hausteich and the Rinnsal (6.3). If the original is unavailable, Hausteich answers with a retryable status and the application may retry later; stored text is fetched separately (6.2).
+4. For an item it already has, it can ask which other items carry the same original bytes (6.5).
 
 ### 6.1 Search
 
@@ -273,11 +288,11 @@ How an AI uses the pond:
 
 **REQ-64** `POST /v1/search` takes a query, filters and a limit. The filters are `sources`, `kinds`, `author`, `after`, `before` and `container`. All six narrow candidates before ranking. `sources`, `kinds`, `author` and `container` use equality or `IN`; `after` is inclusive and `before` exclusive, both ISO-8601 UTC dates. `kinds` is the source kind, so `mail` includes a mailbox's messages, forwarded messages, archive files and other attachment items.
 
-**REQ-65** The answer is a list of hits, best first. A search returns one hit per item, with up to three best passages ordered by score; the item score is its best chunk score. Thread grouping is not done in the first cut. Hausteich uses RAGite's grouped document-level search surface for this answer. Each hit has the chunk text, a score, and the item it belongs to with all its metadata fields, common and custom: source, id, version, format, title, author, date, container, tags, privacy, role, parent, locator and custom fields.
+**REQ-65** The answer is a list of hits, best first. A search returns one hit per item, with up to three best passages ordered by score; the item score is its best chunk score. Thread grouping is not done in the first cut. Hausteich uses RAGite's grouped document-level search surface for this answer. Each hit has the chunk text, a score, and the item it belongs to with all its metadata fields, common and custom: source, id, version, format, title, author, date, container, tags, privacy, role, parent, locator, content hash and custom fields.
 
 **REQ-66** A search needs no language model.
 
-**REQ-67** In the first cut an application needs no token for reading: search, get item and get original are open on the home network. Writes require source tokens.
+**REQ-67** In the first cut an application needs no token for reading: search, get item, get original and the copies read are open on the home network. Writes require source tokens.
 
 ### 6.2 Fetch an item
 
@@ -302,6 +317,12 @@ How an AI uses the pond:
 **REQ-74** `get_item` calls 6.2 and returns the stored text.
 
 **REQ-75** `get_original` calls 6.3. When the original is available it returns structured data containing the original bytes base64-encoded plus `media_type`, `title`, `extension`, `size`, `source` and `id`. When Hausteich answers `503`, it returns a structured error with `status: 503` and `retry_after_seconds`; when `410`, it returns `status: 410`. It never falls back to stored text.
+
+### 6.5 Copies
+
+`GET /v1/sources/{source}/items/{id}/copies`
+
+**REQ-122** The read is open on the home network. The answer lists every item whose `content_hash` equals this item's, across every source: source, kind, id, title, locator and parent. The list is computed for the request and is not stored on the items. An item with no `content_hash` returns only itself. A folder file, a mail attachment and a paperless document of one report come back together when their original bytes match. The attachment's parent is the message it arrived in. The MCP adapter does not add a tool for this read.
 
 ## 7. Admin UI and dashboard
 
@@ -340,7 +361,7 @@ How an AI uses the pond:
 
 ## 9. Done when
 
-**REQ-88** The first cut is reached with the Rinnsal for IMAP alone, with message bodies; the other two follow on the same interface without changing it. Attachments are part of the IMAP Rinnsal design (4.1), but their delivery waits for the Docling conversion and OCR processes and is not part of the first-cut acceptance.
+**REQ-88** The first cut is reached with the Rinnsal for IMAP alone, with message bodies. The folder and paperless-ngx Rinnsale follow on this interface. They add `content_hash` (REQ-120) and the copies read (REQ-122). Attachments are part of the IMAP Rinnsal design (4.1), but their delivery waits for the Docling conversion and OCR processes and is not part of the first-cut acceptance.
 
 For the first cut:
 
@@ -364,9 +385,11 @@ For the first cut:
 
 **REQ-98** For each later Rinnsal, the same points apply in the order of section 4.
 
-**REQ-99** Once the Docling conversion process and OCR process are in place, a PDF or office file in a listed folder is found by its content, and no picture data is in the pond.
+**REQ-99** Once the Docling conversion process and OCR process are in place, a PDF or office file in a listed folder is found by its content, and no picture data is in the pond. A folder image file is not an item.
 
-**REQ-100** Once the Docling conversion process and OCR process are in place, a picture with at least 15 words of recognised text, in a folder or in a mail, is found by words that are on it, and the picture comes back as the original.
+**REQ-100** Once the Docling conversion process and OCR process are in place, a picture with at least 15 words of recognised text, in a mail, is found by words that are on it, and the picture comes back as the original.
+
+**REQ-127** The same report is found as a folder file on two computers, as a mail attachment, and as a paperless document, by the copies read (REQ-122). A folder that the config newly excludes disappears from the pond on the next sync, and the file remains on disk (REQ-124).
 
 **REQ-116** Once Docling and OCR are in place, a text attachment, a converted PDF or office attachment, and a picture attachment with at least 15 words are found by their content, and the original that comes back is that part.
 

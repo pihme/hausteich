@@ -22,6 +22,10 @@ A URL or path a **Rinnsal** stores with an **Item** to find the **Original** aga
 **Original**:
 The **Item** as it is at the source. Hausteich holds only the text it was handed.
 
+**Content hash**:
+The SHA-256 of an **Item**'s **Original** bytes. Items that share it are the same bytes.
+_Avoid_: checksum
+
 **Chunk**:
 A passage of an **Item**, the unit that is embedded, indexed and returned as a hit.
 
@@ -58,7 +62,7 @@ _Avoid_: child
 An **Attachment item** whose **Original** is a nested mail. Its parent is the message that carried it, and its attachments are its children.
 
 **Archive file**:
-An attached zip or tar delivered as an **Attachment item**.
+A zip or tar opened one level and delivered as an **Item**: a mail **Attachment item**, or a file from a folder.
 _Avoid_: archive
 
 **Docling conversion process**:
