@@ -22,3 +22,6 @@ tempfile = "3"
 rcgen.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
+tar.workspace = true
+zip.workspace = true
+flate2.workspace = true

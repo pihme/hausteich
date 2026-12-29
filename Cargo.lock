@@ -894,6 +894,7 @@ dependencies = [
 name = "hausteich-rinnsal-folder"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "hausteich-client",
  "hausteich-rinnsal",
  "hausteich-server",
@@ -904,10 +905,12 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "zip",
 ]
 
 [[package]]
