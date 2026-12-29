@@ -412,6 +412,70 @@ async fn one_poll_is_open_and_a_queued_task_is_served_after_the_delivery() {
     service.abort();
 }
 
+/// A long-poll that Hausteich refuses ends the shared loop, and the error it
+/// ends with names the source: the run through the mailbox deliverer reports
+/// `401` for `Personal` and says the token was revoked, without echoing it.
+#[tokio::test]
+async fn revoked_source_token_ends_the_fetch_loop_naming_the_source() {
+    let ts = TestHausteich::start().await;
+    let mail = BTreeMap::from([(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![MockMessage::new(
+            1,
+            &[],
+            raw_message("Revoked", "revoked@example.test", "body"),
+        )]),
+    )]);
+    let imap = MockImapServer::start(mail).await;
+    let source = approved_source(&ts).await;
+
+    let config = hausteich_rinnsal_imap::config::RinnsalConfig {
+        server_url: ts.base_url(),
+        fingerprint: ts.fingerprint(),
+        rinnsal_name: "imap-home".to_string(),
+        state_file: ts.dir.path().join("loop-revoked.json"),
+        poll_interval_ms: 10,
+        sync_interval_secs: 300,
+        mailboxes: vec![hausteich_rinnsal_imap::config::MailboxConfig {
+            name: "Personal".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: imap.port(),
+            tls: false,
+            username: "alice@example.test".to_string(),
+            password: "synthetic-password".to_string(),
+            folders: vec!["INBOX".to_string()],
+        }],
+        docling: None,
+    };
+    let rinnsal = hausteich_rinnsal_imap::rinnsal::Rinnsal::new(config).expect("rinnsal");
+    let stored = hausteich_rinnsal_imap::state::StoredSource {
+        mailbox: "Personal".to_string(),
+        id: source.id.clone(),
+        name: source.name.clone(),
+        kind: source.kind.clone(),
+        token: "tok_loop_revoked_synthetic_value".to_string(),
+    };
+    let deliverer = rinnsal.fetch_deliverer(stored).expect("the mailbox source");
+
+    // The shared loop over the mailbox deliverer, mapped the way
+    // `serve_fetches` maps it, so the test reads the error a Rinnsal reports.
+    let ended = tokio::time::timeout(Duration::from_secs(5), serve_source(&deliverer))
+        .await
+        .expect("the loop ends on a refused token")
+        .expect_err("a refused token is an error, not a retry");
+    let message = hausteich_rinnsal_imap::rinnsal::loop_failure(ended).to_string();
+    assert!(message.contains("Personal"), "names the source: {message}");
+    assert!(message.contains("401"), "reports HTTP 401: {message}");
+    assert!(
+        message.contains("revoked") || message.contains("rejected"),
+        "explains revocation or rejection: {message}"
+    );
+    assert!(
+        !message.contains("tok_loop_revoked_synthetic_value"),
+        "token must not leak in errors: {message}"
+    );
+}
+
 impl Walk {
     fn read(&self) -> Vec<String> {
         self.read

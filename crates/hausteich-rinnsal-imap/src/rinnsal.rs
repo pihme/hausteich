@@ -19,6 +19,7 @@ use hausteich_rinnsal::hash::sha256_hex;
 use crate::attachment::{self, AttachmentLimits, PlannedItem};
 use crate::cache::ContentCache;
 use crate::config::{ConfigError, MailboxConfig, RinnsalConfig};
+pub use crate::fetch::fetch_failure as loop_failure;
 use crate::imap::{ImapClient, ImapError, ImapSession};
 use crate::mail::{
     item_id_of, item_id_of_headers, parse_message, version, MailError, ParsedMessage,
@@ -143,6 +144,15 @@ pub enum RinnsalError {
         item_id: String,
         #[source]
         source: Box<ClientError>,
+    },
+    #[error(
+        "source {source_name:?} ({source_id}) rejected its token with HTTP {status}: {body}; the token may have been revoked"
+    )]
+    SourceTokenRejected {
+        source_name: String,
+        source_id: String,
+        status: u16,
+        body: String,
     },
     #[error(
         "delivery to source {source_name:?} ({source_id}) for item {item_id} failed with HTTP {status}: {body}"
@@ -400,7 +410,7 @@ impl Rinnsal {
             tasks.spawn(async move {
                 hausteich_rinnsal::fetch::serve_source(&deliverer)
                     .await
-                    .map_err(fetch_failure)
+                    .map_err(loop_failure)
             });
         }
         while let Some(result) = tasks.join_next().await {
@@ -1099,12 +1109,12 @@ impl Rinnsal {
             match response.status {
                 200 => patched += 1,
                 401 | 403 => {
-                    return Err(RinnsalError::Client(Box::new(
-                        ClientError::UnexpectedStatus {
-                            status: response.status,
-                            body: response.text(),
-                        },
-                    )))
+                    return Err(RinnsalError::SourceTokenRejected {
+                        source_name: stored.name.clone(),
+                        source_id: stored.id.clone(),
+                        status: response.status,
+                        body: response.text(),
+                    })
                 }
                 status => {
                     return Err(RinnsalError::PatchRejected {
@@ -1133,12 +1143,12 @@ impl Rinnsal {
             match response.status {
                 204 => deleted += 1,
                 401 | 403 => {
-                    return Err(RinnsalError::Client(Box::new(
-                        ClientError::UnexpectedStatus {
-                            status: response.status,
-                            body: response.text(),
-                        },
-                    )))
+                    return Err(RinnsalError::SourceTokenRejected {
+                        source_name: stored.name.clone(),
+                        source_id: stored.id.clone(),
+                        status: response.status,
+                        body: response.text(),
+                    })
                 }
                 status => {
                     return Err(RinnsalError::DeletionRejected {
@@ -1200,12 +1210,12 @@ impl Rinnsal {
             })?;
         match response.status {
             200 | 201 => Ok(()),
-            401 | 403 => Err(RinnsalError::Client(Box::new(
-                ClientError::UnexpectedStatus {
-                    status: response.status,
-                    body: response.text(),
-                },
-            ))),
+            401 | 403 => Err(RinnsalError::SourceTokenRejected {
+                source_name: stored.name.clone(),
+                source_id: stored.id.clone(),
+                status: response.status,
+                body: response.text(),
+            }),
             status => Err(RinnsalError::DeliveryRejected {
                 source_name: stored.name.clone(),
                 source_id: stored.id.clone(),
@@ -1289,10 +1299,12 @@ impl Rinnsal {
                     ClientError::UnexpectedStatus { status, body }
                         if matches!(status, 401 | 403) =>
                     {
-                        RinnsalError::Client(Box::new(ClientError::UnexpectedStatus {
+                        RinnsalError::SourceTokenRejected {
+                            source_name: stored.name.clone(),
+                            source_id: stored.id.clone(),
                             status,
                             body,
-                        }))
+                        }
                     }
                     ClientError::UnexpectedStatus { status, body } => {
                         RinnsalError::ListingRejected {
@@ -1313,13 +1325,6 @@ impl Rinnsal {
             .map(|item| (item.id.clone(), item))
             .collect())
     }
-}
-
-/// The shared loop's failure as this Rinnsal reports it. A rejected token and
-/// a rejected answer are client errors, which this Rinnsal has always surfaced
-/// as client errors too.
-fn fetch_failure(error: ClientError) -> RinnsalError {
-    RinnsalError::Client(Box::new(error))
 }
 
 /// The flags Hausteich stores for one item in `fields.flags`, or `None` when the

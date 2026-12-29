@@ -1791,7 +1791,7 @@ fn spawn_fetches(
     tokio::spawn(async move {
         hausteich_rinnsal::fetch::serve_source(&deliverer)
             .await
-            .map_err(|error| hausteich_rinnsal_imap::rinnsal::RinnsalError::Client(Box::new(error)))
+            .map_err(hausteich_rinnsal_imap::rinnsal::loop_failure)
     })
 }
 

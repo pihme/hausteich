@@ -131,6 +131,15 @@ impl FetchDeliverer for MailboxDeliverer {
             }
         })
     }
+
+    fn token_rejected(&self, status: u16, body: String) -> ClientError {
+        ClientError::Io(std::io::Error::other(RinnsalError::SourceTokenRejected {
+            source_name: self.source.name.clone(),
+            source_id: self.source.id.clone(),
+            status,
+            body,
+        }))
+    }
 }
 
 /// The IMAP Rinnsal's original as the shared loop hands it out.
@@ -146,5 +155,18 @@ fn client_error_of(error: RinnsalError) -> ClientError {
     match error {
         RinnsalError::Client(error) => *error,
         other => ClientError::Io(std::io::Error::other(other.to_string())),
+    }
+}
+
+/// The shared loop's failure as this Rinnsal reports it, for the deliverers
+/// here only: a refused token names its source, and the loop carries it back
+/// typed inside the client error.
+pub fn fetch_failure(error: ClientError) -> RinnsalError {
+    match error {
+        ClientError::Io(error) => match error.downcast::<RinnsalError>() {
+            Ok(refused) => refused,
+            Err(error) => RinnsalError::Client(Box::new(ClientError::Io(error))),
+        },
+        error => RinnsalError::Client(Box::new(error)),
     }
 }

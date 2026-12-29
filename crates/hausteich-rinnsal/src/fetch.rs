@@ -67,6 +67,15 @@ pub trait FetchDeliverer: Send + Sync {
         task: &'a FetchTask,
         original: Option<&'a Original>,
     ) -> AnswerFuture<'a>;
+
+    /// The refusal Hausteich answered a poll with, as this Rinnsal reports it.
+    ///
+    /// Only the Rinnsal knows which source it serves, so the loop hands the
+    /// `401` or `403` back here and ends with what this returns. The default
+    /// keeps it the client error it is, unnamed.
+    fn token_rejected(&self, status: u16, body: String) -> ClientError {
+        ClientError::Io(std::io::Error::other(SourceTokenRejected { status, body }))
+    }
 }
 
 /// The answer a Rinnsal gives when it has an original: the original's bytes
@@ -98,15 +107,37 @@ pub async fn answer_original(
     }
 }
 
-/// The meaning of one long-poll result to the loop: a task to deliver, or a
-/// transient failure to retry.
+/// A source token Hausteich refused: the `401` or `403` answer and the body
+/// Hausteich sent.
+///
+/// It lives here because both sides of the fetch loop need to tell it apart:
+/// the loop ends on it, and a Rinnsal raises it for the same answer on its sync
+/// path. The source's name and id are added by the error that carries it, so
+/// the shared crate needs neither. The body is Hausteich's own JSON and never
+/// carries the token.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the source rejected its token with HTTP {status}: {body}; the token may have been revoked"
+)]
+pub struct SourceTokenRejected {
+    pub status: u16,
+    pub body: String,
+}
+
+/// The meaning of one long-poll result to the loop: a task to deliver, a
+/// transient failure to retry, or a refused token that ends the loop.
 ///
 /// A rejection — an HTTP answer that is not `200` — is not transient, and is
-/// handed back as an error that ends the loop. The Rinnsal reads that error
-/// to tell a revoked token from any other rejection.
+/// handed back as an error that ends the loop: a `401` or `403` keeps its
+/// meaning as [`SourceTokenRejected`], any other status as the client error
+/// Hausteich answered with, so the Rinnsal can tell a revoked token from any
+/// other rejection.
 fn task_of(result: Result<FetchTask, ClientError>) -> Result<Polled, ClientError> {
     match result {
         Ok(task) => Ok(Polled::Task(task)),
+        Err(ClientError::UnexpectedStatus { status, body }) if matches!(status, 401 | 403) => {
+            Ok(Polled::TokenRejected { status, body })
+        }
         Err(error @ ClientError::UnexpectedStatus { .. }) => Err(error),
         Err(_) => Ok(Polled::Transient),
     }
@@ -116,11 +147,23 @@ fn task_of(result: Result<FetchTask, ClientError>) -> Result<Polled, ClientError
 enum Polled {
     Task(FetchTask),
     Transient,
+    /// Hausteich refused the source's token; the loop ends with it.
+    TokenRejected {
+        status: u16,
+        body: String,
+    },
+}
+
+/// What ends the shared loop: a fatal error, or a token Hausteich refused.
+enum End {
+    Client(ClientError),
+    TokenRejected { status: u16, body: String },
 }
 
 /// Holds the fetch long-poll for one source and answers every task until a
 /// fatal error occurs or the future is dropped, which closes the connection
-/// and takes the source offline.
+/// and takes the source offline. A token Hausteich refuses ends the loop with
+/// the deliverer's own refusal, so the error names the source.
 pub async fn serve_source(deliverer: &dyn FetchDeliverer) -> Result<(), ClientError> {
     let mut poll = deliverer.poll();
     // Tasks whose long-poll completed while an earlier delivery was still
@@ -142,6 +185,11 @@ pub async fn serve_source(deliverer: &dyn FetchDeliverer) -> Result<(), ClientEr
                     poll = deliverer.poll();
                     continue;
                 }
+                Polled::TokenRejected { status, body } => {
+                    // The refusal names the source, which only the deliverer
+                    // knows, so the deliverer raises it.
+                    return Err(deliverer.token_rejected(status, body));
+                }
             }
         };
 
@@ -151,7 +199,8 @@ pub async fn serve_source(deliverer: &dyn FetchDeliverer) -> Result<(), ClientEr
         // future stays pinned: dropping it would cancel the read.
         let delivery = deliver(deliverer, task);
         tokio::pin!(delivery);
-        let mut fatal: Option<ClientError> = None;
+        // What ends the loop once the delivery in flight is carried through.
+        let mut fatal: Option<End> = None;
         let delivered = loop {
             let polled = tokio::select! {
                 biased;
@@ -168,12 +217,22 @@ pub async fn serve_source(deliverer: &dyn FetchDeliverer) -> Result<(), ClientEr
                     tokio::time::sleep(RETRY_DELAY).await;
                     poll = deliverer.poll();
                 }
-                Err(error) => fatal = Some(error),
+                Ok(Polled::TokenRejected { status, body }) => {
+                    // The loop ends, but the delivery in flight is answered
+                    // first: its answer and a task queued before the refusal
+                    // still land.
+                    fatal = Some(End::TokenRejected { status, body });
+                }
+                Err(error) => fatal = Some(End::Client(error)),
             }
         };
         delivered?;
-        if let Some(error) = fatal {
-            return Err(error);
+        match fatal {
+            None => {}
+            Some(End::Client(error)) => return Err(error),
+            Some(End::TokenRejected { status, body }) => {
+                return Err(deliverer.token_rejected(status, body));
+            }
         }
     }
 }
