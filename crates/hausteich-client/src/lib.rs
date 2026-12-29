@@ -566,6 +566,21 @@ impl PinnedClient {
         self.send("GET", &path, None, None, None).await
     }
 
+    /// Reads the items that carry the same original bytes as one item, without
+    /// an application token (REQ-122, `GET /v1/sources/{source}/items/{id}/copies`).
+    pub async fn get_copies(
+        &self,
+        source_id: &str,
+        item_id: &str,
+    ) -> Result<ClientResponse, ClientError> {
+        let path = format!(
+            "/v1/sources/{}/items/{}/copies",
+            encode_path_segment(source_id),
+            encode_path_segment(item_id)
+        );
+        self.send("GET", &path, None, None, None).await
+    }
+
     /// Calls `POST /v1/search` without an application token.
     pub async fn search<T: Serialize>(&self, request: &T) -> Result<ClientResponse, ClientError> {
         self.post_json("/v1/search", request).await
