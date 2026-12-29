@@ -1,0 +1,669 @@
+//! TC-47, TC-48, TC-49: the paperless-ngx Rinnsal against a real Hausteich
+//! server and a synthetic archive on `127.0.0.1`.
+//!
+//! The archive is an HTTP stand-in: it checks the token, records every request,
+//! and fails a test on a path it was not asked to serve, so nothing here
+//! reaches a real archive or a real token.
+
+mod common;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{MockDocument, MockPaperless, TestHausteich, TOKEN};
+use hausteich_client::{ClientError, ItemSummary, ProposedSource};
+use hausteich_rinnsal_paperless::config::{PaperlessConfig, RinnsalConfig};
+use hausteich_rinnsal_paperless::hausteich_rinnsal::hash::sha256_hex;
+use hausteich_rinnsal_paperless::rinnsal::{
+    PondListing, RegistrationDecision, Rinnsal, RinnsalError, SyncReport,
+};
+use hausteich_rinnsal_paperless::state::{RinnsalState, StoredSource};
+use serde_json::{json, Value};
+
+fn config(ts: &TestHausteich, paperless: &MockPaperless) -> RinnsalConfig {
+    RinnsalConfig {
+        server_url: ts.base_url(),
+        fingerprint: ts.fingerprint(),
+        rinnsal_name: "paperless".to_string(),
+        state_file: ts.dir.path().join("state").join("paperless.json"),
+        poll_interval_ms: 10,
+        sync_interval_secs: 300,
+        paperless: PaperlessConfig {
+            url: paperless.base_url(),
+            token: TOKEN.to_string(),
+        },
+    }
+}
+
+/// Registers the Rinnsal and approves it in the admin UI, as the owner does.
+async fn registered(ts: &TestHausteich, config: &RinnsalConfig) -> RinnsalState {
+    let rinnsal = Rinnsal::new(config.clone()).expect("rinnsal");
+    let pending =
+        tokio::spawn(async move { rinnsal.load_or_register(Duration::from_millis(10)).await });
+    let registration_id = ts.wait_for_pending_registration().await;
+    ts.decide_registration(&registration_id, "approve", &[("paperless", "document")])
+        .await;
+    match tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .expect("registration finishes")
+        .expect("task succeeds")
+        .expect("registration")
+    {
+        RegistrationDecision::Approved(state) => state,
+        RegistrationDecision::Denied => panic!("the owner approved"),
+    }
+}
+
+/// Writes a state file that holds one already-approved source, so a test can
+/// drive a source it poses as itself.
+fn write_state(config: &RinnsalConfig, source: StoredSource) -> RinnsalState {
+    let state = RinnsalState {
+        rinnsal_name: config.rinnsal_name.clone(),
+        sources: vec![source],
+    };
+    state.save(&config.state_file).expect("state saves");
+    state
+}
+
+async fn pond_items(ts: &TestHausteich, source_id: &str) -> Vec<ItemSummary> {
+    ts.client
+        .list_all_items(source_id)
+        .await
+        .expect("pond item list")
+}
+
+async fn stored_item(ts: &TestHausteich, source_id: &str, item_id: &str) -> Value {
+    let response = ts
+        .client
+        .get_item(source_id, item_id)
+        .await
+        .expect("item read");
+    assert_eq!(response.status, 200, "body: {}", response.text());
+    response.json().expect("item JSON")
+}
+
+// TC-47, TC-48, TC-49: one process proposes one source of kind document, the
+// owner approves, the approved source and its token are kept, and the first
+// sync delivers every visible document with its fields, its locator and the
+// upload's hash. A second sync writes nothing.
+#[tokio::test]
+async fn tc_47_tc_48_tc_49_register_one_document_source_and_deliver() {
+    let ts = TestHausteich::start().await;
+    let mut invoice = MockDocument::new(2, "Invoice 2026-03", b"%PDF-1.4 invoice".to_vec());
+    invoice.original_checksum = Some("b".repeat(64));
+    let mut trashed = MockDocument::new(3, "In the bin", b"%PDF-1.4 bin".to_vec());
+    trashed.trashed = true;
+    let paperless = MockPaperless::start(vec![
+        MockDocument::new(1, "Heat pump offer", b"%PDF-1.4 offer".to_vec()),
+        invoice,
+        trashed,
+    ])
+    .await;
+    let config = config(&ts, &paperless);
+
+    let rinnsal = Rinnsal::new(config.clone()).expect("rinnsal");
+    let pending =
+        tokio::spawn(async move { rinnsal.load_or_register(Duration::from_millis(10)).await });
+    let registration_id = ts.wait_for_pending_registration().await;
+    ts.decide_registration(&registration_id, "approve", &[("paperless", "document")])
+        .await;
+    let state = match tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .expect("registration finishes")
+        .expect("task succeeds")
+        .expect("registration")
+    {
+        RegistrationDecision::Approved(state) => state,
+        RegistrationDecision::Denied => panic!("the owner approved"),
+    };
+
+    // One source, of kind document, named from the config, with its token.
+    assert_eq!(state.sources.len(), 1, "one source");
+    let source = &state.sources[0];
+    assert_eq!(source.kind, "document");
+    assert_eq!(source.name, "paperless");
+    assert!(!source.token.is_empty());
+    assert!(
+        !format!("{state:?}").contains(&source.token),
+        "the token is redacted"
+    );
+    let saved = RinnsalState::load(&config.state_file)
+        .expect("state loads")
+        .expect("state written");
+    assert_eq!(&saved.sources[0], source);
+
+    let rinnsal = Rinnsal::new(config.clone()).expect("rinnsal");
+    let report = rinnsal.sync_once(&state).await.expect("sync");
+    assert_eq!(
+        report,
+        SyncReport {
+            documents: 2,
+            delivered: 2,
+            deleted: 0,
+            unchanged: 0,
+        }
+    );
+    let mut ids: Vec<String> = pond_items(&ts, &source.id)
+        .await
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, vec!["1".to_string(), "2".to_string()], "trash skipped");
+
+    let offer = stored_item(&ts, &source.id, "1").await;
+    assert_eq!(offer["version"], json!("2026-03-01T10:26:53Z"));
+    assert_eq!(offer["format"], json!("text/plain"));
+    assert_eq!(offer["text"], json!("Extracted text of Heat pump offer."));
+    assert_eq!(offer["title"], json!("Heat pump offer"));
+    assert_eq!(offer["date"], json!("2026-03-01T08:00:00Z"));
+    assert_eq!(
+        offer["locator"],
+        json!(format!("{}/documents/1/", paperless.base_url()))
+    );
+    assert_eq!(offer["content_hash"], json!(sha256_hex(b"%PDF-1.4 offer")));
+
+    let stored_invoice = stored_item(&ts, &source.id, "2").await;
+    assert_eq!(
+        stored_invoice["content_hash"],
+        json!("b".repeat(64)),
+        "original_checksum is the hash when it is 64 hex characters"
+    );
+
+    // A second sync with no archive change writes nothing and delivers nothing.
+    let marker = ts.last_item_change(&source.id).await;
+    let report = rinnsal.sync_once(&state).await.expect("second sync");
+    assert_eq!(
+        report,
+        SyncReport {
+            documents: 2,
+            delivered: 0,
+            deleted: 0,
+            unchanged: 2,
+        }
+    );
+    assert_eq!(ts.last_item_change(&source.id).await, marker);
+
+    // The archive was only read, with the token, and only through the three
+    // reads: no write, and no path the archive does not have.
+    assert!(paperless.writes().is_empty(), "the Rinnsal only reads");
+    assert!(
+        paperless.unexpected().is_empty(),
+        "only the paths the Rinnsal reads: {:?}",
+        paperless.unexpected()
+    );
+    let token_header = format!("Token {TOKEN}");
+    assert!(
+        paperless
+            .reads()
+            .iter()
+            .all(|request| request.authorization.as_deref() == Some(token_header.as_str())),
+        "every archive read authenticates with the token"
+    );
+}
+
+// TC-48: the version is the document's modification time, so a replaced file
+// replaces its pond item, and one item per document id is kept.
+#[tokio::test]
+async fn tc_48_the_version_is_the_modification_time_and_one_item_per_id() {
+    let ts = TestHausteich::start().await;
+    let paperless =
+        MockPaperless::start(vec![MockDocument::new(1, "Offer", b"%PDF-1.4 v1".to_vec())]).await;
+    let config = config(&ts, &paperless);
+    let state = registered(&ts, &config).await;
+    let rinnsal = Rinnsal::new(config.clone()).expect("rinnsal");
+    let source_id = state.sources[0].id.clone();
+
+    rinnsal.sync_once(&state).await.expect("first sync");
+    let first = stored_item(&ts, &source_id, "1").await;
+    assert_eq!(first["version"], json!("2026-03-01T10:26:53Z"));
+
+    paperless.replace(1, b"%PDF-1.4 v2".to_vec(), "2026-04-02T11:00:00Z");
+    let report = rinnsal.sync_once(&state).await.expect("second sync");
+    assert_eq!(report.delivered, 1);
+    let items = pond_items(&ts, &source_id).await;
+    assert_eq!(items.len(), 1, "one item per document id");
+    let second = stored_item(&ts, &source_id, "1").await;
+    assert_eq!(second["version"], json!("2026-04-02T11:00:00Z"));
+    assert_eq!(second["content_hash"], json!(sha256_hex(b"%PDF-1.4 v2")));
+    assert!(paperless.writes().is_empty());
+}
+
+// TC-48: a document that leaves the visible list is deleted from the pond, and
+// a document restored from the trash is delivered again.
+#[tokio::test]
+async fn tc_48_trash_deletes_and_restore_delivers_again() {
+    let ts = TestHausteich::start().await;
+    let paperless = MockPaperless::start(vec![
+        MockDocument::new(1, "Kept", b"%PDF-1.4 kept".to_vec()),
+        MockDocument::new(2, "Trashed", b"%PDF-1.4 trashed".to_vec()),
+    ])
+    .await;
+    let config = config(&ts, &paperless);
+    let state = registered(&ts, &config).await;
+    let rinnsal = Rinnsal::new(config.clone()).expect("rinnsal");
+    let source_id = state.sources[0].id.clone();
+
+    rinnsal.sync_once(&state).await.expect("first sync");
+    assert_eq!(pond_items(&ts, &source_id).await.len(), 2);
+
+    paperless.trash(2);
+    let report = rinnsal.sync_once(&state).await.expect("sync after trash");
+    assert_eq!(report.documents, 1, "the trash is not listed");
+    assert_eq!(report.deleted, 1);
+    let items = pond_items(&ts, &source_id).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].id, "1",
+        "the trashed document is gone from the pond"
+    );
+
+    // The pond no longer holds the trashed document at all.
+    let gone = ts
+        .client
+        .get_item(&source_id, "2")
+        .await
+        .expect("item read");
+    assert_eq!(
+        gone.status,
+        404,
+        "the trashed item is gone: {}",
+        gone.text()
+    );
+
+    // Restored, it is delivered again. The archive stamps the restore, so the
+    // version it comes back with is the one the archive now holds.
+    paperless.restore(2);
+    paperless.update(2, |document| {
+        document.modified = "2026-05-01T09:00:00Z".to_string()
+    });
+    let report = rinnsal.sync_once(&state).await.expect("sync after restore");
+    assert_eq!(report.delivered, 1, "a restored document arrives again");
+    let mut ids: Vec<String> = pond_items(&ts, &source_id)
+        .await
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, vec!["1".to_string(), "2".to_string()]);
+    let restored = stored_item(&ts, &source_id, "2").await;
+    assert_eq!(restored["title"], json!("Trashed"));
+    assert_eq!(
+        restored["version"],
+        json!("2026-05-01T09:00:00Z"),
+        "the restored item carries the archive's current version"
+    );
+
+    // A second restore sync is quiet: the same id and version are recognised.
+    let report = rinnsal.sync_once(&state).await.expect("quiet sync");
+    assert_eq!(report.unchanged, 2);
+    assert_eq!(report.delivered, 0);
+    assert!(paperless.writes().is_empty());
+    assert!(paperless.unexpected().is_empty());
+}
+
+// TC-120, TC-49: a checksum that is not 64 hex characters gives the SHA-256 of
+// the upload, and the hash is not written back: the archive sees reads only.
+#[tokio::test]
+async fn tc_120_the_hash_falls_back_to_the_upload_and_is_not_written_back() {
+    let ts = TestHausteich::start().await;
+    let mut document = MockDocument::new(4, "Upload signed elsewhere", b"%PDF-1.4 bytes".to_vec());
+    document.original_checksum = Some("5f2a".to_string());
+    let paperless = MockPaperless::start(vec![document]).await;
+    let config = config(&ts, &paperless);
+    let state = registered(&ts, &config).await;
+    let rinnsal = Rinnsal::new(config.clone()).expect("rinnsal");
+
+    rinnsal.sync_once(&state).await.expect("sync");
+    let item = stored_item(&ts, &state.sources[0].id, "4").await;
+    assert_eq!(item["content_hash"], json!(sha256_hex(b"%PDF-1.4 bytes")));
+
+    // The next sync leaves the archive's checksum alone: it is read again as it
+    // is, and the stored hash is recognised as what the sync computes.
+    let report = rinnsal.sync_once(&state).await.expect("second sync");
+    assert_eq!(report.unchanged, 1);
+    assert!(paperless.writes().is_empty(), "no write back");
+    assert!(paperless
+        .requests()
+        .iter()
+        .all(|request| request.method == "GET"));
+    assert_eq!(
+        paperless.document(4).original_checksum.as_deref(),
+        Some("5f2a"),
+        "the archive's checksum is unchanged"
+    );
+}
+
+// TC-47: a listing refused with 401 or 403 is the source's own token refusal,
+// naming the source, not a bare client error. The listing is the first call the
+// sync makes, with the source's token, and nobody but this Rinnsal knows which
+// source it serves.
+//
+// This is the test the #91 merger found missing: before, the listing's `401`
+// and `403` were mapped but nothing failed if the mapping was removed.
+//
+// Hausteich's item list answers every token today, even none (see the ticket
+// report), so the refusal is supplied through the sync's listing seam with the
+// body Hausteich writes for a refused token, and the rest of the sync runs for
+// real: the store is the real server, and the archive is a stand-in it must not
+// reach.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_listing_token_refusal_names_the_source() {
+    let ts = TestHausteich::start().await;
+    let source = approve_one(&ts, "paperless").await;
+    let other = approve_one(&ts, "paperless-other").await;
+    assert_ne!(source.id, other.id);
+
+    // Hausteich's own wording for a refused token, taken from a route that
+    // refuses one: the registration poll with no secret.
+    let refused = ts
+        .client
+        .get("/v1/registrations/no-such-registration")
+        .await
+        .expect("registration poll");
+    assert_eq!(refused.status, 401);
+    let refused_body = refused.text();
+    assert!(refused_body.contains("invalid registration secret"));
+
+    // And Hausteich's own refusal for another source's token, from the fetch
+    // long-poll, which authorizes before it waits.
+    let foreign = ts
+        .client
+        .long_poll_fetch(&source.id, &other.token)
+        .await
+        .expect_err("another source's token is refused");
+    assert_eq!(
+        foreign.to_string(),
+        format!(
+            "unexpected HTTP status 403: {}",
+            r#"{"error":"source token does not belong to this source"}"#
+        )
+    );
+    let foreign_body = r#"{"error":"source token does not belong to this source"}"#.to_string();
+
+    for (label, token, status, body) in [
+        (
+            "a token Hausteich does not know",
+            "synthetic-token-never-issued".to_string(),
+            401u16,
+            refused_body.clone(),
+        ),
+        (
+            "another source's token",
+            other.token.clone(),
+            403,
+            foreign_body.clone(),
+        ),
+    ] {
+        let paperless = MockPaperless::start(vec![MockDocument::new(1, "A", b"a".to_vec())]).await;
+        let config = config(&ts, &paperless);
+        let state = write_state(
+            &config,
+            StoredSource {
+                paperless: "paperless".to_string(),
+                id: source.id.clone(),
+                name: source.name.clone(),
+                kind: source.kind.clone(),
+                token: token.clone(),
+            },
+        );
+        let answer = body.clone();
+        let asked_source: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let recorded = Arc::clone(&asked_source);
+        let listing: PondListing = Arc::new(move |_client, asked, _token| {
+            *recorded.lock().expect("record lock") = Some(asked);
+            let answer = answer.clone();
+            Box::pin(async move {
+                Err(ClientError::UnexpectedStatus {
+                    status,
+                    body: answer,
+                })
+            })
+        });
+        let rinnsal = Rinnsal::new(config.clone())
+            .expect("rinnsal")
+            .with_pond_listing(listing);
+        let error = rinnsal
+            .sync_once(&state)
+            .await
+            .expect_err("the listing is refused");
+        match &error {
+            RinnsalError::SourceTokenRejected {
+                source_name,
+                source_id,
+                status: rejected,
+                body: raised_body,
+            } => {
+                assert_eq!(source_name, "paperless");
+                assert_eq!(source_id, &source.id);
+                assert_eq!(*rejected, status);
+                assert_eq!(raised_body, &body);
+            }
+            other => {
+                panic!("{label} must be the source's refusal, not a bare client error: {other:?}")
+            }
+        }
+        let message = error.to_string();
+        assert!(
+            message.starts_with("source \"paperless\" ("),
+            "the message names the source: {message}"
+        );
+        assert!(
+            message.contains(&format!("rejected its token with HTTP {status}")),
+            "the message reports the refusal: {message}"
+        );
+        assert!(
+            !message.contains(&token),
+            "the token is not echoed: {message}"
+        );
+        assert!(!matches!(error, RinnsalError::ListingClient { .. }));
+        assert!(!matches!(error, RinnsalError::ListingRejected { .. }));
+        // The listing was the first call, for this source, and the sync ended
+        // there: the archive was not read.
+        assert_eq!(
+            asked_source.lock().expect("record lock").as_deref(),
+            Some(source.id.as_str()),
+            "the listing is the first call, for this source"
+        );
+        assert!(
+            paperless.requests().is_empty(),
+            "the archive is not read once the listing is refused: {:?}",
+            paperless.requests()
+        );
+    }
+}
+
+/// Registers one Rinnsal with one proposed source, approves it as the owner and
+/// returns the approved source.
+async fn approve_one(ts: &TestHausteich, name: &str) -> hausteich_client::ApprovedSource {
+    let registration = ts
+        .client
+        .register(
+            name,
+            &[ProposedSource {
+                name: name.to_string(),
+                kind: "document".to_string(),
+            }],
+        )
+        .await
+        .expect("registration");
+    let registration_id = ts.wait_for_pending_registration().await;
+    ts.decide_registration(&registration_id, "approve", &[(name, "document")])
+        .await;
+    let decision = ts
+        .client
+        .wait_for_decision(&registration, Duration::from_millis(10))
+        .await
+        .expect("the decision is readable");
+    match decision {
+        hausteich_client::RegistrationState::Approved { sources } => {
+            sources.into_iter().next().expect("one approved source")
+        }
+        other => panic!("the owner approved: {other:?}"),
+    }
+}
+
+// TC-47: the binary registers one document source, runs one pass with --once,
+// keeps the token out of its output, and serves the uploaded file through the
+// shared long-poll while it runs. A document that left the visible list is
+// answered gone.
+#[tokio::test]
+async fn tc_47_the_binary_delivers_once_and_serves_the_upload() {
+    let ts = TestHausteich::start().await;
+    let upload = b"%PDF-1.4 the original upload".to_vec();
+    let paperless =
+        MockPaperless::start(vec![MockDocument::new(11, "Binary run", upload.clone())]).await;
+    let config = config(&ts, &paperless);
+    assert_eq!(
+        config.sync_interval_secs, 300,
+        "the example interval, from the config defaults"
+    );
+    let config_path = write_config(&ts, &config);
+
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_hausteich-rinnsal-paperless"))
+        .arg("--config")
+        .arg(&config_path)
+        .arg("--once")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn the paperless binary");
+    let registration_id = ts.wait_for_pending_registration().await;
+    ts.decide_registration(&registration_id, "approve", &[("paperless", "document")])
+        .await;
+    let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
+        .await
+        .expect("the binary exits after one pass")
+        .expect("the binary ran");
+    assert!(
+        output.status.success(),
+        "status={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("1 delivered"), "stdout: {stdout}");
+    assert!(!stdout.contains(TOKEN), "the token is not printed");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(TOKEN));
+
+    let state = RinnsalState::load(&config.state_file)
+        .expect("state loads")
+        .expect("state written");
+    let source_id = state.sources[0].id.clone();
+    assert_eq!(state.sources[0].kind, "document");
+
+    // With the state file present the process serves the upload through the
+    // shared long-poll: the uploaded file as it is, its own media type.
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_hausteich-rinnsal-paperless"))
+        .arg("--config")
+        .arg(&config_path)
+        .arg("--sync-interval-secs")
+        .arg("1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn the paperless binary again");
+    let online = wait_until(Duration::from_secs(10), || source_online(&ts, &source_id)).await;
+    assert!(online, "the source is online while the process runs");
+    let response = ts
+        .client
+        .get_original(&source_id, "11")
+        .await
+        .expect("original request completes");
+    assert_eq!(response.status, 200, "body: {}", response.text());
+    assert_eq!(response.body, upload, "the original is the uploaded file");
+    assert_eq!(response.content_type.as_deref(), Some("application/pdf"));
+
+    // The document leaves the visible list: the archive marks it trashed and
+    // the next sync takes it out of the pond.
+    paperless.trash(11);
+    let settled = wait_until(Duration::from_secs(10), || async {
+        !pond_has(&ts, &source_id, "11").await
+    })
+    .await;
+    assert!(settled, "the next sync removed the trashed document");
+
+    // Stop the process and let the archive fall quiet, so no sync of its own
+    // races the snapshot below. Nothing may be read after the trash, which the
+    // last listing of the sequence above is the first request after.
+    let _ = child.start_kill();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let requests = paperless.requests();
+    let last_listing = requests
+        .iter()
+        .rposition(|request| request.path() == "/api/documents/")
+        .expect("the process listed the archive");
+    let after_trash = &requests[last_listing..];
+    assert!(
+        after_trash
+            .iter()
+            .all(|request| !request.target.contains("/api/documents/11/")),
+        "a trashed document is not read: {after_trash:?}"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.path() == "/api/documents/11/download/")
+            .count(),
+        2,
+        "the upload was read for the delivery and for the fetch, and never after the trash"
+    );
+    assert!(
+        requests.iter().all(|request| request.method == "GET"),
+        "the Rinnsal never writes to the archive"
+    );
+    assert!(paperless.writes().is_empty());
+    assert!(paperless.unexpected().is_empty());
+}
+
+fn write_config(ts: &TestHausteich, config: &RinnsalConfig) -> PathBuf {
+    let path = ts.dir.path().join("paperless-config.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(config).expect("config serializes"),
+    )
+    .expect("write config");
+    path
+}
+
+/// Whether the pond holds one item of a source.
+async fn pond_has(ts: &TestHausteich, source_id: &str, item_id: &str) -> bool {
+    ts.client
+        .list_all_items(source_id)
+        .await
+        .expect("pond item list")
+        .iter()
+        .any(|item| item.id == item_id)
+}
+
+/// Whether the dashboard marks one source online.
+async fn source_online(ts: &TestHausteich, source_id: &str) -> bool {
+    let page = ts.admin_page().await;
+    let marker = format!("data-source-id=\"{source_id}\"");
+    let Some(start) = page.find(&marker) else {
+        return false;
+    };
+    let row = &page[start..];
+    let end = row.find('>').map(|end| end + 1).unwrap_or(row.len());
+    let tag = &row[..end];
+    tag.contains("data-online=\"true\"")
+}
+
+async fn wait_until<F, Fut>(timeout: Duration, mut condition: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if condition().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
