@@ -135,6 +135,22 @@ impl MockImapServer {
         self.state.commands.lock().expect("commands lock").clone()
     }
 
+    /// How many full-body fetches (`BODY.PEEK[]` or `BODY[]`) the server has
+    /// served. Counted on the server side, so a count taken after
+    /// [`Self::wait_idle`] does not race the recording of the commands.
+    pub fn body_fetch_count(&self) -> usize {
+        self.state
+            .commands
+            .lock()
+            .expect("commands lock")
+            .iter()
+            .filter(|line| {
+                let uppercase = line.to_ascii_uppercase();
+                uppercase.contains("BODY.PEEK[]") || uppercase.contains("BODY[]")
+            })
+            .count()
+    }
+
     /// Waits until every accepted connection has finished serving, so all of
     /// its commands are recorded. Use this before snapshotting `commands()` to
     /// avoid racing the asynchronous command recording.

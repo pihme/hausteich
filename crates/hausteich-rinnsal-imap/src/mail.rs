@@ -89,6 +89,9 @@ pub(crate) fn parse_message_with_limits(
             role: None,
             parent: None,
             locator: headers::message_id(&root),
+            // A mailbox message's hash is the SHA-256 of the raw message, not of
+            // the version, which is a function of the folder (REQ-120).
+            content_hash: Some(sha256_hex(raw)),
             fields,
         },
         attachments: planned.items,
