@@ -539,7 +539,17 @@ pub(super) async fn list_items(
     State(state): State<AppState>,
     Path(source_id): Path<String>,
     Query(query): Query<ListItemsQuery>,
+    headers: HeaderMap,
 ) -> Response {
+    // A read with no token is open on the home network (REQ-67). A token that
+    // is sent must be this source's own: an unknown one is `401` and another
+    // source's is `403`, as on the neighbouring source routes.
+    let token = bearer_token(&headers).map(str::to_string);
+    if token.is_some() {
+        if let Err(response) = authorize_source_or_record(&state, &source_id, token).await {
+            return response;
+        }
+    }
     let limit = match query.limit.as_deref() {
         None => DEFAULT_ITEM_LIST_LIMIT,
         Some(raw) => match raw.parse::<usize>() {
