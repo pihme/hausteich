@@ -698,11 +698,14 @@ async fn run_storage<T: Send + 'static>(
 ) -> Result<T, Response> {
     match tokio::task::spawn_blocking(op).await {
         Ok(result) => result.map_err(storage_error_response),
-        Err(err) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": format!("storage task failed: {err}")})),
-        )
-            .into_response()),
+        Err(err) => {
+            eprintln!("hausteich-server: storage error: storage task failed: {err}");
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("storage task failed: {err}")})),
+            )
+                .into_response())
+        }
     }
 }
 
@@ -971,6 +974,13 @@ pub(super) fn unauthorized_with(message: &str) -> Response {
         .into_response()
 }
 
+/// Reports the storage error behind a `500` on stderr. A failure that leaves
+/// the client with no explanation must leave a trace on the server, or a
+/// reported 500 cannot be diagnosed (REQ-31 keeps retries, not logging).
+pub(super) fn log_storage_error(err: &StorageError, context: &str) {
+    eprintln!("hausteich-server: storage error: {context}: {err}");
+}
+
 pub(super) fn storage_error_response(err: StorageError) -> Response {
     match err {
         StorageError::NotFound => (
@@ -1029,11 +1039,14 @@ pub(super) fn storage_error_response(err: StorageError) -> Response {
             Json(json!({"error": err.to_string()})),
         )
             .into_response(),
-        other => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": other.to_string()})),
-        )
-            .into_response(),
+        other => {
+            log_storage_error(&other, "storage");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": other.to_string()})),
+            )
+                .into_response()
+        }
     }
 }
 
