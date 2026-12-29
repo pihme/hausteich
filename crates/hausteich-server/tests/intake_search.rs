@@ -1721,6 +1721,7 @@ async fn tc_12_tc_14_tc_17_tc_90_tc_92_replacement_replaces_all_fields_and_chunk
         "role": "attachment",
         "parent": "parent-new",
         "locator": "imap://Archive/msg-9",
+        "content_hash": "5b1f0e2d3c4a59687a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f",
         "fields": {"thread": "t-new", "nested": {"b": 2}, "extra": ["x"]}
     });
     let replaced = put_item(&ts, &source, "move-1", &v2).await;
@@ -1745,6 +1746,7 @@ async fn tc_12_tc_14_tc_17_tc_90_tc_92_replacement_replaces_all_fields_and_chunk
         "role",
         "parent",
         "locator",
+        "content_hash",
         "fields",
     ] {
         assert_eq!(item[field], v2[field], "field {field} after replacement");
@@ -2566,4 +2568,140 @@ async fn tc_02_tc_11_tc_15_tc_68_deliver_and_get_item_with_all_fields() {
         .unwrap()
         .contains("heat pump offer"));
     assert!(hit["score"].as_f64().unwrap() > 0.0);
+}
+
+// TC-120, TC-119, TC-24: `content_hash` is a common attribute. An item delivered
+// with it returns it on the read, the item list and a search hit. A PUT with the
+// same version does nothing, so an item stored without a hash receives it by
+// patch, and that patch leaves the stored text, the version and the chunks as
+// they are. It is not a custom field, and the locator and the custom fields are
+// stored without being interpreted.
+#[tokio::test]
+async fn tc_120_content_hash_is_returned_listed_patched_and_leaves_chunks_alone() {
+    let ts = TestServer::start().await;
+    let source = approve_source(&ts, "INBOX", "mail").await;
+    let hash = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+    // Delivered with its hash: the read, the list and a hit carry it.
+    let with_hash = json!({
+        "version": "INBOX/1",
+        "format": "text/plain",
+        "text": "The hashword sits in the delivered body.",
+        "title": "With a hash",
+        "content_hash": hash,
+        "locator": "//not/a/url/and/not/a/path",
+        "fields": {"flags": ["\\Seen"], "custom": {"nested": [1, 2]}}
+    });
+    assert_eq!(
+        put_item(&ts, &source, "msg-1", &with_hash).await.status,
+        201
+    );
+    let item: Value = get_item(&ts, &source, "msg-1")
+        .await
+        .json()
+        .expect("item JSON");
+    assert_eq!(item["content_hash"], hash, "the read returns the hash");
+    assert_eq!(
+        item["locator"], "//not/a/url/and/not/a/path",
+        "the locator is stored as given"
+    );
+    assert_eq!(
+        item["fields"],
+        json!({"flags": ["\\Seen"], "custom": {"nested": [1, 2]}}),
+        "the hash is a common attribute, not a custom field, and the custom fields stay as given"
+    );
+    let listed = list_entries(&list_items(&ts, &source.id, "").await);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["content_hash"], hash, "the item list carries it");
+    assert!(listed[0].get("text").is_none());
+    assert!(listed[0].get("format").is_none());
+    let found: Value = search(&ts, &json!({"query": "hashword", "limit": 10}))
+        .await
+        .json()
+        .expect("search JSON");
+    let hits = found["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["content_hash"], hash, "a search hit carries it");
+
+    // An item stored without a hash: a same-version PUT does nothing, so the
+    // hash cannot arrive that way, and a `null` hash is refused like any other
+    // null attribute.
+    let earlier = json!({
+        "version": "INBOX/2",
+        "format": "text/plain",
+        "text": "The patchword sits in the earlier body.",
+        "title": "Without a hash",
+        "fields": {"flags": []}
+    });
+    assert_eq!(put_item(&ts, &source, "msg-2", &earlier).await.status, 201);
+    let read: Value = get_item(&ts, &source, "msg-2")
+        .await
+        .json()
+        .expect("item JSON");
+    assert!(
+        read.get("content_hash").is_none(),
+        "an item delivered without a hash carries none: {read}"
+    );
+    let mut same_version = earlier.clone();
+    same_version["content_hash"] = json!(hash);
+    assert_eq!(
+        put_item(&ts, &source, "msg-2", &same_version).await.status,
+        200,
+        "the same version is accepted and ignored"
+    );
+    let read: Value = get_item(&ts, &source, "msg-2")
+        .await
+        .json()
+        .expect("item JSON");
+    assert!(
+        read.get("content_hash").is_none(),
+        "a PUT with the same version stores no hash: {read}"
+    );
+    let refused = patch_item(&ts, &source, "msg-2", &json!({"content_hash": null})).await;
+    assert_eq!(refused.status, 422, "body: {}", refused.text());
+
+    // The hash arrives by patch, alone, and changes nothing else.
+    let patched = patch_item(&ts, &source, "msg-2", &json!({"content_hash": hash})).await;
+    assert_eq!(patched.status, 200, "body: {}", patched.text());
+    let after: Value = get_item(&ts, &source, "msg-2")
+        .await
+        .json()
+        .expect("item JSON");
+    assert_eq!(after["content_hash"], hash);
+    assert_eq!(after["version"], "INBOX/2", "the patch keeps the version");
+    assert_eq!(after["text"], earlier["text"], "the patch keeps the text");
+    assert_eq!(after["title"], earlier["title"]);
+    assert_eq!(
+        after["fields"],
+        json!({"flags": []}),
+        "the hash is not a custom field and the patch keeps the custom fields"
+    );
+
+    // The stored chunk is untouched: the passage is still found, and the hit
+    // now carries the hash.
+    let found: Value = search(&ts, &json!({"query": "patchword", "limit": 10}))
+        .await
+        .json()
+        .expect("search JSON");
+    let hits = found["hits"].as_array().expect("hits");
+    assert_eq!(hits.len(), 1, "a hash patch rebuilds no chunks: {found}");
+    assert_eq!(hits[0]["id"], "msg-2");
+    assert_eq!(hits[0]["content_hash"], hash);
+    assert!(
+        hits[0]["passages"]
+            .as_array()
+            .expect("passages")
+            .iter()
+            .any(|passage| passage["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("patchword sits in the earlier body")),
+        "the stored passage survives the hash patch: {found}"
+    );
+
+    // The list carries the patched hash and leaves the absent one out.
+    let listed = list_entries(&list_items(&ts, &source.id, "").await);
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0]["content_hash"], hash);
+    assert_eq!(listed[1]["content_hash"], hash);
 }

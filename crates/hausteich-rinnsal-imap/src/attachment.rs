@@ -137,6 +137,9 @@ pub async fn pond_item(item: &PlannedItem, converter: &dyn Converter) -> Option<
         role: Some("attachment".to_string()),
         parent: Some(item.parent.clone()),
         locator: Some(item.locator.clone()),
+        // An attachment item's version is the SHA-256 of its decoded bytes, and
+        // that is its content hash too (REQ-120, REQ-104).
+        content_hash: Some(item.version.clone()),
         fields: item.fields.clone(),
     })
 }
@@ -954,6 +957,11 @@ mod tests {
         assert_eq!(payload.text, "planned text\n");
         assert_eq!(payload.format, "text/plain");
         assert_eq!(payload.version, item.version);
+        assert_eq!(
+            payload.content_hash.as_deref(),
+            Some(item.version.as_str()),
+            "an attachment item's content hash is its version"
+        );
         assert_eq!(payload.title.as_deref(), Some("notes.txt"));
         assert_eq!(payload.author, item.author);
         assert_eq!(payload.date, item.date);
@@ -988,6 +996,7 @@ mod tests {
         assert_eq!(payload.locator.as_deref(), Some(item.locator.as_str()));
         assert_eq!(payload.fields, item.fields);
         assert_eq!(payload.version, item.version);
+        assert_eq!(payload.content_hash.as_deref(), Some(item.version.as_str()));
         assert_eq!(payload.title.as_deref(), Some("doc.pdf"));
     }
 }

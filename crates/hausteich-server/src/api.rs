@@ -738,6 +738,7 @@ fn parse_item_input(value: Value) -> Result<ItemInput, String> {
         role: optional_string(&object, "role")?,
         parent: optional_string(&object, "parent")?,
         locator: optional_string(&object, "locator")?,
+        content_hash: optional_string(&object, "content_hash")?,
         fields,
     })
 }
@@ -820,6 +821,7 @@ fn parse_item_patch(value: Value) -> Result<ItemPatch, String> {
         role: patch_string(&object, "role")?,
         parent: patch_string(&object, "parent")?,
         locator: patch_string(&object, "locator")?,
+        content_hash: patch_string(&object, "content_hash")?,
         fields,
     })
 }
@@ -870,6 +872,7 @@ fn item_json(item: &StoredItem, include_text: bool) -> Value {
     object.insert("role".to_string(), json!(item.role));
     object.insert("parent".to_string(), json!(item.parent));
     object.insert("locator".to_string(), json!(item.locator));
+    insert_optional(&mut object, "content_hash", &item.content_hash);
     object.insert("fields".to_string(), Value::Object(item.fields.clone()));
     Value::Object(object)
 }
@@ -887,6 +890,7 @@ fn item_summary_json(item: &ItemSummary) -> Value {
     insert_optional(&mut object, "role", &item.role);
     insert_optional(&mut object, "parent", &item.parent);
     insert_optional(&mut object, "locator", &item.locator);
+    insert_optional(&mut object, "content_hash", &item.content_hash);
     object.insert("fields".to_string(), Value::Object(item.fields.clone()));
     Value::Object(object)
 }
