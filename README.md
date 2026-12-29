@@ -30,11 +30,12 @@ The workspace under `crates/` has:
 
 - `crates/hausteich-server` — the HTTPS server, admin UI and SQLite storage.
 - `crates/hausteich-client` — the pinned HTTPS client used by Rinnsale, the MCP adapter and tests (SHA-256 certificate pinning, registration polling, item delivery, paged item listing, deletion, item reads, the copies read, search and original fetch long-poll/delivery/error protocol).
+- `crates/hausteich-rinnsal` — the library every Rinnsal calls: the Docling conversion client (one file in flight per process), the page counter and wait budget, the archive opener (declared size versus bytes read), the conversion seam, content hashing, and the fetch long-poll (one open poll per source across an original delivery, a task that arrives on it queued with the next poll opened at once, and no second idle poll). A Rinnsal keeps only the walk of its own sources: it supplies how it opens and reads its own source's poll and how it hands out an original.
 - `crates/hausteich-rinnsal-imap` — the long-running IMAP Rinnsal binary. It proposes its mailboxes as sources, polls for approval, stores source tokens locally, reads configured IMAP folders read-only, delivers message bodies, metadata and the attachment tree to Hausteich, and holds the per-source fetch long-poll while running to hand out raw messages as `message/rfc822` and attachment originals as their own bytes and media type.
 - `crates/hausteich-mcp` — the separate stdio MCP adapter binary offering `search`, `get_item` and `get_original` over the query interface.
 - `crates/hausteich-acceptance` — the offline first-cut acceptance suite that assembles the server, admin UI, IMAP Rinnsal, MCP adapter and a synthetic mock IMAP mailbox.
 
-Later crates for the folder and paperless-ngx Rinnsale are added under `crates/` as separate binaries/crates.
+Later crates for the folder and paperless-ngx Rinnsale are added under `crates/` as separate binaries/crates, each calling `crates/hausteich-rinnsal`.
 
 ## Getting started
 

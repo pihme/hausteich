@@ -864,7 +864,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "hausteich-rinnsal-imap"
+name = "hausteich-rinnsal"
 version = "0.1.0"
 dependencies = [
  "bzip2",
@@ -872,14 +872,36 @@ dependencies = [
  "cfb",
  "flate2",
  "hausteich-client",
- "hausteich-server",
  "http-body-util",
  "hyper",
  "hyper-util",
  "lopdf",
  "lzma-rust2",
- "mail-parser",
  "quick-xml",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
+ "zip",
+]
+
+[[package]]
+name = "hausteich-rinnsal-imap"
+version = "0.1.0"
+dependencies = [
+ "bzip2",
+ "flate2",
+ "hausteich-client",
+ "hausteich-rinnsal",
+ "hausteich-server",
+ "hyper",
+ "lzma-rust2",
+ "mail-parser",
  "rusqlite",
  "rustls",
  "serde",

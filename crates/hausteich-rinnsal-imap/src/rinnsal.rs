@@ -1,9 +1,7 @@
 //! Registration and incremental sync orchestration for the IMAP Rinnsal.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::future::Future;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,21 +11,21 @@ use hausteich_client::{
 };
 use serde_json::json;
 
+use hausteich_rinnsal::conversion::{Converter, NotConfigured};
+use hausteich_rinnsal::docling::DoclingConverter;
+use hausteich_rinnsal::fetch::MAX_ORIGINAL_BYTES;
+use hausteich_rinnsal::hash::sha256_hex;
+
 use crate::attachment::{self, AttachmentLimits, PlannedItem};
 use crate::cache::ContentCache;
 use crate::config::{ConfigError, MailboxConfig, RinnsalConfig};
-use crate::conversion::{Converter, NotConfigured};
-use crate::docling::DoclingConverter;
-use crate::hash::sha256_hex;
+pub use crate::fetch::fetch_failure as loop_failure;
 use crate::imap::{ImapClient, ImapError, ImapSession};
 use crate::mail::{
     item_id_of, item_id_of_headers, parse_message, version, MailError, ParsedMessage,
 };
 use crate::state::{RinnsalState, StateError, StoredSource};
 use crate::tree::{AddressTree, FolderMeta, ItemAddress};
-
-/// Maximum original size the IMAP Rinnsal delivers, matching the server limit.
-pub const MAX_ORIGINAL_BYTES: usize = 50 * 1024 * 1024;
 
 /// Bound on the in-memory LRU cache of original bodies, in entries. The cache
 /// holds content only; the address tree stays ID-only.
@@ -57,9 +55,9 @@ struct RecordedPlaces {
 
 /// One resolved original: its media type and its bytes.
 #[derive(Debug, Clone)]
-struct Original {
-    media_type: String,
-    bytes: Arc<Vec<u8>>,
+pub(crate) struct Original {
+    pub(crate) media_type: String,
+    pub(crate) bytes: Arc<Vec<u8>>,
 }
 
 /// The mailbox message an attachment item hangs from, taken from its locator.
@@ -218,48 +216,6 @@ pub enum RinnsalError {
         status: u16,
         body: String,
     },
-    #[error(
-        "could not hold the fetch long-poll for source {source_name:?} ({source_id}): {source}"
-    )]
-    FetchPollClient {
-        source_name: String,
-        source_id: String,
-        #[source]
-        source: Box<ClientError>,
-    },
-    #[error(
-        "fetch long-poll for source {source_name:?} ({source_id}) failed with HTTP {status}: {body}"
-    )]
-    FetchPollRejected {
-        source_name: String,
-        source_id: String,
-        status: u16,
-        body: String,
-    },
-    #[error(
-        "could not deliver fetch {fetch_id} for item {item_id} of source {source_name:?} ({source_id}): {source}"
-    )]
-    FetchDeliveryClient {
-        source_name: String,
-        source_id: String,
-        fetch_id: String,
-        item_id: String,
-        #[source]
-        source: Box<ClientError>,
-    },
-    #[error(
-        "fetch delivery for item {item_id} of source {source_name:?} ({source_id}) failed with HTTP {status}: {body}"
-    )]
-    FetchDeliveryRejected {
-        source_name: String,
-        source_id: String,
-        fetch_id: String,
-        item_id: String,
-        status: u16,
-        body: String,
-    },
-    #[error("fetch service task failed: {0}")]
-    FetchTask(String),
 }
 
 impl From<ClientError> for RinnsalError {
@@ -271,7 +227,7 @@ impl From<ClientError> for RinnsalError {
 /// A configured IMAP Rinnsal.
 #[derive(Clone)]
 pub struct Rinnsal {
-    config: RinnsalConfig,
+    pub(crate) config: RinnsalConfig,
     client: PinnedClient,
     /// One address tree per mailbox. A process may serve several mailboxes, and
     /// a sync of one mailbox must not replace the addresses of another.
@@ -283,35 +239,7 @@ pub struct Rinnsal {
     /// every part that needs a conversion stays in the list.
     converter: Arc<dyn Converter>,
     /// Set by a test that wants to count archive opens on the fetch task.
-    archive_counts: Option<crate::archive::ArchiveCounts>,
-}
-
-/// A long-poll result: a task to deliver, a transient failure to retry, or a
-/// rejection that ends the loop.
-fn take_poll_task(
-    source: &StoredSource,
-    result: Result<FetchTask, ClientError>,
-) -> Result<Option<FetchTask>, RinnsalError> {
-    match result {
-        Ok(task) => Ok(Some(task)),
-        Err(ClientError::UnexpectedStatus { status, body }) if matches!(status, 401 | 403) => {
-            Err(RinnsalError::SourceTokenRejected {
-                source_name: source.name.clone(),
-                source_id: source.id.clone(),
-                status,
-                body,
-            })
-        }
-        Err(ClientError::UnexpectedStatus { status, body }) => {
-            Err(RinnsalError::FetchPollRejected {
-                source_name: source.name.clone(),
-                source_id: source.id.clone(),
-                status,
-                body,
-            })
-        }
-        Err(_) => Ok(None),
-    }
+    archive_counts: Option<hausteich_rinnsal::archive::ArchiveCounts>,
 }
 
 impl Rinnsal {
@@ -336,6 +264,7 @@ impl Rinnsal {
     ) -> Result<Self, RinnsalError> {
         config.validate()?;
         let client = PinnedClient::new(&config.server_url, &config.fingerprint)?;
+        let converter: Arc<dyn Converter> = converter;
         Ok(Self {
             config,
             client,
@@ -348,12 +277,32 @@ impl Rinnsal {
 
     /// Counts archive opens and member reads on this Rinnsal's fetch task.
     ///
-    /// The address tree and the content cache stay shared with `self`.
+    /// The address tree, the content cache and the converter stay shared with
+    /// `self`.
     #[doc(hidden)]
-    pub fn with_archive_counts(&self, counts: crate::archive::ArchiveCounts) -> Self {
+    pub fn with_archive_counts(&self, counts: hausteich_rinnsal::archive::ArchiveCounts) -> Self {
         let mut rinnsal = self.clone();
         rinnsal.archive_counts = Some(counts);
         rinnsal
+    }
+
+    /// The pinned Hausteich client this Rinnsal polls, delivers and answers
+    /// with.
+    pub(crate) fn client(&self) -> PinnedClient {
+        self.client.clone()
+    }
+
+    /// The archive counters the fetch task of this process runs under, when a
+    /// test asked for them.
+    pub(crate) fn archive_counts(&self) -> Option<hausteich_rinnsal::archive::ArchiveCounts> {
+        self.archive_counts.clone()
+    }
+
+    /// The converter this Rinnsal delivers through. A clone shares it, and so
+    /// does the fetch task, so one process keeps one Docling queue (REQ-112).
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn conversion_queue(&self) -> Arc<dyn Converter> {
+        Arc::clone(&self.converter)
     }
 
     /// Runs `f` against one mailbox's address tree, creating it on first use.
@@ -451,176 +400,36 @@ impl Rinnsal {
     /// Holds the fetch long-poll for every approved source in `state` and
     /// serves original fetch requests until a fatal error occurs or the task
     /// is dropped/aborted (which closes the connections and goes offline).
+    ///
+    /// The loop is the shared one ([`hausteich_rinnsal::fetch::serve_source`]);
+    /// this Rinnsal supplies only its mailbox walk.
     pub async fn serve_fetches(&self, state: &RinnsalState) -> Result<(), RinnsalError> {
         let mut tasks = tokio::task::JoinSet::new();
         for source in state.sources.clone() {
-            let rinnsal = self.clone();
-            tasks.spawn(async move { rinnsal.fetch_source_loop(source).await });
+            let deliverer = self.fetch_deliverer(source)?;
+            tasks.spawn(async move {
+                hausteich_rinnsal::fetch::serve_source(&deliverer)
+                    .await
+                    .map_err(loop_failure)
+            });
         }
         while let Some(result) = tasks.join_next().await {
             match result {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => return Err(err),
-                Err(err) => return Err(RinnsalError::FetchTask(err.to_string())),
+                Err(err) => {
+                    return Err(RinnsalError::Client(Box::new(ClientError::Io(
+                        std::io::Error::other(err.to_string()),
+                    ))))
+                }
             }
         }
         Ok(())
     }
 
-    async fn fetch_source_loop(&self, source: StoredSource) -> Result<(), RinnsalError> {
-        if let Some(counts) = self.archive_counts.clone() {
-            return crate::archive::counting_scope(counts, self.drive_fetches(source)).await;
-        }
-        self.drive_fetches(source).await
-    }
-
-    async fn drive_fetches(&self, source: StoredSource) -> Result<(), RinnsalError> {
-        let mailbox = self
-            .config
-            .mailboxes
-            .iter()
-            .find(|mailbox| mailbox.name == source.mailbox)
-            .cloned()
-            .ok_or_else(|| RinnsalError::MissingSource {
-                mailbox: source.mailbox.clone(),
-                state_file: self.config.state_file.clone(),
-            })?;
-
-        let mut poll: Pin<Box<dyn Future<Output = Result<FetchTask, ClientError>> + Send>> =
-            Box::pin(self.client.long_poll_fetch(&source.id, &source.token));
-        // Tasks whose long-poll completed while an earlier delivery was still
-        // running. Delivered in arrival order after that delivery finishes.
-        let mut queued: VecDeque<FetchTask> = VecDeque::new();
-        loop {
-            let task = if let Some(task) = queued.pop_front() {
-                task
-            } else {
-                match take_poll_task(&source, poll.await)? {
-                    Some(task) => {
-                        poll = Box::pin(self.client.long_poll_fetch(&source.id, &source.token));
-                        task
-                    }
-                    None => {
-                        // The connection ended or Hausteich is temporarily
-                        // unreachable; retry to stay online while the process runs.
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        poll = Box::pin(self.client.long_poll_fetch(&source.id, &source.token));
-                        continue;
-                    }
-                }
-            };
-
-            // One long-poll stays open across the IMAP read and the original
-            // PUT. When that poll takes a task, it is queued and another poll
-            // is opened at once, so a later fetch still finds a waiter. The
-            // delivery future stays pinned: dropping it would cancel the read.
-            let delivery = self.deliver_fetch(&source, &mailbox, task);
-            tokio::pin!(delivery);
-            let mut fatal = None;
-            let delivered = loop {
-                let polled = tokio::select! {
-                    biased;
-                    result = delivery.as_mut() => break result,
-                    result = poll.as_mut(), if fatal.is_none() => result,
-                };
-                match take_poll_task(&source, polled) {
-                    Ok(Some(next_task)) => {
-                        queued.push_back(next_task);
-                        poll = Box::pin(self.client.long_poll_fetch(&source.id, &source.token));
-                    }
-                    Ok(None) => {
-                        // Retry without abandoning the delivery that is in progress.
-                        poll = Box::pin(async {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                            self.client.long_poll_fetch(&source.id, &source.token).await
-                        });
-                    }
-                    Err(err) => fatal = Some(err),
-                }
-            };
-            delivered?;
-            if let Some(err) = fatal {
-                return Err(err);
-            }
-        }
-    }
-
-    async fn deliver_fetch(
-        &self,
-        source: &StoredSource,
-        mailbox: &MailboxConfig,
-        task: FetchTask,
-    ) -> Result<(), RinnsalError> {
-        let original = self.original_for_task(source, mailbox, &task).await?;
-        let response = match original {
-            None => self
-                .client
-                .put_fetch_gone(&source.id, &task.fetch_id, &source.token)
-                .await
-                .map_err(|err| RinnsalError::FetchDeliveryClient {
-                    source_name: source.name.clone(),
-                    source_id: source.id.clone(),
-                    fetch_id: task.fetch_id.clone(),
-                    item_id: task.id.clone(),
-                    source: Box::new(err),
-                }),
-            Some(original) if original.bytes.len() > MAX_ORIGINAL_BYTES => self
-                .client
-                .put_fetch_too_large(
-                    &source.id,
-                    &task.fetch_id,
-                    &source.token,
-                    Some(original.bytes.len() as u64),
-                )
-                .await
-                .map_err(|err| RinnsalError::FetchDeliveryClient {
-                    source_name: source.name.clone(),
-                    source_id: source.id.clone(),
-                    fetch_id: task.fetch_id.clone(),
-                    item_id: task.id.clone(),
-                    source: Box::new(err),
-                }),
-            Some(original) => self
-                .client
-                .put_fetch_original(
-                    &source.id,
-                    &task.fetch_id,
-                    &source.token,
-                    &original.media_type,
-                    original.bytes.as_slice(),
-                )
-                .await
-                .map_err(|err| RinnsalError::FetchDeliveryClient {
-                    source_name: source.name.clone(),
-                    source_id: source.id.clone(),
-                    fetch_id: task.fetch_id.clone(),
-                    item_id: task.id.clone(),
-                    source: Box::new(err),
-                }),
-        }?;
-
-        match response.status {
-            200 | 204 | 404 | 413 => Ok(()),
-            401 | 403 => Err(RinnsalError::SourceTokenRejected {
-                source_name: source.name.clone(),
-                source_id: source.id.clone(),
-                status: response.status,
-                body: response.text(),
-            }),
-            status => Err(RinnsalError::FetchDeliveryRejected {
-                source_name: source.name.clone(),
-                source_id: source.id.clone(),
-                fetch_id: task.fetch_id,
-                item_id: task.id,
-                status,
-                body: response.text(),
-            }),
-        }
-    }
-
     /// Resolves one fetch: a message item is served its raw message, an
     /// attachment item the part its id names.
-    async fn original_for_task(
+    pub(crate) async fn original_for_task(
         &self,
         source: &StoredSource,
         mailbox: &MailboxConfig,
@@ -1605,8 +1414,10 @@ mod tests {
     use super::*;
     use crate::attachment::{PlannedContent, PlannedItem};
     use crate::config::{MailboxConfig, RinnsalConfig};
-    use crate::conversion::{ConversionFuture, ConversionKind, ConversionRequest, Converter};
     use crate::state::StoredSource;
+    use hausteich_rinnsal::conversion::{
+        ConversionFuture, ConversionKind, ConversionRequest, Converter,
+    };
 
     /// Counts conversion calls and returns nothing, so a delivery never puts.
     struct CountingNone {
@@ -1639,6 +1450,30 @@ mod tests {
             }],
             docling: None,
         }
+    }
+
+    // REQ-112, TC-112: this process runs a converter on its sync task and
+    // another on its fetch task. Both are one converter for the Docling queue,
+    // so two parts never overlap on the wire.
+    #[test]
+    fn every_clone_and_the_fetch_task_share_one_conversion_queue() {
+        let converter: Arc<dyn Converter> = Arc::new(
+            DoclingConverter::new(&hausteich_rinnsal::DoclingConfig {
+                url: "http://docling.example.test:5001".to_string(),
+                api_key: "synthetic-docling-key".to_string(),
+            })
+            .expect("converter"),
+        );
+        let rinnsal = Rinnsal::with_converter(config(), Arc::clone(&converter)).expect("rinnsal");
+        let sync = rinnsal.conversion_queue();
+        assert!(
+            Arc::ptr_eq(&sync, &converter),
+            "a clone must hold the same converter as the Rinnsal it came from"
+        );
+        assert!(
+            Arc::ptr_eq(&rinnsal.clone().conversion_queue(), &sync),
+            "the fetch task must convert with the same converter as the sync"
+        );
     }
 
     fn convert_item() -> PlannedItem {

@@ -22,29 +22,7 @@ pub struct RinnsalConfig {
     /// The Docling conversion process (4.4). Without it, a PDF or office part
     /// stays in its parent's attachment list and becomes no item.
     #[serde(default)]
-    pub docling: Option<DoclingConfig>,
-}
-
-/// The Docling conversion process the Rinnsal calls (4.4).
-///
-/// The API key is a source credential like a mailbox password: it is read from
-/// this config file, sent only to the Docling process as `X-Api-Key`, and never
-/// written to a log or to Hausteich.
-#[derive(Clone, Deserialize, Serialize)]
-pub struct DoclingConfig {
-    /// Base URL of docling-serve, for example `http://docling.local:5001`.
-    pub url: String,
-    /// Value of `DOCLING_SERVE_API_KEY` on the home server.
-    pub api_key: String,
-}
-
-impl fmt::Debug for DoclingConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DoclingConfig")
-            .field("url", &self.url)
-            .field("api_key", &"<redacted>")
-            .finish()
-    }
+    pub docling: Option<hausteich_rinnsal::DoclingConfig>,
 }
 
 /// One mailbox account proposed as one source.

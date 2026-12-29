@@ -5,11 +5,11 @@ use std::io::Write;
 
 use common::{MockImapServer, MockMailbox, MockMessage, TestHausteich};
 use hausteich_client::ItemSummary;
-use hausteich_rinnsal_imap::attachment::attachment_id;
-use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
-use hausteich_rinnsal_imap::conversion::{
+use hausteich_rinnsal::conversion::{
     ConversionFuture, ConversionKind, ConversionRequest, ConvertedPart, Converter, NotConfigured,
 };
+use hausteich_rinnsal_imap::attachment::attachment_id;
+use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
 use hausteich_rinnsal_imap::rinnsal::Rinnsal;
 use hausteich_rinnsal_imap::state::{RinnsalState, StoredSource};
 use serde_json::{json, Value};
@@ -1776,13 +1776,23 @@ fn full_body_fetches(lines: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The shared fetch loop, run for one source with this Rinnsal's mailbox walk.
+///
+/// This is what `serve_fetches` does for a process with one source, opening
+/// the loop directly so a test can count the archive opens the walk makes on
+/// this task alone.
 fn spawn_fetches(
     rinnsal: &Rinnsal,
     state: &RinnsalState,
 ) -> tokio::task::JoinHandle<Result<(), hausteich_rinnsal_imap::rinnsal::RinnsalError>> {
-    let rinnsal = rinnsal.clone();
-    let state = state.clone();
-    tokio::spawn(async move { rinnsal.serve_fetches(&state).await })
+    let deliverer = rinnsal
+        .fetch_deliverer(state.sources[0].clone())
+        .expect("the mailbox source of the state");
+    tokio::spawn(async move {
+        hausteich_rinnsal::fetch::serve_source(&deliverer)
+            .await
+            .map_err(hausteich_rinnsal_imap::rinnsal::loop_failure)
+    })
 }
 
 /// One archive file with two members, so a fetch that opens the whole archive
@@ -1809,7 +1819,7 @@ async fn attachment_place_second_fetch_does_not_open_the_archive_again() {
     );
     let h = harness(raw, "report@example.test").await;
     h.sync().await;
-    let counts = hausteich_rinnsal_imap::archive::ArchiveCounts::new();
+    let counts = hausteich_rinnsal::archive::ArchiveCounts::new();
     let fetching = h.rinnsal.with_archive_counts(counts.clone());
 
     let service = spawn_fetches(&fetching, &h.state);
@@ -1868,7 +1878,7 @@ async fn attachment_place_a_sibling_archive_is_not_opened() {
     );
     let h = harness(raw, "report@example.test").await;
     h.sync().await;
-    let counts = hausteich_rinnsal_imap::archive::ArchiveCounts::new();
+    let counts = hausteich_rinnsal::archive::ArchiveCounts::new();
     let fetching = h.rinnsal.with_archive_counts(counts.clone());
 
     let service = spawn_fetches(&fetching, &h.state);
@@ -1903,7 +1913,7 @@ async fn attachment_place_a_new_uid_does_not_serve_cached_bytes() {
     );
     let h = harness(raw.clone(), "report@example.test").await;
     h.sync().await;
-    let counts = hausteich_rinnsal_imap::archive::ArchiveCounts::new();
+    let counts = hausteich_rinnsal::archive::ArchiveCounts::new();
     let fetching = h.rinnsal.with_archive_counts(counts.clone());
 
     let service = spawn_fetches(&fetching, &h.state);

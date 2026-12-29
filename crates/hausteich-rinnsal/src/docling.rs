@@ -26,10 +26,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use crate::config::DoclingConfig;
 use crate::conversion::{
     ConversionFuture, ConversionKind, ConversionRequest, ConvertedPart, Converter,
 };
+use crate::DoclingConfig;
 
 /// The format a converted document is delivered as.
 pub const DOCLING_FORMAT: &str = "application/vnd.docling.document+json";
@@ -133,13 +133,24 @@ struct Response {
     body: Vec<u8>,
 }
 
-/// The Docling conversion process as one Rinnsal sees it. The queue is held
-/// for a whole submit-and-poll, so a second file, including a standalone
-/// picture, never starts while one task is open.
+/// The queue every Docling call in this process takes its permit from.
+///
+/// REQ-112 allows one file in flight per Rinnsal process, and the IMAP
+/// Rinnsal runs several conversion clients in one process: the sync and the
+/// fetch task each hold their own. One queue per process keeps documents and
+/// pictures — from either — from overlapping.
+static DOCLING_QUEUE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn docling_queue() -> &'static tokio::sync::Mutex<()> {
+    DOCLING_QUEUE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// The Docling conversion process as one Rinnsal sees it. A call takes the
+/// process-wide queue for a whole submit-and-poll, so a second file, including
+/// a standalone picture, never starts while one task is open.
 pub struct DoclingConverter {
     endpoint: Endpoint,
     api_key: String,
-    queue: tokio::sync::Mutex<()>,
 }
 
 impl fmt::Debug for DoclingConverter {
@@ -156,7 +167,6 @@ impl DoclingConverter {
         Ok(Self {
             endpoint: Endpoint::parse(&config.url)?,
             api_key: config.api_key.clone(),
-            queue: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -335,8 +345,10 @@ impl Converter for DoclingConverter {
             // would ignore the budget on the request.
             let seconds = request.budget_seconds;
             // One file at a time, pictures included: a picture call waits while
-            // a document conversion is open and the other way round (REQ-55).
-            let _permit = self.queue.lock().await;
+            // a document conversion is open and the other way round (REQ-55,
+            // REQ-112). The permit is held across the whole submit-and-poll, so
+            // a second file never starts while one task is open.
+            let _permit = docling_queue().lock().await;
             let call = async {
                 match request.kind {
                     ConversionKind::Document => self.convert_document(request, seconds).await,
