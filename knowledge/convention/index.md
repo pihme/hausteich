@@ -3,3 +3,4 @@
 * [How a knowledge folder is added](okf-folders.md) - A new OKF folder is created by its first concept. The id index is reserved, the root index is not updated, and a markdown link does not clear an orphan.
 * [A workspace build costs 15-25 GB](workspace-build-disk-cost.md) - The 512 MB embedding model is linked into every ~660 MB integration-test binary, so one build in a fresh worktree writes 15-25 GB; delete a merged worktree's target.
 * [The pond has two different 503s](two-kinds-of-503.md) - An empty 503 body is original_unavailable (no long-poll waiter); a JSON busy error is StorageError::Busy. The body tells them apart.
+* [A recursive removal needs a path verified in the same command](rm-rf-needs-a-verified-path.md) - rm -rf deleted /tmp/opencode when one worktree's target was meant; commits survive in git, uncommitted work and notes do not.
