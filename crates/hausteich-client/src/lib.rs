@@ -99,6 +99,10 @@ pub struct ItemPayload {
     pub parent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locator: Option<String>,
+    /// The lowercase hex SHA-256 of the item's original bytes. Hausteich stores
+    /// it as given and matches it for the copies read (REQ-120).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
     #[serde(default)]
     pub fields: serde_json::Map<String, serde_json::Value>,
 }
@@ -129,6 +133,11 @@ pub struct ItemSummary {
     pub parent: Option<String>,
     #[serde(default)]
     pub locator: Option<String>,
+    /// The lowercase hex SHA-256 of the item's original bytes. It is absent on
+    /// an item stored before the hash existed, and on one whose Rinnsal has not
+    /// written it yet; the Rinnsal patches it the next time it reads the body.
+    #[serde(default)]
+    pub content_hash: Option<String>,
     #[serde(default)]
     pub fields: serde_json::Map<String, serde_json::Value>,
 }
