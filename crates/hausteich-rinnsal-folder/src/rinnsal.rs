@@ -16,9 +16,16 @@
 //! [`Rinnsal::deliver_file`] turns those bytes into one item with no parent.
 //! Folder archives (#95) add a whole-file claim there, before the loose-file
 //! delivery, so an archive's members land as its children rather than as loose
-//! files. Config-narrowing deletion (#96) adds a record of the rules a sync ran
-//! under; until then a narrowed rule already shows as an item the walk no
-//! longer sees, which the reconcile at the end of [`Rinnsal::sync_root`] deletes.
+//! files.
+//!
+//! Config-narrowing deletion (#96, REQ-124) is that same reconcile, held to one
+//! line: it deletes an item only when the walk saw its path and the item still
+//! there is no item the current rules deliver. An item whose file the sync could
+//! not read this time is kept, because REQ-45 retries it on the next sync. A
+//! source whose root left the config is still served from the state file, so its
+//! items are deleted with the token the state holds until the owner revokes the
+//! source. An item no walk can see, such as an archive member (#95), is left to
+//! the ancestor whose deletion takes it along (REQ-23).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -74,6 +81,9 @@ pub struct RootSyncReport {
     pub delivered: usize,
     /// Number of stored items whose `content_hash` was written by a patch.
     pub patched: usize,
+    /// Number of files left unstored in this pass, because Docling did not
+    /// convert one; it is tried again on the next sync (REQ-45).
+    pub unstored: usize,
     /// Number of items removed from Hausteich in this pass.
     pub deleted: usize,
     /// Number of walked files that were already stored as they are.
@@ -273,6 +283,26 @@ impl Rinnsal {
             .cloned()
     }
 
+    /// The root a stored source is walked from: the configured one, or the path
+    /// the state holds when its root left the config and that path still is a
+    /// directory. A source outlives its root in the config until the owner
+    /// revokes it (REQ-124).
+    pub(crate) fn root_of_or_stored(&self, source: &StoredSource) -> Option<Root> {
+        if let Some(root) = self.root_of(source) {
+            return Some(root);
+        }
+        let home = home_dir().unwrap_or_default();
+        let physical = resolve_root(&PathBuf::from(&source.root_path), &home).ok()?;
+        Some(Root {
+            config: RootConfig {
+                name: source.root.clone(),
+                path: physical.clone(),
+            },
+            physical,
+            home,
+        })
+    }
+
     /// Loads stored approved sources, or registers and waits for the owner.
     pub async fn load_or_register(
         &self,
@@ -324,6 +354,7 @@ impl Rinnsal {
                     .zip(sources)
                     .map(|(root, source)| StoredSource {
                         root: root.name.clone(),
+                        root_path: root.path.to_string_lossy().into_owned(),
                         id: source.id,
                         name: source.name,
                         kind: source.kind,
@@ -372,9 +403,15 @@ impl Rinnsal {
         Ok(())
     }
 
-    /// Runs one sync over all configured roots.
+    /// Runs one sync over every configured root and every stored source whose
+    /// root left the config.
+    ///
+    /// A stored source outlives its root in the config: the owner revokes it,
+    /// not the config file. Until then it is walked under the current rules and
+    /// its items are deleted with the token the state holds (REQ-124). One whose
+    /// directory is gone has no walk, so it is left alone.
     pub async fn sync_once(&self, state: &RinnsalState) -> Result<SyncReport, RinnsalError> {
-        let mut roots = Vec::with_capacity(self.roots.len());
+        let mut roots = Vec::with_capacity(state.sources.len());
         for root in self.roots.iter() {
             let stored = state.source_for_root(&root.config.name).ok_or_else(|| {
                 RinnsalError::MissingSource {
@@ -384,7 +421,62 @@ impl Rinnsal {
             })?;
             roots.push(self.sync_root(root, stored).await?);
         }
+        for stored in self.removed_sources(state) {
+            roots.push(self.sync_stored_source(stored).await?);
+        }
         Ok(SyncReport { roots })
+    }
+
+    /// The stored sources whose root the config no longer names, in state-file
+    /// order.
+    fn removed_sources<'a>(&self, state: &'a RinnsalState) -> Vec<&'a StoredSource> {
+        state
+            .sources
+            .iter()
+            .filter(|source| {
+                !self
+                    .roots
+                    .iter()
+                    .any(|root| root.config.name == source.root)
+            })
+            .collect()
+    }
+
+    /// Syncs one stored source whose root left the config. It still delivers what
+    /// its directory holds and deletes what the rules no longer deliver, so a
+    /// file removed from the disk goes from the pond as well (REQ-124).
+    async fn sync_stored_source(
+        &self,
+        stored: &StoredSource,
+    ) -> Result<RootSyncReport, RinnsalError> {
+        let home = home_dir().unwrap_or_default();
+        match resolve_root(&PathBuf::from(&stored.root_path), &home) {
+            Ok(physical) => {
+                let root = Root {
+                    config: RootConfig {
+                        name: stored.root.clone(),
+                        path: physical.clone(),
+                    },
+                    physical,
+                    home,
+                };
+                self.sync_root(&root, stored).await
+            }
+            // The root directory is gone, or no longer a directory this process
+            // may read: there is nothing to walk, and nothing is deleted on a
+            // guess.
+            Err(_) => Ok(RootSyncReport {
+                root: stored.root.clone(),
+                source_id: stored.id.clone(),
+                files: 0,
+                delivered: 0,
+                patched: 0,
+                unstored: 0,
+                deleted: 0,
+                unchanged: 0,
+                skipped: 0,
+            }),
+        }
     }
 
     async fn sync_root(
@@ -405,49 +497,71 @@ impl Rinnsal {
             files: walked.len(),
             delivered: 0,
             patched: 0,
+            unstored: 0,
             deleted: 0,
             unchanged: 0,
             skipped: 0,
         };
-        let mut present: HashMap<String, ()> = HashMap::with_capacity(walked.len());
+        let mut present: HashMap<String, Seen> = HashMap::with_capacity(walked.len());
 
         for file in walked {
-            present.insert(file.id.clone(), ());
             let stored_item = pond.get(&file.id);
             // The same size and modification time, and a stored hash to compare
             // against: the file is not read (REQ-43). A stored item without a
             // hash is patched with it, and that needs the bytes (REQ-120).
             if let Some(item) = stored_item {
-                if same_metadata(item, &file) && item.content_hash.is_some() {
+                // The file's type is checked too: the same size and time cannot
+                // say a file that no longer qualifies is the stored item
+                // (REQ-44, REQ-124).
+                if same_metadata(item, &file)
+                    && item.content_hash.is_some()
+                    && !self.is_no_item(&file)
+                {
+                    present.insert(file.id.clone(), Seen::Delivered);
                     report.unchanged += 1;
                     continue;
                 }
             }
             let Some(bytes) = self.read_qualifying(&file) else {
                 // Not a file this Rinnsal delivers, empty, over the cap, or
-                // unreadable: no item, and an item the pond holds for it is left
-                // for the next sync to look at again (REQ-45).
+                // unreadable: no item. A stored item for a file the read could
+                // not hand over is kept, because REQ-45 reads it again on the
+                // next sync; one the rules or the bytes keep out is deleted
+                // below (REQ-124).
+                present.insert(file.id.clone(), seen_without_bytes(&file));
                 report.skipped += 1;
                 continue;
             };
+            present.insert(file.id.clone(), Seen::Delivered);
             match self
                 .deliver_file(stored, &file, &bytes, stored_item)
                 .await?
             {
                 Delivered::Item => report.delivered += 1,
                 Delivered::HashPatched => report.patched += 1,
+                Delivered::Unconverted => report.unstored += 1,
                 Delivered::Skipped => report.skipped += 1,
                 Delivered::Unchanged => report.unchanged += 1,
             }
         }
 
-        // Every stored item the walk did not see is gone: a file that moved or
-        // was removed, a file a newly narrowed rule no longer lets through, and
-        // an item a file no longer qualifies for (REQ-43, REQ-124).
-        let stored_ids: Vec<&String> = pond.keys().collect();
-        let mut gone: Vec<&String> = stored_ids
-            .into_iter()
-            .filter(|item_id| !present.contains_key(*item_id))
+        // Every stored item the current rules would not deliver is gone
+        // (REQ-124): the walk saw its path and the file is not one this sync
+        // delivers, the path is a file that is not there at all, or no walk sees
+        // the path because the root is gone. A file the walk did not see has left
+        // the disk, moved, or been renamed (REQ-43). An item whose file could not
+        // be read or converted this time is kept (REQ-45).
+        let mut gone: Vec<&String> = pond
+            .keys()
+            .filter(|item_id| match present.get(*item_id) {
+                // A file the walk saw: gone when the rules keep it out.
+                Some(Seen::Delivered | Seen::Unreadable) => false,
+                Some(Seen::Excluded) => true,
+                // A file the walk did not see is still there, but the rules keep
+                // it out, or it is not there at all.
+                None => !is_under_rules(&root.physical, item_id, &self.rules, &self.config)
+                    || file_is_gone(&root.physical, item_id),
+            })
             .collect();
         gone.sort();
         // An item that was delivered or patched in this pass is not deleted:
@@ -458,6 +572,13 @@ impl Rinnsal {
         }
 
         Ok(report)
+    }
+
+    /// Whether a file is one the rules keep out without reading it: empty, or
+    /// over the cap. A file's type needs its bytes and is decided by
+    /// [`Rinnsal::read_qualifying`].
+    fn is_no_item(&self, file: &WalkedFile) -> bool {
+        file.size == 0 || file.size > self.config.max_file_bytes
     }
 
     /// Reads a walked file when its bytes could be an item: a text file, or a
@@ -521,9 +642,7 @@ impl Rinnsal {
                     budget_seconds: pagecount::budget_seconds(media_type, bytes),
                 };
                 let Some(converted) = self.converter.convert(request).await else {
-                    // Docling did not convert it: no item, and the next sync
-                    // tries again while the pond has none (REQ-45).
-                    return Ok(Delivered::Skipped);
+                    return Ok(Delivered::Unconverted);
                 };
                 (converted.format, converted.text)
             }
@@ -748,6 +867,76 @@ impl Rinnsal {
     }
 }
 
+/// What the walk left for the reconcile. Only a file the sync could not read is
+/// kept despite its stored item; everything else the walk saw is either
+/// delivered or excluded by the current rules (REQ-124, REQ-45).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// The file is an item under the current rules: unchanged, delivered,
+    /// patched, still to be converted, or no longer read because the type is
+    /// not one this Rinnsal delivers.
+    Delivered,
+    /// The file could not be read this time: it is tried again on the next sync.
+    Unreadable,
+    /// The file is empty, over the cap, or of a type the bytes keep out: the
+    /// rules do not deliver it.
+    Excluded,
+}
+
+/// What a walked file without bytes is: a file the read failed on, which REQ-45
+/// retries, or one the bytes keep out. A file that opens but yields no bytes is
+/// empty. The read is bounded one byte past the cap and never above it, so the
+/// probe only ever holds a byte.
+fn seen_without_bytes(file: &WalkedFile) -> Seen {
+    let mut probe = [0u8; 1];
+    match std::fs::File::open(&file.path) {
+        Ok(mut handle) => match std::io::Read::read(&mut handle, &mut probe) {
+            Ok(_) => Seen::Excluded,
+            Err(_) => Seen::Unreadable,
+        },
+        Err(_) => Seen::Unreadable,
+    }
+}
+
+/// Whether no file is there at a stored id: only an id whose components are a
+/// plain path is looked up, and only a regular file answers.
+fn file_is_gone(root: &Path, item_id: &str) -> bool {
+    let Some(components) = components_of(item_id) else {
+        return false;
+    };
+    match std::fs::metadata(path_below(root, &components)) {
+        Ok(metadata) => !metadata.is_file(),
+        Err(_) => true,
+    }
+}
+
+/// Whether every component of a stored id passes the current rules: no dot name,
+/// no blacklisted directory, no skip name, and a size this Rinnsal delivers. The
+/// file's type needs its bytes, which the read decides. A member no walk sees,
+/// such as an archive member under its archive (#95), is left to its ancestor.
+fn is_under_rules(root: &Path, item_id: &str, rules: &WalkRules, config: &RinnsalConfig) -> bool {
+    let Some(components) = components_of(item_id) else {
+        return false;
+    };
+    let last = components.len() - 1;
+    for (index, component) in components.iter().enumerate() {
+        if is_dot_name(component)
+            || (index == last && rules.skip_name(component))
+            || (index != last && rules.blacklisted(component))
+        {
+            return false;
+        }
+    }
+    match std::fs::metadata(path_below(root, &components)) {
+        Ok(metadata) => {
+            metadata.is_file()
+                && metadata.len() > 0
+                && metadata.len() <= config.max_file_bytes
+        }
+        Err(_) => false,
+    }
+}
+
 /// What one delivery did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Delivered {
@@ -757,8 +946,10 @@ enum Delivered {
     HashPatched,
     /// The stored item is right as it is: the same version and hash.
     Unchanged,
-    /// The file is not one this Rinnsal delivers: Docling did not convert it,
-    /// or its type is no item.
+    /// Docling did not convert the file: no item, and it is tried again while
+    /// the pond has none (REQ-45).
+    Unconverted,
+    /// The bytes are no item: an image, or another type (REQ-44, REQ-46).
     Skipped,
 }
 

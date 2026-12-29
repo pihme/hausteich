@@ -15,6 +15,11 @@ use serde::{Deserialize, Serialize};
 pub struct StoredSource {
     /// Configured root name this source was proposed for.
     pub root: String,
+    /// The root's path as the config named it when the source was approved.
+    /// Kept so a source whose root left the config can still be walked under the
+    /// current rules, deleting what they no longer deliver (REQ-124).
+    #[serde(default)]
+    pub root_path: String,
     /// Source id returned by Hausteich.
     pub id: String,
     /// Approved source name (the owner may have edited it).
@@ -29,6 +34,7 @@ impl fmt::Debug for StoredSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoredSource")
             .field("root", &self.root)
+            .field("root_path", &self.root_path)
             .field("id", &self.id)
             .field("name", &self.name)
             .field("kind", &self.kind)

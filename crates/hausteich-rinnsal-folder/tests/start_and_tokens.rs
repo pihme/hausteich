@@ -169,6 +169,7 @@ async fn stored_source(
     (
         StoredSource {
             root: "docs".to_string(),
+            root_path: fixture.root().to_string_lossy().into_owned(),
             id: source.id,
             name: source.name,
             kind: source.kind,
