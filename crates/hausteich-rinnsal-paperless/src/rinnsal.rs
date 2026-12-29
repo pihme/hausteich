@@ -1,9 +1,7 @@
 //! Registration, sync and the pond comparison for the paperless-ngx Rinnsal.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::future::Future;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -186,27 +184,15 @@ impl RinnsalError {
     }
 }
 
-/// One pond listing: a source's items, or the client error Hausteich answered.
-pub type PondListingFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<Vec<ItemSummary>, ClientError>> + Send + 'a>>;
-
-/// How this Rinnsal lists a source's items from the pond.
-///
-/// The real listing carries the source's token, so Hausteich refuses a token it
-/// does not know, or one of another source, with `401` or `403` at the first
-/// call of a sync. A test supplies the answer here to drive a refusal Hausteich
-/// cannot yet make on its list route (see the ticket report); everything else
-/// in the sync is unchanged.
-pub type PondListing =
-    Arc<dyn Fn(PinnedClient, String, String) -> PondListingFuture<'static> + Send + Sync>;
-
-/// The real pond listing: every page of a source's items, with its token.
-fn token_listing(
-    client: PinnedClient,
-    source_id: String,
-    token: String,
-) -> PondListingFuture<'static> {
-    Box::pin(async move { client.list_items_with_token(&source_id, &token).await })
+/// The pond listing: every page of a source's items, with the source's token.
+/// Hausteich refuses a token it does not know, or one of another source, with
+/// `401` or `403` at the first call of a sync.
+async fn token_listing(
+    client: &PinnedClient,
+    source_id: &str,
+    token: &str,
+) -> Result<Vec<ItemSummary>, ClientError> {
+    client.list_items_with_token(source_id, token).await
 }
 
 /// A configured paperless-ngx Rinnsal.
@@ -216,8 +202,6 @@ pub struct Rinnsal {
     client: PinnedClient,
     /// The archive this Rinnsal reads. The sync and the fetch task share it.
     archive: Arc<dyn Archive>,
-    /// The pond listing, which carries the source's token.
-    listing: PondListing,
 }
 
 impl Rinnsal {
@@ -242,17 +226,7 @@ impl Rinnsal {
             config,
             client,
             archive,
-            listing: Arc::new(token_listing),
         })
-    }
-
-    /// Lists the pond through `listing` instead of the real list. A test drives
-    /// the refusal Hausteich answers a source's token with.
-    #[doc(hidden)]
-    pub fn with_pond_listing(&self, listing: PondListing) -> Self {
-        let mut rinnsal = self.clone();
-        rinnsal.listing = listing;
-        rinnsal
     }
 
     /// The pinned Hausteich client this Rinnsal polls, delivers and answers
@@ -504,8 +478,7 @@ impl Rinnsal {
         &self,
         stored: &StoredSource,
     ) -> Result<BTreeMap<String, ItemSummary>, RinnsalError> {
-        let listing = Arc::clone(&self.listing);
-        let pond_items = listing(self.client.clone(), stored.id.clone(), stored.token.clone())
+        let pond_items = token_listing(&self.client, &stored.id, &stored.token)
             .await
             .map_err(|source| listing_failure(stored, source))?;
         Ok(pond_items

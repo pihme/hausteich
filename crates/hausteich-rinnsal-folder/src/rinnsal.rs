@@ -683,35 +683,31 @@ impl Rinnsal {
         &self,
         stored: &StoredSource,
     ) -> Result<BTreeMap<String, ItemSummary>, RinnsalError> {
-        let items =
-            self.client
-                .list_items_with_token(&stored.id, &stored.token)
-                .await
-                .map_err(|source| match source {
-                    ClientError::UnexpectedStatus { status, body }
-                        if matches!(status, 401 | 403) =>
-                    {
-                        RinnsalError::SourceTokenRejected {
-                            source_name: stored.name.clone(),
-                            source_id: stored.id.clone(),
-                            status,
-                            body,
-                        }
-                    }
-                    ClientError::UnexpectedStatus { status, body } => {
-                        RinnsalError::ListingRejected {
-                            source_name: stored.name.clone(),
-                            source_id: stored.id.clone(),
-                            status,
-                            body,
-                        }
-                    }
-                    other => RinnsalError::ListingClient {
+        let items = self
+            .client
+            .list_items_with_token(&stored.id, &stored.token)
+            .await
+            .map_err(|source| match source {
+                ClientError::UnexpectedStatus { status, body } if matches!(status, 401 | 403) => {
+                    RinnsalError::SourceTokenRejected {
                         source_name: stored.name.clone(),
                         source_id: stored.id.clone(),
-                        source: Box::new(other),
-                    },
-                })?;
+                        status,
+                        body,
+                    }
+                }
+                ClientError::UnexpectedStatus { status, body } => RinnsalError::ListingRejected {
+                    source_name: stored.name.clone(),
+                    source_id: stored.id.clone(),
+                    status,
+                    body,
+                },
+                other => RinnsalError::ListingClient {
+                    source_name: stored.name.clone(),
+                    source_id: stored.id.clone(),
+                    source: Box::new(other),
+                },
+            })?;
         Ok(items
             .into_iter()
             .map(|item| (item.id.clone(), item))

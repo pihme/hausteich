@@ -427,9 +427,7 @@ impl AnsweringServer {
     }
 
     fn saw_token(&self, token: &str) -> bool {
-        self.tokens()
-            .iter()
-            .any(|header| header.contains(token))
+        self.tokens().iter().any(|header| header.contains(token))
     }
 }
 

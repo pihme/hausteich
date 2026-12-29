@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use common::{MockImapServer, MockMailbox, MockMessage, TestHausteich};
 use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
-use hausteich_rinnsal_imap::rinnsal::{RegistrationDecision, Rinnsal};
+use hausteich_rinnsal_imap::rinnsal::{RegistrationDecision, Rinnsal, RinnsalError};
 use hausteich_rinnsal_imap::state::StoredSource;
 use serde_json::{json, Value};
 
@@ -488,6 +488,110 @@ async fn tc_09_revoked_source_token_names_the_source_on_the_sync_path() {
     assert!(
         !message.contains("tok_sync_revoked_synthetic_value"),
         "token must not leak in errors: {message}"
+    );
+}
+
+// TC-9, TC-81: a source whose stored token Hausteich does not know fails the
+// sync at the listing, with the source's name and the refusal, rather than
+// listing an empty page and reconciling against it. The listing is the first
+// call a sync makes, and it carries the stored token, so the refusal arrives
+// before any message is read or written.
+#[tokio::test]
+async fn tc_09_unknown_token_fails_the_sync_at_the_listing() {
+    let ts = TestHausteich::start().await;
+    let mut mail = BTreeMap::new();
+    mail.insert(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![MockMessage::new(
+            1,
+            &[],
+            raw_message("Unknown", "unknown@example.test", "never delivered"),
+        )]),
+    );
+    let imap = MockImapServer::start(mail).await;
+
+    let registration = ts
+        .client
+        .register(
+            "imap-home",
+            &[hausteich_client::ProposedSource {
+                name: "Personal".to_string(),
+                kind: "mail".to_string(),
+            }],
+        )
+        .await
+        .expect("register");
+    ts.decide_registration(
+        &registration.registration_id,
+        "approve",
+        &[("Personal", "mail")],
+    )
+    .await;
+    let sources = match ts
+        .client
+        .poll_registration(&registration.registration_id, &registration.secret)
+        .await
+        .expect("poll")
+    {
+        hausteich_client::RegistrationState::Approved { sources } => sources,
+        other => panic!("expected approved, got {other:?}"),
+    };
+
+    let state_file = ts.dir.path().join("state").join("unknown-listing.json");
+    let config = config(
+        &ts,
+        state_file,
+        vec![mailbox("Personal", imap.port(), &["INBOX"])],
+    );
+    let rinnsal = Rinnsal::new(config).expect("rinnsal");
+    let state = hausteich_rinnsal_imap::state::RinnsalState {
+        rinnsal_name: "imap-home".to_string(),
+        sources: vec![hausteich_rinnsal_imap::state::StoredSource {
+            mailbox: "Personal".to_string(),
+            id: sources[0].id.clone(),
+            name: sources[0].name.clone(),
+            kind: sources[0].kind.clone(),
+            token: "tok_unknown_at_listing_synthetic".to_string(),
+        }],
+    };
+    let error = rinnsal
+        .sync_once(&state)
+        .await
+        .expect_err("the listing refuses an unknown token");
+    assert!(
+        matches!(error, RinnsalError::SourceTokenRejected { status: 401, .. }),
+        "the listing's refusal is the source's token refusal: {error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("Personal"), "names the source: {message}");
+    assert!(message.contains("401"), "reports HTTP 401: {message}");
+    assert!(
+        !message.contains("tok_unknown_at_listing_synthetic"),
+        "token must not leak in errors: {message}"
+    );
+
+    // The listing came first and the sync ended there: no body was fetched
+    // from the mailbox, so the 401 is the listing's and not a later delivery's.
+    imap.wait_idle().await;
+    assert_eq!(
+        imap.body_fetch_count(),
+        0,
+        "the sync stops at the listing, before any message is read: {:?}",
+        imap.commands()
+    );
+
+    // And nothing was delivered for the source.
+    let listed: Value = ts
+        .client
+        .get(&format!("/v1/sources/{}/items", sources[0].id))
+        .await
+        .expect("list personal")
+        .json()
+        .expect("list JSON");
+    assert_eq!(
+        listed["items"].as_array().expect("items array").len(),
+        0,
+        "nothing is delivered once the listing is refused"
     );
 }
 

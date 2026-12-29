@@ -2308,7 +2308,8 @@ async fn tc_24_item_list_pages_metadata_without_text() {
         pairs(&[("c", "vc1"), ("d", "vd1")])
     );
 
-    // Unauthenticated read is allowed; another source's items are not listed.
+    // A read with no token is allowed (REQ-67, REQ-86); a token that is sent
+    // must be this source's, and another source's items are not listed.
     let other_list = list_items(&ts, &other_source.id, "").await;
     assert_eq!(list_ids_and_versions(&other_list), pairs(&[("x", "vx")]));
     assert_eq!(
@@ -2336,6 +2337,69 @@ async fn tc_24_item_list_pages_metadata_without_text() {
     assert_eq!(max.status, 200);
     let unknown = list_items(&ts, "src_missing", "").await;
     assert_eq!(unknown.status, 404);
+}
+
+// TC-24: a token sent with the item list must be the listed source's own. No
+// token is allowed, as every read is on the home network (REQ-67); a token
+// Hausteich does not know is `401`, and a valid token of another source is
+// `403`, the same answers the neighbouring source routes give. The source's own
+// token lists its items.
+#[tokio::test]
+async fn tc_24_item_list_verifies_a_presented_token() {
+    let ts = TestServer::start().await;
+    let source = approve_source(&ts, "INBOX", "mail").await;
+    let other_source = approve_source(&ts, "Archive", "document").await;
+    let body = json!({
+        "version": "v1",
+        "format": "text/plain",
+        "text": "tokenlistword body"
+    });
+    assert_eq!(put_item(&ts, &source, "msg-1", &body).await.status, 201);
+
+    let path = format!("/v1/sources/{}/items", source.id);
+
+    let anonymous = ts.client.get(&path).await.expect("list without a token");
+    assert_eq!(anonymous.status, 200, "body: {}", anonymous.text());
+
+    let own = ts
+        .client
+        .get_with_token(&path, Some(&source.token))
+        .await
+        .expect("list with the source's token");
+    assert_eq!(own.status, 200, "body: {}", own.text());
+    let listed: Value = own.json().expect("item list JSON");
+    assert_eq!(listed["items"].as_array().expect("items array").len(), 1);
+
+    let unknown = ts
+        .client
+        .get_with_token(&path, Some("synthetic-token-never-issued"))
+        .await
+        .expect("list with an unknown token");
+    assert_eq!(
+        unknown.status,
+        401,
+        "an unknown token is refused: {}",
+        unknown.text()
+    );
+
+    let foreign = ts
+        .client
+        .get_with_token(&path, Some(&other_source.token))
+        .await
+        .expect("list with another source's token");
+    assert_eq!(
+        foreign.status,
+        403,
+        "another source's token is refused: {}",
+        foreign.text()
+    );
+    for refused in [&unknown, &foreign] {
+        let text = refused.text();
+        assert!(
+            !text.contains(&source.token) && !text.contains(&other_source.token),
+            "a refusal echoes no token: {text}"
+        );
+    }
 }
 
 // TC-13, TC-14, TC-16, TC-19: required fields, accepted formats, attachment
