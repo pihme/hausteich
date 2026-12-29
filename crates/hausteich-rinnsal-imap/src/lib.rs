@@ -8,7 +8,7 @@ pub mod cli;
 pub mod config;
 pub mod conversion;
 pub mod docling;
-mod hash;
+pub mod hash;
 mod headers;
 pub mod imap;
 pub mod mail;

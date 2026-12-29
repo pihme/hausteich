@@ -913,3 +913,158 @@ async fn tc_34_tc_35_item_stored_under_the_old_version_is_delivered_once() {
     assert_eq!(second.mailboxes[0].patched, 0);
     assert_eq!(second.mailboxes[0].unchanged, 1);
 }
+
+// TC-120: a mailbox message carries `content_hash`, the SHA-256 of the raw
+// message. An item stored before the hash existed receives it by patch the next
+// time its body is read; the sync that only changes flags reads no body and
+// writes no hash, and a later body read patches the hash without a new version.
+#[tokio::test]
+async fn tc_120_message_content_hash_is_patched_on_the_next_body_read() {
+    let ts = TestHausteich::start().await;
+    let raw = raw_message(
+        "Hash me",
+        "contenthash@example.test",
+        "contenthashbody stored body",
+    );
+    let hash = hausteich_rinnsal_imap::hash::sha256_hex(&raw);
+    let mut mail = BTreeMap::new();
+    mail.insert(
+        "INBOX".to_string(),
+        MockMailbox::new(vec![MockMessage::new(1, &[], raw.clone())]),
+    );
+    mail.insert("Archive".to_string(), MockMailbox::new(vec![]));
+    let imap = MockImapServer::start(mail).await;
+    let source = approved_source(&ts, "Personal").await;
+    let state = state_for(source.clone());
+    let item_id =
+        hausteich_rinnsal_imap::mail::item_id_of(&raw).expect("the message has a Message-ID");
+
+    // The pond item as an earlier release stored it: current folder version,
+    // the stored flags, and no `content_hash`.
+    let earlier = hausteich_client::ItemPayload {
+        version: hausteich_rinnsal_imap::mail::version("INBOX"),
+        format: "text/plain".to_string(),
+        text: "contenthashbody stored body\r\n".to_string(),
+        title: Some("Hash me".to_string()),
+        container: Some("INBOX".to_string()),
+        locator: Some("<contenthash@example.test>".to_string()),
+        fields: serde_json::json!({"flags": []})
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+        ..Default::default()
+    };
+    let put = ts
+        .client
+        .put_item(&source.id, &item_id, &source.token, &earlier)
+        .await
+        .expect("earlier delivery");
+    assert_eq!(put.status, 201, "body: {}", put.text());
+    let before = item_detail(&ts, &source.id, &item_id).await;
+    assert!(
+        before.get("content_hash").is_none(),
+        "the earlier item carries no hash: {before}"
+    );
+
+    // The first sync sees an existing item without a hash. It patches the
+    // missing hash and the flags in one call, and that patch reads the body:
+    // the hash is the SHA-256 of the raw message.
+    let rinnsal = Rinnsal::new(config(
+        &ts,
+        ts.dir.path().join("state.json"),
+        vec![mailbox("Personal", imap.port(), &["INBOX", "Archive"])],
+    ))
+    .expect("rinnsal");
+    imap.set_messages("INBOX", vec![MockMessage::new(1, &["\\Seen"], raw.clone())]);
+    imap.wait_idle().await;
+    let before_commands = imap.commands().len();
+    let flag_sync = rinnsal.sync_once(&state).await.expect("flag sync");
+    assert_eq!(flag_sync.mailboxes[0].delivered, 0, "no new version");
+    assert_eq!(flag_sync.mailboxes[0].patched, 1, "the flags are patched");
+    let delta: Vec<String> = imap
+        .commands()
+        .into_iter()
+        .skip(before_commands)
+        .map(|line| line.to_ascii_uppercase())
+        .collect();
+    assert!(
+        delta.iter().any(|line| line.contains("BODY.PEEK[]")),
+        "the missing hash reads the body: {delta:?}"
+    );
+    imap.wait_idle().await;
+    let after_flags = item_detail(&ts, &source.id, &item_id).await;
+    assert_eq!(after_flags["fields"]["flags"], json!(["\\Seen"]));
+    assert_eq!(
+        after_flags["content_hash"], hash,
+        "the missing hash arrives by patch"
+    );
+    assert_eq!(after_flags["version"], before["version"], "no new version");
+    assert_eq!(
+        after_flags["text"], before["text"],
+        "the hash patch keeps the stored text"
+    );
+
+    // A later flag change has no missing hash to patch: it is the flags alone
+    // and reads no body.
+    imap.set_messages(
+        "INBOX",
+        vec![MockMessage::new(1, &["\\Seen", "\\Flagged"], raw.clone())],
+    );
+    imap.wait_idle().await;
+    let before_commands = imap.commands().len();
+    let flag_sync = rinnsal.sync_once(&state).await.expect("second flag sync");
+    assert_eq!(flag_sync.mailboxes[0].patched, 1);
+    let delta: Vec<String> = imap
+        .commands()
+        .into_iter()
+        .skip(before_commands)
+        .map(|line| line.to_ascii_uppercase())
+        .collect();
+    assert!(
+        !delta.iter().any(|line| line.contains("BODY.PEEK[]")),
+        "a flag change alone must not fetch the body: {delta:?}"
+    );
+    imap.wait_idle().await;
+    let after_flags = item_detail(&ts, &source.id, &item_id).await;
+    assert_eq!(
+        after_flags["fields"]["flags"],
+        json!(["\\Seen", "\\Flagged"])
+    );
+    assert_eq!(
+        after_flags["content_hash"], hash,
+        "a flag change leaves the hash alone"
+    );
+
+    // The message changes folder: its version changes, so its body is read and
+    // the hash arrives with the delivery.
+    imap.set_messages("INBOX", vec![]);
+    imap.set_messages(
+        "Archive",
+        vec![MockMessage::new(1, &["\\Seen"], raw.clone())],
+    );
+    imap.wait_idle().await;
+    let move_sync = rinnsal.sync_once(&state).await.expect("move sync");
+    assert_eq!(move_sync.mailboxes[0].delivered, 1);
+    let moved = item_detail(&ts, &source.id, &item_id).await;
+    assert_ne!(moved["version"], before["version"]);
+    assert_eq!(
+        moved["content_hash"], hash,
+        "the hash is the SHA-256 of the raw message"
+    );
+
+    let list: Value = ts
+        .client
+        .get(&format!("/v1/sources/{}/items", source.id))
+        .await
+        .expect("list items")
+        .json()
+        .expect("list JSON");
+    assert_eq!(list["items"][0]["content_hash"], hash);
+
+    // A message that already carries its hash keeps it and writes nothing.
+    let written = ts.last_item_change(&source.id).await;
+    let steady = rinnsal.sync_once(&state).await.expect("steady sync");
+    assert_eq!(steady.mailboxes[0].delivered, 0);
+    assert_eq!(steady.mailboxes[0].patched, 0);
+    assert_eq!(ts.last_item_change(&source.id).await, written);
+}

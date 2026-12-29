@@ -18,6 +18,7 @@ use crate::cache::ContentCache;
 use crate::config::{ConfigError, MailboxConfig, RinnsalConfig};
 use crate::conversion::{Converter, NotConfigured};
 use crate::docling::DoclingConverter;
+use crate::hash::sha256_hex;
 use crate::imap::{ImapClient, ImapError, ImapSession};
 use crate::mail::{
     item_id_of, item_id_of_headers, parse_message, version, MailError, ParsedMessage,
@@ -35,6 +36,14 @@ pub const CONTENT_CACHE_CAPACITY: usize = 64;
 /// Bound on the total bytes the content cache holds, so memory stays bounded
 /// regardless of how large individual bodies are.
 pub const CONTENT_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// One item the sync patches: its new flag set, plus its `content_hash` when
+/// the stored item has none and the body was read to compute it.
+struct FlagPatch {
+    item_id: String,
+    flags: Vec<String>,
+    content_hash: Option<String>,
+}
 
 /// Attachment places recorded for one mailbox message whose body was read.
 struct RecordedPlaces {
@@ -1027,7 +1036,7 @@ impl Rinnsal {
         let mut present: HashMap<String, ItemAddress> = HashMap::new();
         let mut folder_meta: HashMap<String, FolderMeta> = HashMap::new();
         let mut to_deliver: Vec<ParsedMessage> = Vec::new();
-        let mut to_patch: Vec<(String, Vec<String>)> = Vec::new();
+        let mut to_patch: Vec<FlagPatch> = Vec::new();
         let mut unchanged = 0usize;
         // Places for messages whose body was read in this pass. A message that
         // was not re-read keeps the places already recorded.
@@ -1166,9 +1175,39 @@ impl Rinnsal {
                     // An item that carries no `fields.flags` yet is patched even
                     // when the mailbox has no flags: "not written yet" and "no
                     // flags" must not look the same on the next sync.
-                    match stored_flags(stored_item) {
-                        Some(stored) if same_flags(&flags, &stored) => unchanged += 1,
-                        _ => to_patch.push((item_id.clone(), flags)),
+                    let flags_changed = match stored_flags(stored_item) {
+                        Some(stored) => !same_flags(&flags, &stored),
+                        None => true,
+                    };
+                    // An item stored before `content_hash` existed receives its
+                    // hash by patch, and that patch needs the body (REQ-120).
+                    // A body is read here only while the hash is missing; a
+                    // flag change on a hashed item never reads one.
+                    let content_hash = if stored_item.content_hash.is_some() {
+                        None
+                    } else {
+                        let raw = session.uid_fetch_body(uid).await.map_err(|source| {
+                            RinnsalError::Imap {
+                                mailbox: mailbox.name.clone(),
+                                source,
+                            }
+                        })?;
+                        raw.map(|raw| sha256_hex(&raw))
+                    };
+                    if content_hash.is_some() {
+                        to_patch.push(FlagPatch {
+                            item_id: item_id.clone(),
+                            flags,
+                            content_hash,
+                        });
+                    } else if flags_changed {
+                        to_patch.push(FlagPatch {
+                            item_id: item_id.clone(),
+                            flags,
+                            content_hash: None,
+                        });
+                    } else {
+                        unchanged += 1;
                     }
                     present.insert(
                         item_id,
@@ -1242,8 +1281,18 @@ impl Rinnsal {
         }
 
         let mut patched = 0;
-        for (item_id, flags) in to_patch {
-            let patch = json!({ "fields": { "flags": flags } });
+        for FlagPatch {
+            item_id,
+            flags,
+            content_hash,
+        } in to_patch
+        {
+            let patch = match content_hash {
+                Some(content_hash) => {
+                    json!({ "fields": { "flags": flags }, "content_hash": content_hash })
+                }
+                None => json!({ "fields": { "flags": flags } }),
+            };
             let response = self
                 .client
                 .patch_item(&stored.id, &item_id, &stored.token, &patch)
@@ -1631,6 +1680,7 @@ mod tests {
             role: Some("attachment".to_string()),
             parent: Some("root".to_string()),
             locator: Some("root".to_string()),
+            content_hash: Some(version.to_string()),
             fields: Map::new(),
         }
     }

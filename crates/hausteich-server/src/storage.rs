@@ -188,6 +188,7 @@ CREATE TABLE IF NOT EXISTS items (
     role TEXT,
     parent TEXT,
     locator TEXT,
+    content_hash TEXT,
     fields_json TEXT NOT NULL,
     doc_id INTEGER UNIQUE,
     updated_at INTEGER NOT NULL,
@@ -296,6 +297,8 @@ pub struct ItemInput {
     pub role: Option<String>,
     pub parent: Option<String>,
     pub locator: Option<String>,
+    /// The lowercase hex SHA-256 of the item's original bytes. Stored as given.
+    pub content_hash: Option<String>,
     pub fields: Map<String, Value>,
 }
 
@@ -316,6 +319,7 @@ pub struct ItemPatch {
     pub role: Option<String>,
     pub parent: Option<String>,
     pub locator: Option<String>,
+    pub content_hash: Option<String>,
     pub fields: Option<Map<String, Value>>,
 }
 
@@ -334,6 +338,7 @@ impl ItemPatch {
             && self.role.is_none()
             && self.parent.is_none()
             && self.locator.is_none()
+            && self.content_hash.is_none()
             && self.fields.is_none()
     }
 
@@ -360,6 +365,7 @@ pub struct StoredItem {
     pub role: Option<String>,
     pub parent: Option<String>,
     pub locator: Option<String>,
+    pub content_hash: Option<String>,
     pub fields: Map<String, Value>,
 }
 
@@ -386,6 +392,7 @@ pub struct ItemSummary {
     pub role: Option<String>,
     pub parent: Option<String>,
     pub locator: Option<String>,
+    pub content_hash: Option<String>,
     pub fields: Map<String, Value>,
 }
 
@@ -518,6 +525,7 @@ impl Storage {
             prepare_private_sidecars(&conn, &db_path)?;
             conn.execute_batch(SCHEMA)?;
             ensure_source_status_columns(&conn)?;
+            ensure_item_content_hash(&conn)?;
             // A restart loses every open long-poll, so no source is online
             // until its Rinnsal reconnects.
             conn.execute("UPDATE sources SET online = 0", [])?;
@@ -976,10 +984,10 @@ impl Storage {
                     "INSERT INTO items (
                         source_id, external_id, version, format, text, title, author, date,
                         date_key, container, tags_json, privacy, role, parent, locator,
-                        fields_json, doc_id, updated_at
+                        content_hash, fields_json, doc_id, updated_at
                      ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                        ?16, ?17, ?18
+                        ?16, ?17, ?18, ?19
                      )",
                     params![
                         source_id,
@@ -997,6 +1005,7 @@ impl Storage {
                         input.role,
                         input.parent,
                         input.locator,
+                        input.content_hash,
                         fields_json,
                         doc_id.0,
                         unix_now(),
@@ -1008,7 +1017,7 @@ impl Storage {
                         version = ?3, format = ?4, text = ?5, title = ?6, author = ?7,
                         date = ?8, date_key = ?9, container = ?10, tags_json = ?11,
                         privacy = ?12, role = ?13, parent = ?14, locator = ?15,
-                        fields_json = ?16, doc_id = ?17, updated_at = ?18
+                        content_hash = ?16, fields_json = ?17, doc_id = ?18, updated_at = ?19
                      WHERE source_id = ?1 AND external_id = ?2",
                     params![
                         source_id,
@@ -1026,6 +1035,7 @@ impl Storage {
                         input.role,
                         input.parent,
                         input.locator,
+                        input.content_hash,
                         fields_json,
                         doc_id.0,
                         unix_now()
@@ -1123,7 +1133,7 @@ impl Storage {
                     version = ?3, format = ?4, text = ?5, title = ?6, author = ?7,
                     date = ?8, date_key = ?9, container = ?10, tags_json = ?11,
                     privacy = ?12, role = ?13, parent = ?14, locator = ?15,
-                    fields_json = ?16, doc_id = ?17, updated_at = ?18
+                    content_hash = ?16, fields_json = ?17, doc_id = ?18, updated_at = ?19
                  WHERE source_id = ?1 AND external_id = ?2",
                 params![
                     source_id,
@@ -1141,6 +1151,7 @@ impl Storage {
                     merged.role,
                     merged.parent,
                     merged.locator,
+                    merged.content_hash,
                     fields_json,
                     doc_id,
                     unix_now()
@@ -1192,7 +1203,8 @@ impl Storage {
             }
             let mut stmt = conn.prepare(
                 "SELECT external_id, version, title, author, date, container,
-                        tags_json, privacy, role, parent, locator, fields_json
+                        tags_json, privacy, role, parent, locator, content_hash,
+                        fields_json
                  FROM items
                  WHERE source_id = ?1 AND (?2 IS NULL OR external_id > ?2 COLLATE BINARY)
                  ORDER BY external_id COLLATE BINARY
@@ -1201,7 +1213,7 @@ impl Storage {
             let rows = stmt
                 .query_map(params![source_id, after, limit as i64], |row| {
                     let tags_json: String = row.get(6)?;
-                    let fields_json: String = row.get(11)?;
+                    let fields_json: String = row.get(12)?;
                     Ok(ItemSummary {
                         id: row.get(0)?,
                         version: row.get(1)?,
@@ -1214,6 +1226,7 @@ impl Storage {
                         role: row.get(8)?,
                         parent: row.get(9)?,
                         locator: row.get(10)?,
+                        content_hash: row.get(11)?,
                         fields: serde_json::from_str(&fields_json).unwrap_or_default(),
                     })
                 })?
@@ -1286,10 +1299,7 @@ impl Storage {
             for hit in hits {
                 let item: Option<StoredItem> = conn
                     .query_row(
-                        "SELECT source_id, external_id, version, format, text, title, author,
-                                date, container, tags_json, privacy, role, parent, locator,
-                                fields_json
-                         FROM items WHERE doc_id = ?1",
+                        &format!("SELECT {ITEM_COLUMNS} FROM items WHERE doc_id = ?1"),
                         params![hit.doc_id.0],
                         row_to_item,
                     )
@@ -1645,8 +1655,35 @@ fn ensure_source_status_columns(conn: &Connection) -> Result<(), rusqlite::Error
     Ok(())
 }
 
+/// Adds `content_hash` to a database written before it existed and fills it in
+/// where the stored version already is the item's original bytes: a mail
+/// attachment or a folder file (REQ-120, REQ-104, REQ-43). A mailbox message's
+/// version is a function of its folder, so its hash stays absent until its
+/// Rinnsal reads the body and patches it.
+fn ensure_item_content_hash(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare("PRAGMA table_info(items)")?;
+    let columns: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if columns.iter().any(|column| column == "content_hash") {
+        return Ok(());
+    }
+    conn.execute_batch("ALTER TABLE items ADD COLUMN content_hash TEXT")?;
+    conn.execute(
+        "UPDATE items SET content_hash = version WHERE role = 'attachment'",
+        [],
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS items_content_hash ON items(content_hash)",
+        [],
+    )?;
+    Ok(())
+}
+
 const ITEM_COLUMNS: &str = "source_id, external_id, version, format, text, title, author, \
-                            date, container, tags_json, privacy, role, parent, locator, fields_json";
+                            date, container, tags_json, privacy, role, parent, locator, \
+                            content_hash, fields_json";
 
 fn load_item(
     conn: &Connection,
@@ -1712,7 +1749,7 @@ fn index_document(
 
 fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredItem> {
     let tags_json: String = row.get(9)?;
-    let fields_json: String = row.get(14)?;
+    let fields_json: String = row.get(15)?;
     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
     let fields: Map<String, Value> = serde_json::from_str(&fields_json).unwrap_or_default();
     Ok(StoredItem {
@@ -1730,6 +1767,7 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredItem> {
         role: row.get(11)?,
         parent: row.get(12)?,
         locator: row.get(13)?,
+        content_hash: row.get(14)?,
         fields,
     })
 }
@@ -1809,6 +1847,10 @@ fn merge_patch(current: &StoredItem, patch: &ItemPatch) -> ItemInput {
         role: patch.role.clone().or_else(|| current.role.clone()),
         parent: patch.parent.clone().or_else(|| current.parent.clone()),
         locator: patch.locator.clone().or_else(|| current.locator.clone()),
+        content_hash: patch
+            .content_hash
+            .clone()
+            .or_else(|| current.content_hash.clone()),
         fields,
     }
 }
@@ -1829,6 +1871,7 @@ fn stored_item(source_id: &str, external_id: &str, input: ItemInput) -> StoredIt
         role: input.role,
         parent: input.parent,
         locator: input.locator,
+        content_hash: input.content_hash,
         fields: input.fields,
     }
 }
@@ -2062,6 +2105,7 @@ mod tests {
             role: None,
             parent: None,
             locator: None,
+            content_hash: None,
             fields: Map::new(),
         }
     }

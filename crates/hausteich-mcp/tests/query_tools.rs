@@ -50,6 +50,9 @@ async fn tc_3_tc_72_tc_73_tc_74_search_and_get_item_map_query_interface_results(
             role: Some("attachment".to_string()),
             parent: Some("parent-1".to_string()),
             locator: Some("imap:message-id:offer-1@example.test".to_string()),
+            content_hash: Some(
+                "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9".to_string(),
+            ),
             fields: fields.clone(),
         },
     )

@@ -99,6 +99,9 @@ pub struct ItemPayload {
     pub parent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locator: Option<String>,
+    /// The lowercase hex SHA-256 of the item's original bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
     #[serde(default)]
     pub fields: serde_json::Map<String, serde_json::Value>,
 }
@@ -129,6 +132,10 @@ pub struct ItemSummary {
     pub parent: Option<String>,
     #[serde(default)]
     pub locator: Option<String>,
+    /// The lowercase hex SHA-256 of the item's original bytes. It is absent on
+    /// an item stored before the hash existed, until a body read patches it.
+    #[serde(default)]
+    pub content_hash: Option<String>,
     #[serde(default)]
     pub fields: serde_json::Map<String, serde_json::Value>,
 }

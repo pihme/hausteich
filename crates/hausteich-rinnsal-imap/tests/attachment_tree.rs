@@ -156,6 +156,7 @@ struct Harness {
     source: StoredSource,
     state: RinnsalState,
     message_id: String,
+    raw: Vec<u8>,
 }
 
 async fn harness(raw: Vec<u8>, message_id: &str) -> Harness {
@@ -171,7 +172,7 @@ async fn harness_with_converter(
     let mut mail = BTreeMap::new();
     mail.insert(
         "INBOX".to_string(),
-        MockMailbox::new(vec![MockMessage::new(1, &["\\Seen"], raw)]),
+        MockMailbox::new(vec![MockMessage::new(1, &["\\Seen"], raw.clone())]),
     );
     mail.insert("Archive".to_string(), MockMailbox::new(Vec::new()));
     let imap = MockImapServer::start(mail).await;
@@ -200,6 +201,7 @@ async fn harness_with_converter(
         source,
         state,
         message_id,
+        raw,
     }
 }
 
@@ -230,6 +232,11 @@ impl Harness {
 
     async fn message(&self) -> Value {
         self.item(&self.message_id).await
+    }
+
+    /// The raw bytes of the one message the mailbox holds.
+    fn raw(&self) -> Vec<u8> {
+        self.raw.clone()
     }
 
     /// Fetches one original. A `503` while the fetch long-poll reconnects is
@@ -397,6 +404,11 @@ async fn text_attachment_becomes_an_item_and_unconverted_parts_stay_listed() {
     h.sync().await;
 
     let message = h.message().await;
+    assert_eq!(
+        message["content_hash"],
+        sha256_hex(&h.raw()),
+        "a mailbox message's content hash is the SHA-256 of the raw message"
+    );
     let entries = message["fields"]["attachments"]
         .as_array()
         .expect("attachment list");
@@ -440,6 +452,10 @@ async fn text_attachment_becomes_an_item_and_unconverted_parts_stay_listed() {
     );
     assert_eq!(log_item["privacy"], "default");
     assert_eq!(log_item["version"], sha256_hex(log));
+    assert_eq!(
+        log_item["content_hash"], log_item["version"],
+        "an attachment item's content hash is its version"
+    );
     assert_eq!(log_item["locator"], h.message_id);
     assert_eq!(
         log_item["fields"],

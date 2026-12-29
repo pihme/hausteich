@@ -89,6 +89,7 @@ pub(crate) fn parse_message_with_limits(
             role: None,
             parent: None,
             locator: headers::message_id(&root),
+            content_hash: Some(sha256_hex(raw)),
             fields,
         },
         attachments: planned.items,
