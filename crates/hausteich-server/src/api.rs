@@ -224,6 +224,32 @@ pub(super) async fn get_item(
     }
 }
 
+pub(super) async fn get_copies(
+    State(state): State<AppState>,
+    Path((source_id, item_id)): Path<(String, String)>,
+) -> Response {
+    let storage = state.storage.clone();
+    match run_storage(move || storage.item_copies(&source_id, &item_id)).await {
+        Ok(copies) => {
+            let items: Vec<Value> = copies
+                .iter()
+                .map(|copy| {
+                    let mut object = Map::new();
+                    object.insert("source".to_string(), json!(copy.source));
+                    object.insert("kind".to_string(), json!(copy.kind));
+                    object.insert("id".to_string(), json!(copy.id));
+                    insert_optional(&mut object, "title", &copy.title);
+                    insert_optional(&mut object, "locator", &copy.locator);
+                    insert_optional(&mut object, "parent", &copy.parent);
+                    Value::Object(object)
+                })
+                .collect();
+            (StatusCode::OK, Json(json!({"items": items}))).into_response()
+        }
+        Err(response) => response,
+    }
+}
+
 /// Long-poll held open by a Rinnsal for one source. While it is open the
 /// source is online; yielding the task or dropping the body ends the call.
 struct LongPollStream {
@@ -672,11 +698,14 @@ async fn run_storage<T: Send + 'static>(
 ) -> Result<T, Response> {
     match tokio::task::spawn_blocking(op).await {
         Ok(result) => result.map_err(storage_error_response),
-        Err(err) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": format!("storage task failed: {err}")})),
-        )
-            .into_response()),
+        Err(err) => {
+            eprintln!("hausteich-server: storage error: storage task failed: {err}");
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("storage task failed: {err}")})),
+            )
+                .into_response())
+        }
     }
 }
 
@@ -945,6 +974,13 @@ pub(super) fn unauthorized_with(message: &str) -> Response {
         .into_response()
 }
 
+/// Reports the storage error behind a `500` on stderr. A failure that leaves
+/// the client with no explanation must leave a trace on the server, or a
+/// reported 500 cannot be diagnosed (REQ-31 keeps retries, not logging).
+pub(super) fn log_storage_error(err: &StorageError, context: &str) {
+    eprintln!("hausteich-server: storage error: {context}: {err}");
+}
+
 pub(super) fn storage_error_response(err: StorageError) -> Response {
     match err {
         StorageError::NotFound => (
@@ -1003,11 +1039,14 @@ pub(super) fn storage_error_response(err: StorageError) -> Response {
             Json(json!({"error": err.to_string()})),
         )
             .into_response(),
-        other => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": other.to_string()})),
-        )
-            .into_response(),
+        other => {
+            log_storage_error(&other, "storage");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": other.to_string()})),
+            )
+                .into_response()
+        }
     }
 }
 
