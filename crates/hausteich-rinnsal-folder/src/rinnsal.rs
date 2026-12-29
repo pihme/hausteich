@@ -10,15 +10,16 @@
 //! disk, and a root taken out of the config all take their items with them on
 //! the next sync.
 //!
-//! What a qualifying file is decided in two places, and those are the seams the
-//! later tickets extend: [`Rinnsal::read_qualifying`] reads a walked file when
-//! its bytes could be an item (a text file, or a PDF or office file), and
-//! [`Rinnsal::deliver_file`] turns those bytes into one item with no parent.
-//! Folder archives (#95) add a whole-file claim there, before the loose-file
-//! delivery, so an archive's members land as its children rather than as loose
-//! files. Config-narrowing deletion (#96) adds a record of the rules a sync ran
-//! under; until then a narrowed rule already shows as an item the walk no
-//! longer sees, which the reconcile at the end of [`Rinnsal::sync_root`] deletes.
+//! What a qualifying file is decided in two places, and those are the seams
+//! the later tickets extend: [`Rinnsal::read_qualifying`] reads a walked file
+//! when its bytes could be an item (an archive file, a text file, or a PDF or
+//! office file), and [`Rinnsal::deliver_file`] turns those bytes into one item
+//! with no parent. A folder archive (#95) is claimed there before the
+//! loose-file delivery and delivered by [`Rinnsal::deliver_archive`], so its
+//! members land as its children rather than as loose files. Config-narrowing
+//! deletion (#96) adds a record of the rules a sync ran under; until then a
+//! narrowed rule already shows as an item the walk no longer sees, which the
+//! reconcile at the end of [`Rinnsal::sync_root`] deletes.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -36,6 +37,7 @@ use hausteich_rinnsal::docling::DoclingConverter;
 use hausteich_rinnsal::hash::sha256_hex;
 use hausteich_rinnsal::pagecount;
 
+use crate::archive;
 use crate::classify::{classify, FileKind};
 use crate::config::{ConfigError, RinnsalConfig, RootConfig};
 pub use crate::fetch::fetch_failure as loop_failure;
@@ -49,6 +51,14 @@ use crate::walk::{walk, walked_file, WalkRules, WalkedFile};
 
 /// The source kind every root is registered as (REQ-41).
 pub const SOURCE_KIND: &str = "file";
+
+/// The role a member of a folder archive is delivered with (REQ-123).
+pub const ATTACHMENT_ROLE: &str = "attachment";
+
+/// Most bytes of an archive file that are read before it is opened: the 50 MB
+/// Hausteich passes through as an original (REQ-69), and one byte to tell that
+/// the file is above it.
+pub const ARCHIVE_READ_BYTES: u64 = hausteich_rinnsal::fetch::MAX_ORIGINAL_BYTES as u64;
 
 /// Outcome of ensuring the Rinnsal is registered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -423,17 +433,24 @@ impl Rinnsal {
                     continue;
                 }
             }
-            let Some(bytes) = self.read_qualifying(&file) else {
+            let Some(qualifying) = self.read_qualifying(&file, stored_item) else {
                 // Not a file this Rinnsal delivers, empty, over the cap, or
                 // unreadable: no item, and an item the pond holds for it is left
                 // for the next sync to look at again (REQ-45).
                 report.skipped += 1;
                 continue;
             };
-            match self
-                .deliver_file(stored, &file, &bytes, stored_item)
-                .await?
-            {
+            let outcome = match qualifying {
+                Qualifying::Loose(bytes) => {
+                    self.deliver_file(stored, &file, &bytes, stored_item).await?
+                }
+                Qualifying::Archive(bytes, members) => {
+                    self.deliver_archive(stored, &file, &bytes, &members, &pond)
+                        .await?
+                }
+                Qualifying::Unchanged => Delivered::Unchanged,
+            };
+            match outcome {
                 Delivered::Item => report.delivered += 1,
                 Delivered::HashPatched => report.patched += 1,
                 Delivered::Skipped => report.skipped += 1,
@@ -443,11 +460,28 @@ impl Rinnsal {
 
         // Every stored item the walk did not see is gone: a file that moved or
         // was removed, a file a newly narrowed rule no longer lets through, and
-        // an item a file no longer qualifies for (REQ-43, REQ-124).
+        // an item a file no longer qualifies for (REQ-43, REQ-124). An archive
+        // file's members are stored although no walked file has their id, so
+        // every id below a walked file's id and `/` belongs to that file and
+        // stays (REQ-123): deleting the archive item takes them with it
+        // (REQ-23).
         let stored_ids: Vec<&String> = pond.keys().collect();
         let mut gone: Vec<&String> = stored_ids
             .into_iter()
-            .filter(|item_id| !present.contains_key(*item_id))
+            .filter(|item_id| {
+                !present.contains_key(*item_id)
+                    && !item_id
+                        .split('/')
+                        .scan(String::new(), |prefix, component| {
+                            if !prefix.is_empty() {
+                                prefix.push('/');
+                            }
+                            prefix.push_str(component);
+                            Some(prefix.clone())
+                        })
+                        .take_while(|prefix| prefix != *item_id)
+                        .any(|prefix| present.contains_key(&prefix))
+            })
             .collect();
         gone.sort();
         // An item that was delivered or patched in this pass is not deleted:
@@ -460,14 +494,40 @@ impl Rinnsal {
         Ok(report)
     }
 
-    /// Reads a walked file when its bytes could be an item: a text file, or a
-    /// PDF or office file.
+    /// Reads a walked file when its bytes could be an item: an archive file
+    /// (REQ-123), a text file, or a PDF or office file.
     ///
-    /// The read is bounded by one byte past the cap, so the file is never held
-    /// above it. An empty file, a file over the cap, an image and any other file
-    /// are `None` here (REQ-44, REQ-46). This is where a folder archive (#95)
-    /// claims a whole file before the loose-file classification.
-    fn read_qualifying(&self, file: &WalkedFile) -> Option<Vec<u8>> {
+    /// A loose file's read is bounded by one byte past `max_file_bytes`, so it
+    /// is never held above it; an empty file, a file over the cap, an image and
+    /// any other file are `None` here (REQ-44, REQ-46). An archive file is an
+    /// item at any size, so its read stops one byte past the 50 MB Hausteich
+    /// passes through as an original (REQ-69): the members are then taken from
+    /// what was read and the item is delivered. Opening uses the shared opener
+    /// with this file's member limit (REQ-125).
+    fn read_qualifying(
+        &self,
+        file: &WalkedFile,
+        stored_item: Option<&ItemSummary>,
+    ) -> Option<Qualifying> {
+        if let Some(kind) = archive::kind_of_name(&file.title) {
+            // A stored archive whose size and modification time are unchanged
+            // is not read again (REQ-43); there is nothing for a hash patch to
+            // do, because an archive item's bytes are the file itself.
+            // An unchanged archive is not opened again, and its members are
+            // left as they are.
+            if let Some(item) = stored_item {
+                if same_metadata(item, &file) {
+                    return Some(Qualifying::Unchanged);
+                }
+            }
+            // Unreadable archive bytes open as an empty listing, so the file
+            // itself is still delivered (REQ-110, REQ-123).
+            let bytes = read_bounded(&file.path, ARCHIVE_READ_BYTES)
+                .map(|(bytes, _)| bytes)
+                .unwrap_or_default();
+            let members = archive::open(kind, &bytes, self.config.max_file_bytes);
+            return Some(Qualifying::Archive(bytes, members));
+        }
         if file.size == 0 || file.size > self.config.max_file_bytes {
             return None;
         }
@@ -476,9 +536,88 @@ impl Rinnsal {
             return None;
         }
         match classify(&file.title, &bytes) {
-            FileKind::Text(_) | FileKind::Document(_) => Some(bytes),
+            FileKind::Text(_) | FileKind::Document(_) => Some(Qualifying::Loose(bytes)),
             FileKind::Image | FileKind::Other => None,
         }
+    }
+
+    /// Puts an archive file's item and, after it, one item for each member that
+    /// is delivered (REQ-123).
+    ///
+    /// The archive's text is its member paths, one per line, and its fields
+    /// carry `fields.attachments`. A member's id is the archive path, `/`, and
+    /// the member path; its parent is the archive, its role `attachment`, its
+    /// title the member path, and its author, date, container, tags and privacy
+    /// are the archive item's. An unchanged archive puts nothing.
+    async fn deliver_archive(
+        &self,
+        stored: &StoredSource,
+        file: &WalkedFile,
+        bytes: &[u8],
+        members: &[archive::OpenedMember],
+        pond: &BTreeMap<String, ItemSummary>,
+    ) -> Result<Delivered, RinnsalError> {
+        let hash = sha256_hex(bytes);
+        let payload = ItemPayload {
+            version: hash.clone(),
+            format: "text/plain".to_string(),
+            text: archive::listing_text(members),
+            title: Some(file.title.clone()),
+            author: None,
+            date: Some(file.modified.to_string()),
+            container: file.container.clone(),
+            tags: Vec::new(),
+            privacy: None,
+            role: None,
+            parent: None,
+            locator: Some(locator(
+                &self.config.computer_name,
+                &root_name(&self.config, stored),
+                &file.components,
+            )),
+            content_hash: Some(hash),
+            fields: archive::archive_fields(file.size, file.modified, members, &file.id),
+        };
+        self.put_item(stored, &file.id, &payload).await?;
+        for member in members {
+            let Some(member_bytes) = &member.deliverable else {
+                continue;
+            };
+            let Some(format) = member.format else {
+                continue;
+            };
+            let member_payload = ItemPayload {
+                version: sha256_hex(member_bytes),
+                format: format.to_string(),
+                text: String::from_utf8_lossy(member_bytes).into_owned(),
+                title: Some(member.name.clone()),
+                author: payload.author.clone(),
+                date: payload.date.clone(),
+                container: payload.container.clone(),
+                tags: payload.tags.clone(),
+                privacy: payload.privacy.clone(),
+                role: Some(ATTACHMENT_ROLE.to_string()),
+                parent: Some(file.id.clone()),
+                locator: payload.locator.clone(),
+                content_hash: Some(sha256_hex(member_bytes)),
+                fields: Map::new(),
+            };
+            let member_id = archive::member_id(&file.id, &member.name);
+            self.put_item(stored, &member_id, &member_payload).await?;
+        }
+        // A stored item below this archive that the new listing does not name
+        // belongs to a member the archive no longer holds (REQ-124).
+        let prefix = format!("{}/", file.id);
+        let listed: Vec<String> = members
+            .iter()
+            .map(|member| archive::member_id(&file.id, &member.name))
+            .collect();
+        for item_id in pond.keys().filter(|item_id| {
+            item_id.starts_with(&prefix) && !listed.contains(item_id)
+        }) {
+            self.delete_item(stored, item_id).await?;
+        }
+        Ok(Delivered::Item)
     }
 
     /// Turns one qualifying file into its item, or patches the one thing a
@@ -729,7 +868,15 @@ impl Rinnsal {
 
     /// Reads a walked file's original. `None` is gone: empty, over the cap, out
     /// of the rules, or no longer the file it was.
+    ///
+    /// An archive file is an item at any size, so its original is read up to
+    /// the 50 MB Hausteich passes through; above that the item exists and its
+    /// original is gone (REQ-69, REQ-123).
     fn read_original(&self, file: &WalkedFile) -> Option<Vec<u8>> {
+        if archive::kind_of_name(&file.title).is_some() {
+            let (bytes, _) = read_bounded(&file.path, ARCHIVE_READ_BYTES).ok()?;
+            return (bytes.len() as u64 <= ARCHIVE_READ_BYTES).then_some(bytes);
+        }
         if file.size == 0 || file.size > self.config.max_file_bytes {
             return None;
         }
@@ -744,6 +891,17 @@ impl Rinnsal {
             FileKind::Image | FileKind::Other => None,
         }
     }
+}
+
+/// What one walked file turned out to be when it was read (REQ-123).
+enum Qualifying {
+    /// A loose file's bytes, for [`Rinnsal::deliver_file`].
+    Loose(Vec<u8>),
+    /// An archive file's bytes and its members, for [`Rinnsal::deliver_archive`].
+    Archive(Vec<u8>, Vec<archive::OpenedMember>),
+    /// An archive file the pond holds as it is: it is not opened again
+    /// (REQ-43).
+    Unchanged,
 }
 
 /// What one delivery did.

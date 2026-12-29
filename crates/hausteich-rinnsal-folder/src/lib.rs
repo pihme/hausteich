@@ -6,6 +6,7 @@
 //! the page counter and content hashing come from [`hausteich_rinnsal`], which
 //! every Rinnsal shares (REQ-126).
 
+pub mod archive;
 pub mod classify;
 pub mod cli;
 pub mod config;

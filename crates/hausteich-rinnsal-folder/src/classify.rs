@@ -1,9 +1,10 @@
-//! What one walked file is (REQ-44, REQ-46).
+//! What one walked file is (REQ-44, REQ-46, REQ-123).
 //!
 //! The member types are the mail member types (REQ-110). A file with no
 //! extension is text when its leading bytes hold no NUL. A PDF or office file
 //! is that file's Docling document. An image is no item and is sent nowhere.
-//! Every other file is no item.
+//! Every other file is no item. A mail file is recognized so an archive's
+//! members can leave it listed and unopened (REQ-109).
 
 /// How many leading bytes are read to decide whether a file with no extension
 /// holds a NUL byte. One byte past the limit is read before it is a candidate.
@@ -83,6 +84,15 @@ fn is_document(extension: &str) -> bool {
         extension,
         "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "rtf"
     )
+}
+
+/// The suffixes of a mail file (REQ-109): a message or an mbox inside an
+/// archive file is listed and not walked.
+const MAIL_SUFFIXES: [&str; 2] = ["eml", "mbox"];
+
+/// Whether a name is a mail file's, by its case-insensitive suffix.
+pub fn is_mail_file(name: &str) -> bool {
+    extension_of(name).is_some_and(|extension| MAIL_SUFFIXES.contains(&extension.as_str()))
 }
 
 /// Types one file from its name and its first bytes.
