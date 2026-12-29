@@ -46,8 +46,12 @@ async fn approved_source(ts: &TestHausteich) -> StoredSource {
         )
         .await
         .expect("register");
-    ts.decide_registration(&registration.registration_id, "approve", &[("laptop docs", "file")])
-        .await;
+    ts.decide_registration(
+        &registration.registration_id,
+        "approve",
+        &[("laptop docs", "file")],
+    )
+    .await;
     let sources = match ts
         .client
         .poll_registration(&registration.registration_id, &registration.secret)
@@ -221,7 +225,11 @@ async fn tc_123_a_folder_archive_is_an_item_and_its_text_members_are_delivered()
         json!(hausteich_rinnsal::hash::sha256_hex(b"the first note\n"))
     );
     let upper = item(&ts, &source.id, "bundles/notes.tar/Journal.MD").await;
-    assert_eq!(upper["format"], json!("text/markdown"), "typed by extension");
+    assert_eq!(
+        upper["format"],
+        json!("text/markdown"),
+        "typed by extension"
+    );
 
     // REQ-43: an archive the pond holds as it is is not read again. Its members
     // are descendants, so the reconcile leaves them alone (REQ-23, REQ-124).
@@ -255,7 +263,10 @@ async fn tc_123_a_folder_archive_is_an_item_and_its_text_members_are_delivered()
     let again = rinnsal.sync_once(&state).await.expect("second sync");
     assert_eq!(again.roots[0].delivered, 0, "nothing is delivered again");
     assert_eq!(again.roots[0].unchanged, 1, "the archive is not read");
-    assert_eq!(again.roots[0].deleted, 0, "a member is not a file the walk missed");
+    assert_eq!(
+        again.roots[0].deleted, 0,
+        "a member is not a file the walk missed"
+    );
 
     let response = ts
         .client
@@ -290,7 +301,10 @@ async fn tc_123_the_member_limit_is_the_file_cap_and_a_bad_archive_lists_nothing
 
     let mut ids = pond(&ts, &source.id).await;
     ids.sort();
-    assert_eq!(ids, vec!["broken.zip", "logs.tar.gz", "logs.tar.gz/small.txt"]);
+    assert_eq!(
+        ids,
+        vec!["broken.zip", "logs.tar.gz", "logs.tar.gz/small.txt"]
+    );
     let gz = item(&ts, &source.id, "logs.tar.gz").await;
     assert_eq!(
         gz["fields"]["attachments"].as_array().unwrap().len(),
@@ -299,7 +313,11 @@ async fn tc_123_the_member_limit_is_the_file_cap_and_a_bad_archive_lists_nothing
     );
     assert_eq!(gz["text"], json!("small.txt\nbig.txt\n"));
     let broken = item(&ts, &source.id, "broken.zip").await;
-    assert_eq!(broken["text"], json!(""), "an unreadable archive lists nothing");
+    assert_eq!(
+        broken["text"],
+        json!(""),
+        "an unreadable archive lists nothing"
+    );
     assert_eq!(broken["fields"]["attachments"], json!([]));
 }
 
@@ -332,7 +350,10 @@ fn tc_123_members_are_typed_as_loose_files_and_listed_in_order() {
         archive::listing_text(&members),
         "a.txt\nb.md\nc.png\nd.zip\ne.eml\nf.unknownext\ng.docx\nh\nempty.txt\n"
     );
-    assert_eq!(archive::member_id("dir/a.zip", "x/y.txt"), "dir/a.zip/x/y.txt");
+    assert_eq!(
+        archive::member_id("dir/a.zip", "x/y.txt"),
+        "dir/a.zip/x/y.txt"
+    );
 }
 
 /// The members that become items, with their format.

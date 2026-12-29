@@ -145,12 +145,7 @@ async fn item(ts: &TestHausteich, source_id: &str, item_id: &str) -> Value {
     response.json().expect("item JSON")
 }
 
-async fn put_item(
-    ts: &TestHausteich,
-    source: &StoredSource,
-    item_id: &str,
-    payload: &ItemPayload,
-) {
+async fn put_item(ts: &TestHausteich, source: &StoredSource, item_id: &str, payload: &ItemPayload) {
     let put = ts
         .client
         .put_item(&source.id, item_id, &source.token, payload)

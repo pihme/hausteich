@@ -545,7 +545,8 @@ impl Rinnsal {
             present.insert(file.id.clone(), Seen::Delivered);
             let outcome = match qualifying {
                 Qualifying::Loose(bytes) => {
-                    self.deliver_file(stored, &file, &bytes, stored_item).await?
+                    self.deliver_file(stored, &file, &bytes, stored_item)
+                        .await?
                 }
                 Qualifying::Archive(bytes, members) => {
                     self.deliver_archive(stored, &file, &bytes, &members, &pond)
@@ -724,9 +725,10 @@ impl Rinnsal {
             .iter()
             .map(|member| archive::member_id(&file.id, &member.name))
             .collect();
-        for item_id in pond.keys().filter(|item_id| {
-            item_id.starts_with(&prefix) && !listed.contains(item_id)
-        }) {
+        for item_id in pond
+            .keys()
+            .filter(|item_id| item_id.starts_with(&prefix) && !listed.contains(item_id))
+        {
             self.delete_item(stored, item_id).await?;
         }
         Ok(Delivered::Item)
@@ -1075,9 +1077,7 @@ fn is_under_rules(root: &Path, item_id: &str, rules: &WalkRules, config: &Rinnsa
     }
     match std::fs::metadata(path_below(root, &components)) {
         Ok(metadata) => {
-            metadata.is_file()
-                && metadata.len() > 0
-                && metadata.len() <= config.max_file_bytes
+            metadata.is_file() && metadata.len() > 0 && metadata.len() <= config.max_file_bytes
         }
         Err(_) => false,
     }

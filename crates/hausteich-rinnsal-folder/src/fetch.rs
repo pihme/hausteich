@@ -26,12 +26,13 @@ impl FolderDeliverer {
     /// config keeps its walk from the path the state holds (REQ-124), so it
     /// stays served until the owner revokes it.
     pub(crate) fn new(rinnsal: Rinnsal, source: StoredSource) -> Result<Self, RinnsalError> {
-        let root = rinnsal
-            .root_of_or_stored(&source)
-            .ok_or_else(|| RinnsalError::MissingSource {
-                root: source.root.clone(),
-                state_file: rinnsal.config().state_file.clone(),
-            })?;
+        let root =
+            rinnsal
+                .root_of_or_stored(&source)
+                .ok_or_else(|| RinnsalError::MissingSource {
+                    root: source.root.clone(),
+                    state_file: rinnsal.config().state_file.clone(),
+                })?;
         Ok(Self {
             rinnsal,
             root,
