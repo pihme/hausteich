@@ -1,0 +1,34 @@
+{
+  "computer_name": "laptop",
+  "server_url": "https://hausteich.local:8443",
+  "fingerprint": "SHA256-FINGERPRINT-HEX",
+  "state_file": "./hausteich-rinnsal-folder-state.json",
+  "poll_interval_ms": 500,
+  "sync_interval_secs": 300,
+  "roots": [
+    {
+      "name": "home",
+      "path": "/home/alice"
+    }
+  ],
+  "blacklist": ["GitHub"],
+  "skip_names": [
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    "credentials.json",
+    "secrets.json",
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".kdbx",
+    ".env"
+  ],
+  "max_file_bytes": 25000000,
+  "docling": {
+    "url": "http://docling.local:5001",
+    "api_key": "DOCLING-SERVE-API-KEY"
+  }
+}

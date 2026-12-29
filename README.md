@@ -2,7 +2,7 @@
 
 Working title. A private store for one household's own data, the small counterpart of a data lake: the pond by the house. Part of [Doce Lar](https://github.com/pihme/doce-lar).
 
-Status: the tracer bullet is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, the owner dashboard and original-fetch status, item intake with chunking/indexing, versioned replacement, deletion with parent cascade, paged item listing, item reads, the copies read across sources, search, WAL-mode SQLite storage with concurrent searches and writer connections, the original fetch path, atomic Rinnsal and source revocation, and the stdio MCP adapter. The IMAP Rinnsal registers one or more mailboxes as sources, performs incremental sync of message bodies, metadata and an attachment tree (text files, forwarded messages, archive members, Docling-converted PDFs and office files, and pictures whose OCR reading holds at least 15 words as child items), and while it runs holds a fetch long-poll open for each source so it can return the raw message or the part read-only. It compares each mailbox with the pond's paged item list, delivers only new or changed messages, patches a flag change onto the stored item in place without fetching the body, updates moved messages in place and removes messages that disappeared. The folder and paperless-ngx Rinnsale follow in later issues.
+Status: the tracer bullet is implemented: HTTPS with a self-signed certificate, Rinnsal registration and owner approval in the admin UI, the owner dashboard and original-fetch status, item intake with chunking/indexing, versioned replacement, deletion with parent cascade, paged item listing, item reads, the copies read across sources, search, WAL-mode SQLite storage with concurrent searches and writer connections, the original fetch path, atomic Rinnsal and source revocation, and the stdio MCP adapter. The IMAP Rinnsal registers one or more mailboxes as sources, performs incremental sync of message bodies, metadata and an attachment tree (text files, forwarded messages, archive members, Docling-converted PDFs and office files, and pictures whose OCR reading holds at least 15 words as child items), and while it runs holds a fetch long-poll open for each source so it can return the raw message or the part read-only. It compares each mailbox with the pond's paged item list, delivers only new or changed messages, patches a flag change onto the stored item in place without fetching the body, updates moved messages in place and removes messages that disappeared. The folder Rinnsal registers one configured folder root per source of kind `file`, walks each root read-only under its configured skip rules (dot components, a directory blacklist, skip names, devices, sockets and fifos), follows symlinks within the walk, delivers text files and Docling-converted PDFs and office files, and holds a fetch long-poll so it can return a file's original by walking its id from the root. The paperless-ngx Rinnsal follows in a later issue.
 
 ## What it is
 
@@ -31,11 +31,12 @@ The workspace under `crates/` has:
 - `crates/hausteich-server` — the HTTPS server, admin UI and SQLite storage.
 - `crates/hausteich-client` — the pinned HTTPS client used by Rinnsale, the MCP adapter and tests (SHA-256 certificate pinning, registration polling, item delivery, paged item listing, deletion, item reads, the copies read, search and original fetch long-poll/delivery/error protocol).
 - `crates/hausteich-rinnsal` — the library every Rinnsal calls: the Docling conversion client (one file in flight per process), the page counter and wait budget, the archive opener (declared size versus bytes read), the conversion seam, content hashing, and the fetch long-poll (one open poll per source across an original delivery, a task that arrives on it queued with the next poll opened at once, and no second idle poll). A Rinnsal keeps only the walk of its own sources: it supplies how it opens and reads its own source's poll and how it hands out an original.
+- `crates/hausteich-rinnsal-folder` — the long-running folder Rinnsal binary. One process per computer; each configured root is one source of kind `file` named after the computer and the root. It walks roots read-only under the configured skip rules, delivers text files as `text/plain`, `text/markdown` or `text/html` and PDFs and office files as their Docling document, and holds the per-source fetch long-poll while running to hand out a file's original by walking its id from the root under the current rules.
 - `crates/hausteich-rinnsal-imap` — the long-running IMAP Rinnsal binary. It proposes its mailboxes as sources, polls for approval, stores source tokens locally, reads configured IMAP folders read-only, delivers message bodies, metadata and the attachment tree to Hausteich, and holds the per-source fetch long-poll while running to hand out raw messages as `message/rfc822` and attachment originals as their own bytes and media type.
 - `crates/hausteich-mcp` — the separate stdio MCP adapter binary offering `search`, `get_item` and `get_original` over the query interface.
 - `crates/hausteich-acceptance` — the offline first-cut acceptance suite that assembles the server, admin UI, IMAP Rinnsal, MCP adapter and a synthetic mock IMAP mailbox.
 
-Later crates for the folder and paperless-ngx Rinnsale are added under `crates/` as separate binaries/crates, each calling `crates/hausteich-rinnsal`.
+The paperless-ngx Rinnsal is added under `crates/` as its own binary/crate, calling `crates/hausteich-rinnsal`.
 
 ## Getting started
 
@@ -118,6 +119,53 @@ Every sync reads configured folders with `EXAMINE` and fetches messages with `BO
 A delivered part becomes a child item with `role: attachment` and `parent`. A `text/plain`, `text/markdown` or `text/html` part keeps its type and any other `text/*` part is delivered as `text/plain`; an empty text part stays listed. A `message/rfc822` or `message/global` part is a forwarded message: an item with the nested message's own headers, text, recipients, thread and attachment list, whose attachments are its children. A zip, tar, `.tar.gz`, `.tar.bz2` or `.tar.xz` file (also `.tgz`, `.tbz2`, `.txz`) is an archive file: an item whose text is its member paths, opened one level, whose text members are its children. A PDF or an office file becomes an item when the Docling conversion process answers: the Rinnsal sends one file at a time to `POST /v1/convert/file/async`, waits 30 seconds per page (at least one minute, at most 20), and stores `document.json_content` with picture data removed as `application/vnd.docling.document+json`. A picture (`image/*` on a message or a forward, or a `.png`, `.jpg`, `.jpeg`, `.gif`, `.tif`, `.tiff`, `.webp` or `.bmp` member of an archive file) uses that same call with `to_formats=text` and the same OCR settings, waits the one-page budget (one minute) and becomes an item only when the reading in `document.text_content` holds at least 15 whitespace-separated words: its text is that reading as `text/plain`, the Docling document is dropped, and no picture bytes are stored. Fewer words, an error, a timeout or an unreachable process leaves the picture in the list, tried again on the next body read. A picture the mail only links to is never loaded. An attachment item's version is the SHA-256 of its decoded bytes and its `content_hash` is that same value, so an unchanged part is not converted again; an attachment that disappears from its parent is deleted, and message deletion already takes the whole tree. Each attachment item's original is its decoded bytes and media type.
 
 The process stays running, repeats the incremental sync on `sync_interval_secs` and concurrently holds `GET /v1/sources/{source}/fetches` open for every approved source. When a fetch task arrives it reads only its own configured mailbox, read-only (`EXAMINE` and `BODY.PEEK[]`). A mailbox message is matched by recomputing its external id from the message rather than following the locator, and is delivered as the exact raw bytes, `message/rfc822`. An attachment item is read along the path of part names recorded when that mailbox message was planned: one MIME part, then, if it is an archive file, only that member, or, if it is a forwarded message, only that nested part. The attachment id is recomputed along the path and must match; the locator is the mailbox message's id, not a path of its own. When this process has no recorded place, that mailbox message is planned again and the part is taken from that plan. A part that is not in the message is gone. While the mailbox message stays at the same folder and UID, a repeated fetch is served from the content cache and does not read the part again. Missing messages are reported gone; messages above the 50 MB limit are reported too large. If the connection drops it retries while the process runs; stopping the process closes the call and makes the source offline. Pass `--once` to run one sync pass and exit (no fetch service). CLI options can override the config: `--server-url`, `--fingerprint`, `--name`, `--state-file`, `--poll-interval-ms`, `--sync-interval-secs` and `--once`. Failed IMAP logins and rejected/revoked source tokens fail with clear errors without printing passwords or tokens.
+
+### Run the folder Rinnsal
+
+One folder Rinnsal process runs per computer. It names the computer and lists one or more roots; each root is proposed as one source of kind `file` named `<computer name> <root name>`, for example `laptop docs`. Its config is [`crates/hausteich-rinnsal-folder/config.example.json`](crates/hausteich-rinnsal-folder/config.example.json):
+
+```json
+{
+  "computer_name": "laptop",
+  "server_url": "https://hausteich.local:8443",
+  "fingerprint": "00:11:22:...",
+  "state_file": "./hausteich-rinnsal-folder/state.json",
+  "poll_interval_ms": 500,
+  "sync_interval_secs": 300,
+  "roots": [{ "name": "docs", "path": "/home/owner/docs" }],
+  "blacklist": ["GitHub"],
+  "skip_names": ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials.json", "secrets.json", ".pem", ".key", ".p12", ".pfx", ".kdbx", ".env"],
+  "max_file_bytes": 25000000,
+  "docling": { "url": "http://docling.local:5001", "api_key": "docling-serve-api-key" }
+}
+```
+
+All of `computer_name`, `server_url`, `fingerprint`, `roots`, `blacklist`, `skip_names` and `max_file_bytes` are required: a missing config file, or a missing one of them, keeps the process from starting. The roots, the blacklist, the skip names and the size cap are data in the config; the example values above are not built into the code. `docling` names the docling-serve process as the IMAP Rinnsal's does; without it a PDF or office file leaves no item.
+
+```bash
+nix develop ./nix/reference-env -c cargo run -p hausteich-rinnsal-folder -- \
+  --config ./rinnsal-folder.json
+```
+
+Registration, the state file and the `--once` mode work as for the IMAP Rinnsal; `--name` is not an option, because the registration name is `folder-<computer name>`. A root may be the home directory. A root of `/`, or a parent of the home directory, keeps the process from starting, and so does a root that is a symlink to one of those. A root that is a symlink is otherwise followed.
+
+Each sync walks every root and decides what to skip:
+- a path is skipped when any component's name starts with `.`, including everything under it;
+- a `blacklist` entry skips a directory of that name, case-sensitively;
+- a `skip_names` entry skips a file by exact name, and an entry that starts with `.` skips a file whose name ends with it, both without regard to case;
+- devices, sockets and fifos are skipped; symlinks are followed, also out of the root, and the target is checked with the same rules. A cycle is walked once: a directory already on the walk's own path is not entered again. A symlink whose target is `/`, or a parent of the home directory, is skipped.
+
+Each file the walk lets through is one item, and its id is the path below the root, with `/` between components. The title is the file name, the container is the directory below the root (empty for a file in the root), the date is the modification time as Unix seconds and the `locator` is the computer name, `://` and the walked path, as in `laptop://docs/reports/offer.pdf`. Author and tags stay empty; privacy stays `default`. The version is the SHA-256 of the file's bytes and `content_hash` is that same value. `fields.size` and `fields.modified` are the stored size and modification time: a later sync reads a file only when one of them differs from the stored value, or when the pond has no item for its id, so the same bytes keep the same version and are not converted again. A moved or renamed file is a new id, and the old id is deleted on the next sync. Every stored item the walk does not see is deleted: a file that moved, vanished from the disk, a newly added blacklist entry, a newly added skip name, a lower `max_file_bytes`, or a root taken out of the config. The file stays on disk, and a rule taken out again delivers it again on a later sync.
+
+What becomes an item:
+- a `.txt`, `.log`, `.csv`, `.json` or `.xml` file is `text/plain`, a `.md` file is `text/markdown`, and a `.html` or `.htm` file is `text/html`, each decoded as UTF-8 with `U+FFFD` where the bytes are not UTF-8. A file with no extension is `text/plain` when it holds no NUL byte;
+- a `.pdf`, `.doc`, `.docx`, `.xls`, `.xlsx`, `.ppt`, `.pptx`, `.odt`, `.ods`, `.odp` or `.rtf` file is sent to Docling as the IMAP Rinnsal sends a PDF, one file at a time, and its item's text is the converted `document.json_content` as `application/vnd.docling.document+json`;
+- a `.png`, `.jpg`, `.jpeg`, `.gif`, `.tif`, `.tiff`, `.webp` or `.bmp` file is no item and is not sent to Docling or OCR;
+- any other file, an empty file, and a file over `max_file_bytes` are no item.
+
+A file that cannot be read, and a PDF or office file Docling does not convert, leaves no item and is tried again on the next sync while the pond has none.
+
+While the process runs it holds the fetch long-poll open for every source. An original fetch for a folder item walks the item's id from its root under the current rules, so it never opens the stored locator as a filesystem path: the file's own bytes come back, and an id that is now excluded, missing, or no longer a qualifying file is reported gone. Stopping the process makes its sources offline.
 
 ### Run the MCP adapter
 

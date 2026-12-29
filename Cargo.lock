@@ -891,6 +891,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "hausteich-rinnsal-folder"
+version = "0.1.0"
+dependencies = [
+ "hausteich-client",
+ "hausteich-rinnsal",
+ "hausteich-server",
+ "http-body-util",
+ "hyper",
+ "rcgen",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "hausteich-rinnsal-imap"
 version = "0.1.0"
 dependencies = [
