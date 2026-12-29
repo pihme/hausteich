@@ -1256,7 +1256,8 @@ impl Storage {
         external_id: &str,
     ) -> Result<Vec<ItemCopy>, StorageError> {
         self.with_read(|conn| {
-            let item = load_item(conn, source_id, external_id)?.ok_or(StorageError::ItemNotFound)?;
+            let item =
+                load_item(conn, source_id, external_id)?.ok_or(StorageError::ItemNotFound)?;
             match item.content_hash.as_deref() {
                 Some(hash) => {
                     let mut stmt = conn.prepare(

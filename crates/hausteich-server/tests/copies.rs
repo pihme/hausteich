@@ -49,11 +49,7 @@ async fn put_item(
     id: &str,
     body: &Value,
 ) -> ClientResponse {
-    let path = format!(
-        "/v1/sources/{}/items/{}",
-        source.id,
-        encode_segment(id)
-    );
+    let path = format!("/v1/sources/{}/items/{}", source.id, encode_segment(id));
     let bytes = serde_json::to_vec(body).expect("JSON body serializes");
     ts.client
         .send(
@@ -72,7 +68,10 @@ async fn copies(ts: &TestServer, source_id: &str, id: &str) -> ClientResponse {
         "/v1/sources/{source_id}/items/{}/copies",
         encode_segment(id)
     );
-    ts.client.get(&path).await.expect("copies request completes")
+    ts.client
+        .get(&path)
+        .await
+        .expect("copies request completes")
 }
 
 /// Percent-encodes one path segment, as an external id such as `msg-1/2` needs.
@@ -140,10 +139,7 @@ async fn tc_122_copies_lists_items_with_the_same_content_hash_across_sources() {
         "content_hash": hash,
         "locator": "imap://INBOX/1"
     });
-    assert_eq!(
-        put_item(&ts, &mailbox, "msg-1", &message).await.status,
-        201
-    );
+    assert_eq!(put_item(&ts, &mailbox, "msg-1", &message).await.status, 201);
     let attachment = json!({
         "version": hash,
         "format": "text/plain",
@@ -166,10 +162,7 @@ async fn tc_122_copies_lists_items_with_the_same_content_hash_across_sources() {
         "content_hash": hash,
         "locator": "/home/owner/offer.txt"
     });
-    assert_eq!(
-        put_item(&ts, &files, "offer.txt", &file).await.status,
-        201
-    );
+    assert_eq!(put_item(&ts, &files, "offer.txt", &file).await.status, 201);
     let document = json!({
         "version": "4217",
         "format": "text/plain",
@@ -245,7 +238,10 @@ async fn tc_122_copies_lists_items_with_the_same_content_hash_across_sources() {
     assert_eq!(message_entry["title"], "Spring offer");
     assert_eq!(message_entry["locator"], "imap://INBOX/1");
     assert!(
-        message_entry.get("parent").map(Value::is_null).unwrap_or(true),
+        message_entry
+            .get("parent")
+            .map(Value::is_null)
+            .unwrap_or(true),
         "a message has no parent: {message_entry}"
     );
     let file_entry = find(&files.id, "offer.txt");
@@ -292,15 +288,16 @@ async fn tc_122_copies_lists_items_with_the_same_content_hash_across_sources() {
         "content_hash": hash,
         "locator": "/home/owner/copies/offer.txt"
     });
-    assert_eq!(put_item(&ts, &files, "copy/offer.txt", &twice).await.status, 201);
+    assert_eq!(
+        put_item(&ts, &files, "copy/offer.txt", &twice).await.status,
+        201
+    );
     let listed = entries(&copies(&ts, &mailbox.id, "msg-1").await);
     assert_eq!(listed.len(), 5, "the new copy joins the list: {listed:?}");
     assert!(listed.contains(&(files.id.clone(), "copy/offer.txt".to_string())));
     assert!(
-        entries(&copies(&ts, &files.id, "copy/offer.txt").await).contains(&(
-            mailbox.id.clone(),
-            "msg-1".to_string()
-        )),
+        entries(&copies(&ts, &files.id, "copy/offer.txt").await)
+            .contains(&(mailbox.id.clone(), "msg-1".to_string())),
         "the older items are untouched and still answer"
     );
 
@@ -326,7 +323,10 @@ async fn tc_122_copies_lists_items_with_the_same_content_hash_across_sources() {
         "content_hash": hash,
         "locator": "/archive/loose.txt"
     });
-    assert_eq!(put_item(&ts, &documents, "loose.txt", &loose).await.status, 201);
+    assert_eq!(
+        put_item(&ts, &documents, "loose.txt", &loose).await.status,
+        201
+    );
     let answer: Value = copies(&ts, &documents.id, "loose.txt")
         .await
         .json()
@@ -352,5 +352,10 @@ async fn tc_122_copies_of_an_unknown_item_is_not_found() {
     let unknown_item = copies(&ts, &mailbox.id, "msg-missing").await;
     assert_eq!(unknown_item.status, 404, "body: {}", unknown_item.text());
     let unknown_source = copies(&ts, "src_missing", "msg-1").await;
-    assert_eq!(unknown_source.status, 404, "body: {}", unknown_source.text());
+    assert_eq!(
+        unknown_source.status,
+        404,
+        "body: {}",
+        unknown_source.text()
+    );
 }
