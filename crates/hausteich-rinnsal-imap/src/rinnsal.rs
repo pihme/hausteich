@@ -1177,10 +1177,7 @@ impl Rinnsal {
                     // An item that carries no `fields.flags` yet is patched even
                     // when the mailbox has no flags: "not written yet" and "no
                     // flags" must not look the same on the next sync.
-                    let flags_changed = match stored_flags(stored_item) {
-                        Some(stored) if same_flags(&flags, &stored) => false,
-                        _ => true,
-                    };
+                    let flags_changed = !matches!(stored_flags(stored_item), Some(stored) if same_flags(&flags, &stored));
                     // The version is the folder, so a stored item that predates
                     // `content_hash` is recognised without reading its body. Its
                     // hash is the SHA-256 of the raw message, so this is the body
