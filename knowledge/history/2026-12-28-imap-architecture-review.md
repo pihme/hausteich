@@ -3,7 +3,7 @@ type: Session
 title: "Attachment path, pond item, Docling classification, and the long-poll waiter"
 description: "Session that filed #74–#76 from an architecture review, implemented them with #69, #83 and #84 as separate pull requests, and merged all of those; #72 was left open."
 tags: [history, session, imap, implementation]
-generated: { by: agent/mcp, at: "2026-12-28T22:51:05Z" }
+generated: { by: agent/mcp, at: "2026-12-29T18:06:44Z" }
 status: stable
 ---
 
@@ -71,3 +71,4 @@ All four candidates are on `main`. #69 was already filed; #74, #75 and #76 were 
 - [in-progress is not a label here](../convention/labels.md): ready-for-qa was set only after CI on the current head. A push cleared it. There is no in-progress label.
 - [A workspace build costs 15-25 GB](../convention/workspace-build-disk-cost.md): Package tests only, one at a time, with test debug info off. No workspace suite.
 - [Retro of the IMAP architecture review](../retros/2026-12-28-imap-architecture-review.md): Retrospective candidates from this session. Not adopted.
+- [Folder and paperless Rinnsale, content hash, and copies](2026-12-29-folder-and-paperless-spec.md): Session whose long-poll and archive byte-cap learnings were written into the shared Rinnsal rules.
