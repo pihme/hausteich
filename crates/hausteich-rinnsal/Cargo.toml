@@ -10,6 +10,7 @@ bzip2.workspace = true
 calamine.workspace = true
 cfb.workspace = true
 flate2.workspace = true
+hausteich-client = { path = "../hausteich-client" }
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

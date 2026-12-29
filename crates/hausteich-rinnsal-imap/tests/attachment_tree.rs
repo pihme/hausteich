@@ -1776,13 +1776,23 @@ fn full_body_fetches(lines: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The shared fetch loop, run for one source with this Rinnsal's mailbox walk.
+///
+/// This is what `serve_fetches` does for a process with one source, opening
+/// the loop directly so a test can count the archive opens the walk makes on
+/// this task alone.
 fn spawn_fetches(
     rinnsal: &Rinnsal,
     state: &RinnsalState,
 ) -> tokio::task::JoinHandle<Result<(), hausteich_rinnsal_imap::rinnsal::RinnsalError>> {
-    let rinnsal = rinnsal.clone();
-    let state = state.clone();
-    tokio::spawn(async move { rinnsal.serve_fetches(&state).await })
+    let deliverer = rinnsal
+        .fetch_deliverer(state.sources[0].clone())
+        .expect("the mailbox source of the state");
+    tokio::spawn(async move {
+        hausteich_rinnsal::fetch::serve_source(&deliverer)
+            .await
+            .map_err(|error| hausteich_rinnsal_imap::rinnsal::RinnsalError::Client(Box::new(error)))
+    })
 }
 
 /// One archive file with two members, so a fetch that opens the whole archive

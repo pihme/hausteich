@@ -871,6 +871,7 @@ dependencies = [
  "calamine",
  "cfb",
  "flate2",
+ "hausteich-client",
  "http-body-util",
  "hyper",
  "hyper-util",

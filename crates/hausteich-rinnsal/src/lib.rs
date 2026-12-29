@@ -17,6 +17,7 @@
 pub mod archive;
 pub mod conversion;
 pub mod docling;
+pub mod fetch;
 pub mod hash;
 pub mod pagecount;
 

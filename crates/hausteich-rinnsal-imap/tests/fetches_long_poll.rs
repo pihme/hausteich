@@ -1,13 +1,19 @@
 //! The fetch long-poll every Rinnsal runs (REQ-121, TC-121).
 //!
-//! The Hausteich server and the pinned client are the two ends of the wire.
-//! These tests hold that wire still while the loop around it moves into the
-//! shared Rinnsal library:
+//! The loop lives in the shared Rinnsal library, so this test drives
+//! [`hausteich_rinnsal::fetch::serve_source`] against a real Hausteich server,
+//! through the [`FetchDeliverer`] seam a Rinnsal fills with its own poll and
+//! its own walk.
 //!
-//! - one long-poll is open while an original is delivered, and the next one
-//!   is opened at once when a task arrives on the open poll;
+//! What it pins:
+//!
+//! - one long-poll is open while an original is delivered;
+//! - a task that arrives on that poll is queued, and the next poll is opened
+//!   at once, before the delivery that took the previous task finishes;
 //! - no second idle poll is registered, so a queued task still finds a waiter;
-//! - no waiter answers `503` with an empty body.
+//! - every task on the poll is answered, with the original the walk has;
+//! - a source with no waiter answers `503` with `Retry-After` and an empty
+//!   body.
 
 mod common;
 
@@ -18,37 +24,14 @@ use std::time::Duration;
 
 use common::{MockImapServer, MockMailbox, MockMessage, TestHausteich};
 use hausteich_client::{
-    ApprovedSource, ClientResponse, FetchTask, PinnedClient, ProposedSource, RegistrationState,
+    ApprovedSource, FetchTask, PinnedClient, ProposedSource, RegistrationState,
+};
+use hausteich_rinnsal::fetch::{
+    answer_original, serve_source, AnswerFuture, FetchDeliverer, Original, PollFuture,
+    ResolveFuture,
 };
 use hausteich_server::FetchConfig;
 use serde_json::Value;
-
-/// One source's long-polls: how many are open now, and the most open at the
-/// same moment.
-#[derive(Default)]
-struct OpenPolls {
-    open: AtomicUsize,
-    most: AtomicUsize,
-}
-
-impl OpenPolls {
-    fn note_open(&self) {
-        let open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
-        self.most.fetch_max(open, Ordering::SeqCst);
-    }
-
-    fn note_closed(&self) {
-        self.open.fetch_sub(1, Ordering::SeqCst);
-    }
-
-    fn open(&self) -> usize {
-        self.open.load(Ordering::SeqCst)
-    }
-
-    fn most(&self) -> usize {
-        self.most.load(Ordering::SeqCst)
-    }
-}
 
 fn raw_message(subject: &str, message_id: &str, body: &str) -> Vec<u8> {
     format!(
@@ -164,88 +147,221 @@ async fn item_ids(ts: &TestHausteich, source_id: &str) -> BTreeMap<String, Strin
         .collect()
 }
 
-async fn original(
-    client: PinnedClient,
-    source: String,
-    id: String,
-) -> Result<ClientResponse, hausteich_client::ClientError> {
-    client.get_original(&source, &id).await
+/// One source's long-polls: how many are open now, the most open at the same
+/// moment, and how many were opened in all.
+#[derive(Default)]
+struct OpenPolls {
+    open: AtomicUsize,
+    most: AtomicUsize,
+    opened: AtomicUsize,
 }
 
-/// One source's long-polls, kept by one task, one delivery at a time.
-///
-/// This is the shape the IMAP Rinnsal has: one poll open, and a task that
-/// arrives on it is queued while the next poll is opened at once. The open
-/// poll is the waiter that keeps the source online during the delivery.
-struct Polls {
+impl OpenPolls {
+    fn note_open(&self) {
+        let open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(open, Ordering::SeqCst);
+        self.opened.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn note_closed(&self) {
+        self.open.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn open(&self) -> usize {
+        self.open.load(Ordering::SeqCst)
+    }
+
+    fn most(&self) -> usize {
+        self.most.load(Ordering::SeqCst)
+    }
+
+    fn opened(&self) -> usize {
+        self.opened.load(Ordering::SeqCst)
+    }
+}
+
+/// A walk someone else owns, held across a delivery until the test lets go.
+struct Held {
+    released: Arc<tokio::sync::Notify>,
+    held: AtomicUsize,
+}
+
+impl Held {
+    async fn pass(&self) {
+        let held = self
+            .held
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
+                held.checked_sub(1)
+            })
+            .is_ok();
+        if held {
+            // Giving way here lets the loop poll the long-poll it is holding.
+            self.released.notified().await;
+        }
+    }
+}
+
+/// A Rinnsal's walk, stood in: the poll it holds is the client's, counted, and
+/// its read of the source is held for the first task so a second task arrives
+/// while the first is still delivered.
+struct Walk {
     client: PinnedClient,
     source: ApprovedSource,
-    counts: Arc<OpenPolls>,
+    polls: Arc<OpenPolls>,
+    original: Option<Original>,
+    held: Held,
+    /// The title of every item Hausteich reported a fetch for, in the order
+    /// the loop resolved them. The read is the mailbox walk's stand-in.
+    read: Arc<tokio::sync::Mutex<Vec<String>>>,
 }
 
-impl Polls {
-    async fn long_poll(&self) -> Result<FetchTask, hausteich_client::ClientError> {
-        self.counts.note_open();
-        let result = self
-            .client
-            .long_poll_fetch(&self.source.id, &self.source.token)
-            .await;
-        self.counts.note_closed();
-        result
+impl FetchDeliverer for Walk {
+    fn poll(&self) -> PollFuture<'_> {
+        Box::pin(async move {
+            self.polls.note_open();
+            let result = self
+                .client
+                .long_poll_fetch(&self.source.id, &self.source.token)
+                .await;
+            self.polls.note_closed();
+            result
+        })
     }
 
-    async fn deliver(&self, task: &FetchTask) -> ClientResponse {
-        self.client
-            .put_fetch_original(
+    fn resolve<'a>(&'a self, task: FetchTask) -> ResolveFuture<'a> {
+        Box::pin(async move {
+            // The walk: read the item from the source. Here the source's own
+            // answer stands in, so the test never needs the mailbox again.
+            let path = format!("/v1/sources/{}/items", self.source.id);
+            let list: Value = self.client.get(&path).await?.json()?;
+            let title = list["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|item| item["id"] == task.id.as_str())
+                .map(|item| item["title"].as_str().unwrap_or_default().to_string())
+                .unwrap_or_default();
+            self.read.lock().await.push(title);
+            self.held.pass().await;
+            Ok(self.original.clone())
+        })
+    }
+
+    fn answer<'a>(
+        &'a self,
+        task: &'a FetchTask,
+        original: Option<&'a Original>,
+    ) -> AnswerFuture<'a> {
+        Box::pin(async move {
+            answer_original(
+                &self.client,
                 &self.source.id,
-                &task.fetch_id,
                 &self.source.token,
-                "message/rfc822",
-                b"held original",
+                task,
+                original,
             )
             .await
-            .expect("delivery")
+        })
     }
 }
 
-/// A first original is handed to the open poll. While it is delivered the
-/// source is online, because the next poll is open. At most one poll is ever
-/// open, and the delivery still answers the original with its bytes.
+fn walk(
+    ts: &TestHausteich,
+    source: &ApprovedSource,
+    polls: Arc<OpenPolls>,
+    hold_first: bool,
+) -> Walk {
+    Walk {
+        client: ts.client.clone(),
+        source: source.clone(),
+        polls,
+        original: Some(Original {
+            media_type: "message/rfc822".to_string(),
+            bytes: b"held original".to_vec(),
+        }),
+        held: Held {
+            released: Arc::new(tokio::sync::Notify::new()),
+            held: AtomicUsize::new(usize::from(hold_first)),
+        },
+        read: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+    }
+}
+
+async fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("condition was not met within {timeout:?}");
+}
+
+/// One long-poll is open while an original is delivered. A task that arrives
+/// on that poll is queued, the next poll is opened at once and takes it, and
+/// no second idle poll is registered: both originals are answered `200` with
+/// the walk's bytes.
 #[tokio::test]
-async fn one_long_poll_is_open_while_an_original_is_delivered() {
+async fn one_poll_is_open_and_a_queued_task_is_served_after_the_delivery() {
     let ts = TestHausteich::start().await;
     let source = approved_source(&ts).await;
     sync_mailbox(&ts, &source).await;
     let ids = item_ids(&ts, &source.id).await;
-    let counts = Arc::new(OpenPolls::default());
-    let polls = Polls {
-        client: ts.client.clone(),
-        source: source.clone(),
-        counts: Arc::clone(&counts),
-    };
+    let polls = Arc::new(OpenPolls::default());
+    let walk = Arc::new(walk(&ts, &source, Arc::clone(&polls), true));
 
-    let first = tokio::spawn(original(
-        ts.client.clone(),
-        source.id.clone(),
-        ids["Alpha"].clone(),
-    ));
-    // The poll that is open takes the first task.
-    let task = polls.long_poll().await.expect("the open poll takes a task");
-    assert_eq!(task.id, ids["Alpha"]);
+    // The loop holds the poll. The first original arrives on it and its
+    // delivery is held; the second arrives while that delivery runs.
+    let service = tokio::spawn({
+        let walk = Arc::clone(&walk);
+        async move { serve_source(walk.as_ref()).await }
+    });
+    let first = tokio::spawn({
+        let client = ts.client.clone();
+        let source = source.id.clone();
+        let id = ids["Alpha"].clone();
+        async move { client.get_original(&source, &id).await }
+    });
+    wait_until(Duration::from_secs(5), || !walk.read().is_empty()).await;
+    // The loop opened its next poll at once when the task arrived on the first
+    // one, so exactly one is open and no task has been queued yet.
+    wait_until(Duration::from_secs(5), || polls.open() == 1).await;
+    assert!(
+        polls.opened() >= 2,
+        "the next poll is opened at once when a task arrives on the open one"
+    );
+    assert_eq!(
+        polls.open(),
+        1,
+        "the next poll took the place of the one it replaced"
+    );
+    let second = tokio::spawn({
+        let client = ts.client.clone();
+        let source = source.id.clone();
+        let id = ids["Beta"].clone();
+        async move { client.get_original(&source, &id).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // The delivery holds while the next poll is open: the source is online.
-    let next = polls.long_poll();
-    tokio::pin!(next);
-    let queued = tokio::time::timeout(Duration::from_millis(300), next.as_mut()).await;
-    assert_eq!(counts.open(), 1, "the source is online during the delivery");
-    assert_eq!(counts.most(), 1, "a second idle long-poll was registered");
-    if let Ok(Ok(task)) = queued {
-        assert_eq!(task.id, ids["Beta"], "a queued task is the next one");
-    }
+    assert_eq!(
+        polls.open(),
+        1,
+        "the source stays online while the first delivery is held"
+    );
+    assert_eq!(
+        polls.most(),
+        1,
+        "a second idle long-poll was registered while one was open"
+    );
+    assert!(
+        !first.is_finished(),
+        "the first original answered before its delivery"
+    );
 
-    // The delivery answers the first original with its bytes.
-    let answered = polls.deliver(&task).await;
-    assert_eq!(answered.status, 204);
+    // Released, the first delivery answers, and the queued task is served by
+    // the poll that was open during it.
+    walk.held.released.notify_waiters();
     let first = tokio::time::timeout(Duration::from_secs(5), first)
         .await
         .expect("the first original answers")
@@ -253,16 +369,63 @@ async fn one_long_poll_is_open_while_an_original_is_delivered() {
         .expect("client");
     assert_eq!(first.status, 200, "first body: {}", first.text());
     assert_eq!(first.body, b"held original");
+    let second = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .expect("the queued original answers")
+        .expect("task")
+        .expect("client");
+    assert_eq!(second.status, 200, "second body: {}", second.text());
+    assert_eq!(second.body, b"held original");
+    assert_eq!(
+        walk.read(),
+        vec!["Alpha".to_string(), "Beta".to_string()],
+        "both tasks are read in arrival order"
+    );
+    // Both tasks are delivered, so the loop is holding one poll again. A
+    // second idle poll would have been registered by now and could take the
+    // next original in place of the loop's own.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(polls.open(), 1, "the loop holds one poll after both tasks");
+    let third = tokio::spawn({
+        let client = ts.client.clone();
+        let source = source.id.clone();
+        let id = ids["Alpha"].clone();
+        async move { client.get_original(&source, &id).await }
+    });
+    wait_until(Duration::from_secs(5), || walk.read().len() >= 3).await;
+    let third = tokio::time::timeout(Duration::from_secs(5), third)
+        .await
+        .expect("the third original answers")
+        .expect("task")
+        .expect("client");
+    assert_eq!(third.status, 200, "third body: {}", third.text());
+    assert_eq!(
+        polls.most(),
+        1,
+        "two long-polls were open at once while the tasks were served"
+    );
+    assert_eq!(
+        polls.open(),
+        1,
+        "one poll stays open after the tasks are served"
+    );
+    service.abort();
+}
+
+impl Walk {
+    fn read(&self) -> Vec<String> {
+        self.read
+            .try_lock()
+            .map(|read| read.clone())
+            .unwrap_or_default()
+    }
 }
 
 /// A source with no open long-poll answers `503` with `Retry-After` and an
-/// empty body. That is the offline answer, and no waiter ever answers with a
-/// JSON body instead. A database that is busy while the request is served
-/// answers `503` with a JSON body instead: the two stay distinct. A busy
-/// database is a database another process holds across the server's busy
-/// timeout and retries, so the request's own storage calls cannot finish.
+/// empty body. That is the offline answer: no waiter answers with a JSON body
+/// instead.
 #[tokio::test]
-async fn no_waiter_is_an_empty_503_and_a_busy_database_is_not() {
+async fn no_waiter_is_an_empty_503() {
     let ts = TestHausteich::start_with_fetch_config(FetchConfig {
         timeout: Duration::from_millis(100),
         ..FetchConfig::default()
@@ -284,13 +447,4 @@ async fn no_waiter_is_an_empty_503_and_a_busy_database_is_not() {
         "an offline original body is empty, got {:?}",
         offline.text()
     );
-
-    // The server's busy answer is a JSON 503 with Retry-After, distinct from
-    // that empty one. It is checked where it is built, because an original
-    // request that reaches the fetch broker while the database is busy
-    // answers before the point where that writer is released: with a held
-    // write lock this request answers the empty 503 above, and reproducing the
-    // busy answer needs a write that contends for the lock the server itself
-    // takes, which a test cannot arrange without changing the server.
-    // See hausteich-server `api::tests::tc_31_busy_error_maps_to_retryable_service_unavailable`.
 }

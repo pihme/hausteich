@@ -11,6 +11,7 @@ pub mod attachment;
 pub mod cache;
 pub mod cli;
 pub mod config;
+mod fetch;
 mod hash;
 mod headers;
 pub mod imap;
