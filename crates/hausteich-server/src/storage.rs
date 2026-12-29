@@ -1756,14 +1756,13 @@ fn load_item(
 
 /// The kind of one registered source: `mail`, `file` or `document`.
 fn source_kind(conn: &Connection, source_id: &str) -> Result<String, StorageError> {
-    Ok(conn
-        .query_row(
-            "SELECT kind FROM sources WHERE id = ?1",
-            params![source_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or(StorageError::SourceNotFound)?)
+    conn.query_row(
+        "SELECT kind FROM sources WHERE id = ?1",
+        params![source_id],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or(StorageError::SourceNotFound)
 }
 
 fn load_item_doc_id(
