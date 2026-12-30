@@ -1,3 +1,12 @@
+## 2026-12-30
+* **Relate** [2026-12-30T01:33:13Z]: Linked `retros/2026-12-29-folder-and-paperless-implementation.md` to `history/2026-12-30-implementation-second-opinion.md` (Later reading of the same run. It keeps the checksum defect and drops the other two.). — Link the implementation retro to the second reading.
+* **Relate** [2026-12-30T01:33:10Z]: Linked `history/2026-12-30-implementation-second-opinion.md` to `retros/2026-12-29-folder-and-paperless-implementation.md` (The retro that says three defects survived the gates. This reading keeps one of them.). — Link the second reading to the implementation retro.
+* **Relate** [2026-12-30T01:33:08Z]: Linked `history/2026-12-29-folder-and-paperless-implementation.md` to `history/2026-12-30-implementation-second-opinion.md` (A later reading of the same run's transcripts.). — Link the implementation session record to the second reading.
+* **Relate** [2026-12-30T01:33:06Z]: Linked `history/2026-12-30-implementation-second-opinion.md` to `history/2026-12-29-folder-and-paperless-implementation.md` (The session record this reading checks.). — Link the second reading to the implementation session record.
+* **Relate** [2026-12-30T01:33:04Z]: Linked `history/recording.md` to `history/2026-12-30-implementation-second-opinion.md` (Session note filed with this outline.). — Link the session outline to the second reading.
+* **Relate** [2026-12-30T01:33:00Z]: Linked `history/2026-12-30-implementation-second-opinion.md` to `history/recording.md` (Outline this note follows.). — Link the second reading to the session outline.
+* **Creation** [2026-12-30T01:32:57Z]: Documented concept `history/2026-12-30-implementation-second-opinion.md` (Second reading of the folder and paperless implementation). — Second reading of the folder and paperless implementation run.
+
 ## 2026-12-29
 * **Relate** [2026-12-29T18:11:01Z]: Linked `retros/2026-12-28-imap-spec.md` to `retros/2026-12-29-folder-and-paperless-spec.md` (Later spec retro. It asks to rewrite this retro's candidate 2 so /to-spec stays one issue.). — Link the IMAP spec retro forward to the folder and paperless retro.
 * **Relate** [2026-12-29T18:10:58Z]: Linked `retros/2026-12-29-folder-and-paperless-spec.md` to `retros/2026-12-28-imap-spec.md` (Earlier spec retro. Its candidate 2 is the ambiguous publish-the-rest line this retro asks to rewrite.). — Link this retro to the IMAP spec retro whose candidate 2 it corrects.

@@ -3,7 +3,7 @@ type: Retro
 title: Retro of the folder and paperless implementation
 description: "Candidates from the Developer session on PR 99: a recursive rm of the wrong path, a refactor that deleted an error variant, volume over judgement, uncommitted subagent work, arbitrary deadlines, and instruction-reading before work."
 tags: [retro, process, implementation, incident, subagents]
-generated: { by: agent/mcp, at: "2026-12-30T00:20:00Z" }
+generated: { by: agent/mcp, at: "2026-12-30T01:33:13Z" }
 status: draft
 ---
 
@@ -36,3 +36,4 @@ The expensive misses were the incident and the volume, not the code: three defec
 - [Folder and paperless Rinnsale for tickets #91 to #97](../history/2026-12-29-folder-and-paperless-implementation.md): The session these candidates come from.
 - [A recursive removal needs a path verified in the same command](../convention/rm-rf-needs-a-verified-path.md): Candidate 1 as a stable note.
 - [Retro of the IMAP first-cut implementation](2026-12-28-imap-implementation.md): The earlier retro whose disk and in-progress candidates this session followed.
+- [Second reading of the folder and paperless implementation](../history/2026-12-30-implementation-second-opinion.md): Later reading of the same run. It keeps the checksum defect and drops the other two.
