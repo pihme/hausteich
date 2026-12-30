@@ -660,12 +660,10 @@ pub(super) async fn search(
         // attributed through `filters.sources` (REQ-67, TC-67): the token is
         // looked up to the source that owns it, one Hausteich does not know is
         // `401` in every shape, and the token must be one of the requested
-        // sources' own (`403` otherwise). With exactly one source in the
-        // filter that is simply "this source's token". No filter, or an empty
-        // list, requests every source, so any source's token is accepted; that
-        // is what keeps an unfiltered search open to a Rinnsal, and it hides
-        // nothing the filter would have hidden, because hits stay attributed
-        // by their own source (REQ-65).
+        // sources' own (`403` otherwise). A search that sends a token names no
+        // source when the filter is absent or empty, and such a token cannot
+        // be "the token of the source it reads", so it is `403` too. A search
+        // without a token is open and may request every source.
         let requested: Vec<String> = match &filters.sources {
             None => Vec::new(),
             Some(OneOrMany::One(source)) => vec![source.clone()],
@@ -724,10 +722,9 @@ async fn verify_read_token(
 
 /// The token rule for search, which names no source in its path. A token is
 /// first attributed to the source that owns it: one Hausteich does not know is
-/// `401` whatever the filter says. With one requested source the token must be
-/// that source's own (`403` otherwise); with several, it must be one of them.
-/// With no filter, or an empty list, every source is requested, so any source's
-/// token passes (REQ-67, TC-67).
+/// `401` whatever the filter says. The token must own every source named by
+/// `filters.sources` (`403` otherwise), and a token with no source filter
+/// names no source it reads, so it is `403` as well (REQ-67, TC-67).
 async fn authorize_search_token(
     state: &AppState,
     requested: &[String],
@@ -749,7 +746,9 @@ async fn authorize_search_token(
         record_failed_auth(state).await;
         return Err(storage_error_response(StorageError::Unauthorized));
     };
-    if !requested.is_empty() && !requested.contains(&owner) {
+    // A token that names no source cannot be "the token of the source it
+    // reads", so it is refused rather than widened to every source.
+    if requested.is_empty() || !requested.contains(&owner) {
         record_failed_auth(state).await;
         return Err(storage_error_response(StorageError::Forbidden));
     }

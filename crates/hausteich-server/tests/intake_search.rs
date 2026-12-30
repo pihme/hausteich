@@ -2964,8 +2964,9 @@ fn hit_sources(response: &ClientResponse) -> Vec<String> {
 // it. One Hausteich does not know is `401` whatever the filter says; another
 // source's token is `403` against a filter of one source, `403` against a
 // wider filter that does not name its owner, and the open answer against a
-// wider filter that does. With no filter every source is requested. The cited
-// sources are ordered so "the first one" is never the rule.
+// wider filter that does. A token with no `filters.sources` is `403`: it names
+// no source it reads. The cited sources are ordered so "the first one" is
+// never the rule.
 #[tokio::test]
 async fn tc_67_search_verifies_a_presented_token() {
     let ts = TestPond::start().await;
@@ -3067,7 +3068,28 @@ async fn tc_67_search_verifies_a_presented_token() {
         not_owning.text()
     );
 
-    for refused in [&unknown, &unknown_filtered, &foreign, &not_owning] {
+    // No filter at all: a token cannot be attributed to "the source it reads",
+    // so even its own source's token is refused.
+    let unfiltered = search_with_token(
+        &ts,
+        Some(&source.token),
+        &json!({"query": "tokensearchword"}),
+    )
+    .await;
+    assert_eq!(
+        unfiltered.status,
+        403,
+        "a token with no source filter names no source it reads: {}",
+        unfiltered.text()
+    );
+
+    for refused in [
+        &unknown,
+        &unknown_filtered,
+        &foreign,
+        &not_owning,
+        &unfiltered,
+    ] {
         let text = refused.text();
         for secret in secrets {
             assert!(
