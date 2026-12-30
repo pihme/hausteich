@@ -14,5 +14,9 @@ base64.workspace = true
 hausteich-mock-imap = { path = "../hausteich-mock-imap" }
 hausteich-client = { path = "../hausteich-client" }
 hausteich-mcp = { path = "../hausteich-mcp" }
+hausteich-rinnsal-folder = { path = "../hausteich-rinnsal-folder" }
 hausteich-rinnsal-imap = { path = "../hausteich-rinnsal-imap" }
+hausteich-rinnsal-paperless = { path = "../hausteich-rinnsal-paperless" }
 hausteich-test-pond = { path = "../hausteich-test-pond" }
+sha2.workspace = true
+tempfile = "3"
