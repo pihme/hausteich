@@ -1,7 +1,8 @@
 //! The library every Rinnsal calls (REQ-126).
 //!
 //! The Docling client, the page counter, the archive opener, content hashing,
-//! the pond-answer classification and the state-file write live here once. A
+//! the pond-answer classification, the state-file write and the fetch long-poll
+//! live here once. A
 //! Rinnsal keeps only the walk of its own sources: it decides which parts
 //! exist, hands them to this library, and stores what comes back. The record
 //! in a state file stays in that Rinnsal.
@@ -19,6 +20,8 @@
 //! - [`state`] — one state-file write: a missing file is no state, the
 //!   directory and the file are owner-only, and the write renames a temporary
 //!   file into place.
+//! - [`fetch`] — the fetch long-poll every Rinnsal runs: one open poll per
+//!   source across an original delivery (REQ-121).
 
 pub mod archive;
 pub mod conversion;
