@@ -868,8 +868,11 @@ async fn tc_61_model_descriptor_and_sqlite_persistence() {
     assert_eq!(hits[0]["id"], "msg-1");
 }
 
-// TC-12, TC-17: same version is a 200 no-op; a new version replaces text, all
-// common and custom fields and chunks; an external id stays stable.
+// TC-12, TC-17: a PUT of the stored version keeps the stored text and title and
+// answers 200; a new version replaces text, all common and custom fields and
+// chunks; an external id stays stable. The names a source can rename at an
+// unchanged version are refreshed in place and are asserted in
+// `a_put_of_the_stored_version_refreshes_names_and_locator_in_place`.
 #[tokio::test]
 async fn tc_12_tc_17_same_version_noop_and_new_version_replaces_item() {
     let ts = TestPond::start().await;
@@ -887,13 +890,16 @@ async fn tc_12_tc_17_same_version_noop_and_new_version_replaces_item() {
     });
     assert_eq!(put_item(&ts, &source, "msg-1", &v1).await.status, 201);
 
-    // Same version: nothing changes even if the body differs.
+    // Same version: the stored text and title stay even if the body differs.
     let same_version = json!({
         "version": "v1",
         "format": "text/plain",
         "text": "should not replace anything",
         "title": "Ignored title",
-        "fields": {"thread": "changed"}
+        "author": "Alice",
+        "container": "INBOX/Old",
+        "tags": ["old"],
+        "fields": {"thread": "t-1"}
     });
     let response = put_item(&ts, &source, "msg-1", &same_version).await;
     assert_eq!(response.status, 200, "body: {}", response.text());
@@ -903,7 +909,11 @@ async fn tc_12_tc_17_same_version_noop_and_new_version_replaces_item() {
         .expect("item JSON");
     assert_eq!(item["text"], v1["text"]);
     assert_eq!(item["title"], "Old title");
-    assert_eq!(item["fields"], json!({"thread": "t-1"}));
+    assert_eq!(
+        item["fields"],
+        json!({"thread": "t-1"}),
+        "the names and custom fields the body repeats leave the item as stored"
+    );
     let old_search = search(&ts, &json!({"query": "oldword", "limit": 10})).await;
     let old_hits: Value = old_search.json().expect("search JSON");
     assert_eq!(old_hits["hits"].as_array().unwrap().len(), 1);
@@ -2749,4 +2759,103 @@ async fn tc_120_content_hash_is_returned_listed_patched_and_leaves_chunks_alone(
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0]["content_hash"], hash);
     assert_eq!(listed[1]["content_hash"], hash);
+}
+
+// TC-24, TC-49: a PUT of the version the pond stores rewrites the item's
+// `author`, `container`, `tags` and `locator` in place, so a source that must
+// refresh them needs no DELETE first. The item is never absent: a refused PUT
+// leaves it as it was, and a stored `content_hash` stays as the patch alone
+// put it (REQ-17, REQ-120).
+#[tokio::test]
+async fn a_put_of_the_stored_version_refreshes_names_and_locator_in_place() {
+    let ts = TestPond::start().await;
+    let source = approve_source(&ts, "Archiv", "document").await;
+    let hash = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+    let v1 = json!({
+        "version": "2026-03-01T10:26:53Z",
+        "format": "text/plain",
+        "text": "The stored body stays put.",
+        "title": "Jahresabrechnung",
+        "author": "Stadtwerke Leipzig",
+        "container": "Wohnung/Heizung",
+        "tags": ["energie"],
+        "locator": "http://127.0.0.1:1/api/documents/1/",
+        "fields": {"document_type": "Rechnung"}
+    });
+    assert_eq!(put_item(&ts, &source, "1", &v1).await.status, 201);
+
+    // The archive renames every name and the stored URL changed. The version
+    // does not move, so the item is put again with the same version.
+    let refreshed = json!({
+        "version": "2026-03-01T10:26:53Z",
+        "format": "text/plain",
+        "text": "The stored body stays put.",
+        "title": "Jahresabrechnung",
+        "author": "Stadtwerke neu",
+        "container": "Wohnung/Heizung neu",
+        "tags": ["Energie neu"],
+        "locator": "http://127.0.0.1:2/api/documents/1/",
+        "fields": {"document_type": "Rechnung neu"}
+    });
+    let response = put_item(&ts, &source, "1", &refreshed).await;
+    assert_eq!(response.status, 200, "body: {}", response.text());
+    let after: Value = get_item(&ts, &source, "1").await.json().expect("item JSON");
+    assert_eq!(after["version"], "2026-03-01T10:26:53Z");
+    assert_eq!(after["author"], "Stadtwerke neu");
+    assert_eq!(after["container"], "Wohnung/Heizung neu");
+    assert_eq!(after["tags"], json!(["Energie neu"]));
+    assert_eq!(after["locator"], "http://127.0.0.1:2/api/documents/1/");
+    assert_eq!(
+        after["fields"],
+        json!({"document_type": "Rechnung neu"}),
+        "the custom fields carry a renamed document type (REQ-49)"
+    );
+
+    // The names are refreshed and the hash is not: it stays absent, so the
+    // item still receives it by patch alone.
+    assert!(
+        after.get("content_hash").is_none(),
+        "a same-version PUT stores no hash: {after}"
+    );
+
+    // Same version with the same names is accepted and rewrites nothing. The
+    // hash the patch stored stays stored.
+    let patched = patch_item(&ts, &source, "1", &json!({"content_hash": hash})).await;
+    assert_eq!(patched.status, 200, "body: {}", patched.text());
+    let response = put_item(&ts, &source, "1", &refreshed).await;
+    assert_eq!(response.status, 200, "body: {}", response.text());
+    let same: Value = get_item(&ts, &source, "1").await.json().expect("item JSON");
+    assert_eq!(same["author"], "Stadtwerke neu");
+    assert_eq!(
+        same["fields"],
+        json!({"document_type": "Rechnung neu"}),
+        "the document type name is current"
+    );
+    assert_eq!(same["content_hash"], hash, "the patched hash stays");
+    assert_eq!(same["text"], "The stored body stays put.");
+
+    // A refused PUT leaves the item present and untouched: there is no
+    // delete-then-put window in which it could be gone.
+    let refused = put_item(
+        &ts,
+        &source,
+        "1",
+        &json!({
+            "version": "2026-03-01T10:26:53Z",
+            "format": "text/plain",
+            "text": "A body that is refused.",
+            "title": "Jahresabrechnung",
+            "author": 42,
+            "locator": "http://127.0.0.1:3/api/documents/1/",
+            "fields": {"document_type": "Rechnung neu"}
+        }),
+    )
+    .await;
+    assert_eq!(refused.status, 422, "body: {}", refused.text());
+    let kept: Value = get_item(&ts, &source, "1").await.json().expect("item JSON");
+    assert_eq!(kept["locator"], "http://127.0.0.1:2/api/documents/1/");
+    assert_eq!(kept["content_hash"], hash);
+    let listed = list_entries(&list_items(&ts, &source.id, "").await);
+    assert_eq!(listed.len(), 1, "the item is listed throughout: {listed:?}");
 }
