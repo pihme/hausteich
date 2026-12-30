@@ -1,10 +1,10 @@
 # Hausteich test specification
 
-Status: version 1 draft. The cases in this file are the planned acceptance tests. Cases carry stable IDs (`TC-n`). Tests cite these IDs in the test name or a comment. A test may cite more than one case. New cases get the next free number. Removed numbers are not reused.
+Status: version 1. The cases in this file are the acceptance tests. Cases carry stable IDs (`TC-n`). Tests cite these IDs in the test name or a comment. A test may cite more than one case. New cases get the next free number. Removed numbers are not reused.
 
 Each case checks the requirement in its heading. Headings follow [SPEC-formal.md](SPEC-formal.md). Terms are in [GLOSSARY.md](GLOSSARY.md). This file does not add requirements. The case IDs are TC-1 through TC-127.
 
-Cases for `REQ-37` through `REQ-58`, `REQ-99` through `REQ-100`, `REQ-101` through `REQ-118`, `REQ-120`, and `REQ-122` through `REQ-127` are not part of the first-cut acceptance.
+Cases for `REQ-37` through `REQ-58`, `REQ-99` through `REQ-100`, `REQ-101` through `REQ-118`, `REQ-120`, and `REQ-122` through `REQ-127` are not part of the first-cut acceptance. They describe behaviour that is built.
 
 The mapping from the RAGite requirements RAGITE-1 through RAGITE-19 to Hausteich tests and RAGite contract tests is in [RAGITE.md](RAGITE.md#test-coverage).
 
@@ -22,7 +22,7 @@ Unless a case says otherwise:
 
 ## REQ-1
 
-- **TC-1** The first-cut acceptance suite exercises the IMAP Rinnsal only; folders and paperless-ngx have no active first-cut tests.
+- **TC-1** The first-cut acceptance suite exercises the IMAP Rinnsal only; the folder and paperless-ngx Rinnsale are built and tested in their own crates, outside that suite.
 
 ## REQ-2
 
@@ -102,7 +102,7 @@ Unless a case says otherwise:
 
 ## REQ-21
 
-- **TC-21** The IMAP Rinnsal lists all attachments in `fields.attachments`; a supported attachment is delivered as a child item only when the Docling and OCR processes exist and the relevance rules pass; skipped and unsupported attachments stay in the manifest.
+- **TC-21** The IMAP Rinnsal lists all attachments in `fields.attachments`; a supported attachment is delivered as a child item only when the relevance rules pass; skipped and unsupported attachments stay in the manifest.
 
 ## REQ-22
 
@@ -162,7 +162,7 @@ Unless a case says otherwise:
 
 ## REQ-36
 
-- **TC-36** The parts `mail-parser` lists as attachments, and not the chosen body, are listed in `fields.attachments` with name, media type and size. The first cut delivers no attachment items.
+- **TC-36** The parts `mail-parser` lists as attachments, and not the chosen body, are listed in `fields.attachments` with name, media type and size. The first cut delivered no attachment items; attachment items are delivered under TC-37, TC-38 and TC-101 to TC-110.
 
 ## REQ-37
 
@@ -286,7 +286,7 @@ Unless a case says otherwise:
 
 ## REQ-67
 
-- **TC-67** Search, get item, get original and the copies read are readable without an application token on the home network; writes require a source token.
+- **TC-67** Search, get item, get original, the item list and the copies read are readable without an application token on the home network. A read that carries a bearer token must carry the token of the source it reads: Hausteich answers `401` for a token it does not know and `403` for another source's token. Writes require a source token.
 
 ## REQ-68
 
@@ -370,7 +370,7 @@ Unless a case says otherwise:
 
 ## REQ-88
 
-- **TC-88** The first cut is the IMAP Rinnsal with message bodies. The folder and paperless-ngx Rinnsale follow on this interface and add `content_hash` and the copies read. Attachments are not part of first-cut acceptance.
+- **TC-88** The first cut was the IMAP Rinnsal with message bodies. The folder and paperless-ngx Rinnsale are built on this interface and add `content_hash` and the copies read. Attachments are delivered; they were not part of first-cut acceptance.
 
 ## REQ-89
 

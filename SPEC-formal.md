@@ -18,7 +18,7 @@ folders         ──> Rinnsal for folders   ─┼─intake──> Hausteich <
 paperless-ngx   ──> Rinnsal for paperless ─┘
 ```
 
-**REQ-1** Three Rinnsale each read one kind of source and deliver its items to the pond. They are built in this order: IMAP, folders, paperless-ngx. The first cut is the Rinnsal for IMAP. The folder and paperless-ngx Rinnsale are specified. They use the same intake, and they add `content_hash` (REQ-120) and the copies read (REQ-122).
+**REQ-1** Three Rinnsale each read one kind of source and deliver its items to the pond. They are built in this order: IMAP, folders, paperless-ngx. The first cut is the Rinnsal for IMAP. The folder and paperless-ngx Rinnsale are built. They use the same intake, and they add `content_hash` (REQ-120) and the copies read (REQ-122).
 
 **REQ-2** Hausteich stores what it is handed, cuts it into chunks, embeds and indexes them, and answers queries.
 
@@ -151,7 +151,7 @@ REST over HTTPS (TLS), JSON bodies, paths under `/v1`.
 
 **REQ-32** Every Rinnsal is a long-running process. It compares each of its sources with the pond's list (3.4), delivers what is new or changed and removes what is gone, and stays connected to hand out originals (3.5): the raw message, the file, the archived document. It holds the credentials for its sources; Hausteich never does. A Rinnsal is expected to be online while its process runs. It is offline when its process stops, its computer is off or it cannot reach Hausteich, for example on a laptop that is switched off; then only the stored text is available.
 
-Section 4.1 is the first cut and is detailed, and so are the Docling conversion process (4.4) and pictures (4.5). Sections 4.2 and 4.3 are specified. The Docling client, the page counter, the archive opener, the fetch long-poll, content hashing and the comparison with the pond list are one shared library (REQ-126). Each Rinnsal calls it and keeps only the walk of its own sources.
+Sections 4.1 to 4.5 are built and detailed: the IMAP Rinnsal (4.1), the folder Rinnsal (4.2), the paperless-ngx Rinnsal (4.3), the Docling conversion process (4.4) and pictures (4.5). The Docling client, the page counter, the archive opener, the fetch long-poll, content hashing and the comparison with the pond list are one shared library (REQ-126). Each Rinnsal calls it and keeps only the walk of its own sources.
 
 **REQ-126** The Docling client, the page counter, the archive opener, the fetch long-poll, content hashing and the comparison with the pond list are one shared library. Each Rinnsal calls it and keeps only the walk of its own sources.
 
@@ -163,7 +163,7 @@ Section 4.1 is the first cut and is detailed, and so are the Docling conversion 
 
 **REQ-35** Text: the HTML part as `text/html` when present, otherwise the plain-text part as `text/plain`; quoted replies and signatures are kept unchanged. Title: the subject. Author: from the headers, date: from the headers, container: the folder, locator: the message id. Custom fields: `recipients` from the headers, `thread` from the reference headers, `attachments`, and `flags` (the IMAP flags). Tags are not the flags.
 
-**REQ-36** The parts `mail-parser` lists as attachments are the attachment set. The part chosen as the message body is not one of them. Every attachment is listed in `fields.attachments` with its name, media type and size. The first cut delivers no attachment items.
+**REQ-36** The parts `mail-parser` lists as attachments are the attachment set. The part chosen as the message body is not one of them. Every attachment is listed in `fields.attachments` with its name, media type and size. The first cut delivered no attachment items; attachment items are delivered under REQ-37, REQ-38 and REQ-101 to REQ-110.
 
 **REQ-37** A PDF or office file attachment is delivered when Docling conversion succeeds (4.4, REQ-113). A text attachment is delivered in a format Hausteich cuts (REQ-106).
 
@@ -173,7 +173,7 @@ Section 4.1 is the first cut and is detailed, and so are the Docling conversion 
 
 **REQ-40** A picture the message only links to is never loaded.
 
-**REQ-101** Once Docling and OCR are in place, an attachment item carries `role: attachment` and names its parent: the mailbox message, the forwarded message, or the archive file it belongs to.
+**REQ-101** With Docling and OCR in place, an attachment item carries `role: attachment` and names its parent: the mailbox message, the forwarded message, or the archive file it belongs to.
 
 **REQ-102** Each attachment list entry has `name`, `media_type`, `size` and `id`. The name is the filename, otherwise the Content-Id, otherwise `attachment-N`. A second sibling with the same name gets `-2`, then `-3`, in MIME order for a message and in archive order for an archive file. The `id` is the parent's external id, then `~`, then the lowercase hex SHA-256 of the disambiguated name. It is written when the parent is delivered. A missing item means the attachment stayed in the list only. The parent is not written again after conversion.
 
@@ -363,7 +363,7 @@ How an AI uses the pond:
 
 ## 9. Done when
 
-**REQ-88** The first cut is reached with the Rinnsal for IMAP alone, with message bodies. The folder and paperless-ngx Rinnsale follow on this interface. They add `content_hash` (REQ-120) and the copies read (REQ-122). Attachments are part of the IMAP Rinnsal design (4.1), but their delivery waits for the Docling conversion and OCR processes and is not part of the first-cut acceptance.
+**REQ-88** The first cut was reached with the Rinnsal for IMAP alone, with message bodies. The folder and paperless-ngx Rinnsale are built on this interface. They add `content_hash` (REQ-120) and the copies read (REQ-122). Attachments are delivered by the IMAP Rinnsal (4.1); their delivery was not part of the first-cut acceptance.
 
 For the first cut:
 
@@ -387,14 +387,14 @@ For the first cut:
 
 **REQ-98** For each later Rinnsal, the same points apply in the order of section 4.
 
-**REQ-99** Once the Docling conversion process and OCR process are in place, a PDF or office file in a listed folder is found by its content, and no picture data is in the pond. A folder image file is not an item.
+**REQ-99** With the Docling conversion process and OCR process in place, a PDF or office file in a listed folder is found by its content, and no picture data is in the pond. A folder image file is not an item.
 
-**REQ-100** Once the Docling conversion process and OCR process are in place, a picture with at least 15 words of recognised text, in a mail, is found by words that are on it, and the picture comes back as the original.
+**REQ-100** With the Docling conversion process and OCR process in place, a picture with at least 15 words of recognised text, in a mail, is found by words that are on it, and the picture comes back as the original.
 
 **REQ-127** The same report is found as a folder file on two computers, as a mail attachment, and as a paperless document, by the copies read (REQ-122). A folder that the config newly excludes disappears from the pond on the next sync, and the file remains on disk (REQ-124).
 
-**REQ-116** Once Docling and OCR are in place, a text attachment, a converted PDF or office attachment, and a picture attachment with at least 15 words are found by their content, and the original that comes back is that part.
+**REQ-116** With Docling and OCR in place, a text attachment, a converted PDF or office attachment, and a picture attachment with at least 15 words are found by their content, and the original that comes back is that part.
 
-**REQ-117** Once Docling and OCR are in place, a forwarded message is found by its own text, and an attachment inside it is found the same way with the forwarded message as parent.
+**REQ-117** With Docling and OCR in place, a forwarded message is found by its own text, and an attachment inside it is found the same way with the forwarded message as parent.
 
-**REQ-118** Once Docling and OCR are in place, an archive file attached to a mail can be fetched as itself, and a log, PDF or picture inside it, one level deep, is found by the same attachment rules.
+**REQ-118** With Docling and OCR in place, an archive file attached to a mail can be fetched as itself, and a log, PDF or picture inside it, one level deep, is found by the same attachment rules.
