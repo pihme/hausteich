@@ -107,10 +107,10 @@ pub enum Match {
     Absent,
     /// The pond holds an item under this id that is not this part.
     Changed,
-    /// The version matches, and the source can name the content hash while the
-    /// stored item has none: the item is delivered again for the hash
-    /// (REQ-120), and its body is read if that is what the hash needs.
-    HashMissing,
+    /// The version matches, and the source can name a content hash the stored
+    /// item does not carry: the item's body is read where the hash needs it and
+    /// the hash alone is patched (REQ-120), never a delivery of the text.
+    HashToPatch,
 }
 
 /// The pond's item list of one source, by id, and the comparison with it.
@@ -164,9 +164,10 @@ impl Pond {
     /// Whether the stored item under this id is the bytes `part` would deliver,
     /// once the source has read them: the version and the content hash
     /// (REQ-120). A content hash is hex, so two hashes compare equal when they
-    /// differ only by letter case. `Match::HashMissing` when the version matches
-    /// and the stored item has no hash yet, so the source patches the hash
-    /// instead of delivering again.
+    /// differ only by letter case. `Match::HashToPatch` when the version matches
+    /// and the hash the source can name is one the stored item does not carry
+    /// yet, so the source patches the hash instead of delivering again: the
+    /// stored item has none, or the part names none and so carries none.
     pub fn bytes_match(&self, part: &ListedPart) -> Match {
         let Some(stored) = self.items.get(&part.id) else {
             return Match::Absent;
@@ -175,11 +176,11 @@ impl Pond {
             return Match::Changed;
         }
         match (part.content_hash.as_deref(), stored.content_hash.as_deref()) {
-            (Some(_), None) => Match::HashMissing,
+            (Some(_), None) => Match::HashToPatch,
             (Some(hash), Some(stored_hash)) if same_hash(hash, stored_hash) => Match::Current,
             (Some(_), Some(_)) => Match::Changed,
             (None, Some(_)) => Match::Current,
-            (None, None) => Match::HashMissing,
+            (None, None) => Match::HashToPatch,
         }
     }
 }

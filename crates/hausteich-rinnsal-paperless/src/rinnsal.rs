@@ -579,7 +579,7 @@ fn stored_item_is_current(
     // here, after the shared part says the item is not stale.
     match pond.bytes_match(&listed_part(listed)) {
         Match::Current => {}
-        Match::Absent | Match::Changed | Match::HashMissing => return false,
+        Match::Absent | Match::Changed | Match::HashToPatch => return false,
     }
     stored_names_match(item, listed)
         && item.locator.as_deref() == Some(locator(archive_url, listed.id).as_str())

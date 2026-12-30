@@ -97,7 +97,7 @@ fn tc_126_a_message_is_compared_on_its_folder_version() {
     let pond = listing(vec![stored("msg-1", "v2-a", None, None, json!({}))]);
     assert_eq!(
         pond.bytes_match(&ListedPart::new("msg-1", "v2-a")),
-        Match::HashMissing,
+        Match::HashToPatch,
         "the version matches; the shared rule says so apart from a hash the item would carry"
     );
     assert_eq!(
@@ -125,7 +125,7 @@ fn tc_126_a_stored_item_without_its_hash_is_not_current() {
     let unhashed = listing(vec![stored("42", "2026-12-01", None, None, json!({}))]);
     let mut part = ListedPart::new("42", "2026-12-01");
     part.content_hash = Some("sha-42".to_string());
-    assert_eq!(unhashed.bytes_match(&part), Match::HashMissing);
+    assert_eq!(unhashed.bytes_match(&part), Match::HashToPatch);
 
     let hashed = listing(vec![stored(
         "42",

@@ -774,7 +774,7 @@ impl Rinnsal {
                 // not sent to Docling again (REQ-43, REQ-45).
                 match seen.bytes_match(&part) {
                     Match::Current => return Ok(Delivered::Unchanged),
-                    Match::HashMissing => {
+                    Match::HashToPatch => {
                         self.patch_hash(stored, &file.id, &hash).await?;
                         return Ok(Delivered::HashPatched);
                     }
@@ -798,7 +798,7 @@ impl Rinnsal {
         // exists, so the hash arrives by patch (REQ-120).
         match seen.bytes_match(&part) {
             Match::Current => return Ok(Delivered::Unchanged),
-            Match::HashMissing => {
+            Match::HashToPatch => {
                 self.patch_hash(stored, &file.id, &hash).await?;
                 return Ok(Delivered::HashPatched);
             }

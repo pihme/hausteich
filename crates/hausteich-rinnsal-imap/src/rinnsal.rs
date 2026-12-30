@@ -991,7 +991,7 @@ impl Rinnsal {
                     // when the mailbox has no flags: "not written yet" and "no
                     // flags" must not look the same on the next sync.
                     let flags_changed = !matches!(stored_flags(stored_item), Some(stored) if same_flags(&flags, &stored));
-                    let content_hash = if same_version == Match::HashMissing {
+                    let content_hash = if same_version == Match::HashToPatch {
                         let raw = session.uid_fetch_body(uid).await.map_err(|source| {
                             RinnsalError::Imap {
                                 mailbox: mailbox.name.clone(),
