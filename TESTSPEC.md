@@ -2,7 +2,7 @@
 
 Status: version 1 draft. The cases in this file are the planned acceptance tests. Cases carry stable IDs (`TC-n`). Tests cite these IDs in the test name or a comment. A test may cite more than one case. New cases get the next free number. Removed numbers are not reused.
 
-Each case checks the requirement in its heading. Headings follow [SPEC-formal.md](SPEC-formal.md). Terms are in [GLOSSARY.md](GLOSSARY.md). This file does not add requirements. The case IDs are TC-1 through TC-127.
+Each case checks the requirement in its heading. Headings follow [SPEC-formal.md](SPEC-formal.md). Terms are in [GLOSSARY.md](GLOSSARY.md). This file does not add requirements. The case IDs are TC-1 through TC-131.
 
 Cases for `REQ-37` through `REQ-58`, `REQ-99` through `REQ-100`, `REQ-101` through `REQ-118`, `REQ-120`, and `REQ-122` through `REQ-127` are not part of the first-cut acceptance.
 
@@ -527,3 +527,19 @@ Unless a case says otherwise:
 ## REQ-127
 
 - **TC-127** The same report is found as a folder file on two computers, as a mail attachment, and as a paperless document, by the copies read. A folder that the config newly excludes disappears from the pond on the next sync, and the file remains on disk.
+
+## REQ-128
+
+- **TC-128** `GET /v1/tls-fingerprint` returns the SHA-256 fingerprint of the server certificate as JSON, `{"sha256": "…"}`, with the fingerprint in lowercase hex. The read needs no token. The admin UI shows the same fingerprint, in lowercase hex and in colon-separated hex, so the owner can configure the Rinnsale and the MCP adapter with it.
+
+## REQ-129
+
+- **TC-129** Each Rinnsal keeps its approved sources and their tokens in its state file. A missing state file means no stored state. The state file is written by writing a temporary file beside it and renaming it into place, so an interrupted write leaves the previous file. On Unix the file is owner-only (`0600`), and a directory the write creates for it is owner-only (`0700`). A directory that already exists keeps its permissions.
+
+## REQ-130
+
+- **TC-130** A correspondent, tag, storage path or document type can be renamed or deleted without the document's `modified` changing. A later sync compares the stored author, tags, container and document type with the names the archive lists now and delivers the document again when they differ, even though `modified` did not change. When `paperless.url` changes, the stored locators name the old URL. A later sync compares each stored locator with the locator for the configured URL and delivers the document again when they differ, so the stored locators name the configured URL. A correspondent, tag, storage path or document type that the archive answers `404` for has no name: the author or the container is empty, that tag is left out, or `fields.document_type` is absent. The document is still delivered, and the sync does not fail.
+
+## REQ-131
+
+- **TC-131** The admin UI has no login, so every admin `POST` (approving or denying a registration, revoking a Rinnsal or a source) passes one cross-site check before it changes anything. The check does not apply to `/` or to `/v1`. A request with `Sec-Fetch-Site: cross-site` is rejected. A request that carries `Origin` is accepted only when every `Origin` is `https://` followed by the host the request was sent to, compared without regard to case and ignoring a trailing slash; an `Origin` that is not text is rejected. A request without `Origin` is accepted only when its form body carries the `csrf_token` field with the token the server mints once at startup and puts into every admin form as a hidden field. A rejected admin `POST` answers `403` and changes nothing.

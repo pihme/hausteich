@@ -47,7 +47,7 @@ HEADER = """# Requirement index
 
 The entry point for a ticket that cites a REQ or a TC: find the row, then read only that section. This table is generated from [SPEC-formal.md](SPEC-formal.md) by the section each `**REQ-n**` heading sits under, in file order; `scripts/spec-index.py --check` fails when the two disagree.
 
-Requirements appended after the first pass (REQ-110 to REQ-127) sit inside the section they belong to, not at the end of the file.
+Requirements appended after the first pass (REQ-110 to REQ-131) sit inside the section they belong to, not at the end of the file.
 
 How to read one requirement, and its test case:
 
