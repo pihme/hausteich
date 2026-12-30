@@ -22,10 +22,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{MockImapServer, MockMailbox, MockMessage, TestHausteich};
+use common::TestHausteich;
 use hausteich_client::{
     ApprovedSource, FetchTask, PinnedClient, ProposedSource, RegistrationState,
 };
+use hausteich_mock_imap::{MockImapServer, MockMailbox, MockMessage};
 use hausteich_rinnsal::fetch::{
     answer_original, serve_source, AnswerFuture, FetchDeliverer, Original, PollFuture,
     ResolveFuture,

@@ -20,6 +20,7 @@ rustls.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
+hausteich-mock-imap = { path = "../hausteich-mock-imap" }
 hausteich-server = { path = "../hausteich-server" }
 bzip2.workspace = true
 flate2.workspace = true

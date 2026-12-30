@@ -1,17 +1,22 @@
-//! Synthetic in-memory IMAP server used by the acceptance suite.
+//! Synthetic read-only IMAP mailbox shared by the IMAP Rinnsal tests and the
+//! acceptance suite.
 //!
 //! It speaks only the read-only subset the IMAP Rinnsal uses: `LOGIN`, `LIST`,
 //! `EXAMINE` (with `UIDVALIDITY`), `UID SEARCH ALL`,
 //! `UID SEARCH HEADER MESSAGE-ID`, `UID FETCH ... BODY.PEEK[]`, `CAPABILITY`
-//! and `LOGOUT`.
+//! and `LOGOUT`. A caller can hold a full-body fetch, release it, count the
+//! fetches that are waiting, wait until every connection has finished, change
+//! a folder's UIDVALIDITY and read how many connections are open.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 
 #[derive(Clone)]
 pub struct MockMessage {
@@ -57,8 +62,16 @@ struct MockState {
     mailboxes: Mutex<BTreeMap<String, Vec<MockMessage>>>,
     uidvalidity: Mutex<BTreeMap<String, u32>>,
     commands: Mutex<Vec<String>>,
+    active_connections: AtomicUsize,
     username: String,
     password: String,
+    /// When true, a `BODY.PEEK[]` / `BODY[]` waits until it is cleared.
+    body_hold: watch::Sender<bool>,
+    /// Kept so `send` still has a receiver before a fetch has subscribed.
+    #[allow(dead_code)]
+    body_hold_rx: watch::Receiver<bool>,
+    /// Body fetches currently blocked on `body_hold`.
+    body_waiting: AtomicUsize,
 }
 
 pub struct MockImapServer {
@@ -93,20 +106,27 @@ impl MockImapServer {
             .iter()
             .map(|(name, _)| (name.clone(), 1u32))
             .collect();
+        let (body_hold, body_hold_rx) = watch::channel(false);
         let state = Arc::new(MockState {
             mailbox_list,
             mailboxes: Mutex::new(mailboxes),
             uidvalidity: Mutex::new(uidvalidity),
             commands: Mutex::new(Vec::new()),
+            active_connections: AtomicUsize::new(0),
             username: username.to_string(),
             password: password.to_string(),
+            body_hold,
+            body_hold_rx,
+            body_waiting: AtomicUsize::new(0),
         });
         let state_for_task = Arc::clone(&state);
         let handle = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let state = Arc::clone(&state_for_task);
+                state.active_connections.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
-                    let _ = serve_connection(stream, state).await;
+                    let _ = serve_connection(stream, Arc::clone(&state)).await;
+                    state.active_connections.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
@@ -125,6 +145,58 @@ impl MockImapServer {
         self.state.commands.lock().expect("commands lock").clone()
     }
 
+    /// How many full-body fetches (`BODY.PEEK[]` or `BODY[]`) the server has
+    /// served. Counted on the server side, so a count taken after
+    /// [`Self::wait_idle`] does not race the recording of the commands.
+    pub fn body_fetch_count(&self) -> usize {
+        self.state
+            .commands
+            .lock()
+            .expect("commands lock")
+            .iter()
+            .filter(|line| {
+                let uppercase = line.to_ascii_uppercase();
+                uppercase.contains("BODY.PEEK[]") || uppercase.contains("BODY[]")
+            })
+            .count()
+    }
+
+    /// Waits until every accepted connection has finished serving, so all of
+    /// its commands are recorded. Use this before snapshotting `commands()` to
+    /// avoid racing the asynchronous command recording.
+    pub async fn wait_idle(&self) {
+        while self.state.active_connections.load(Ordering::SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// How many accepted connections have not yet finished.
+    pub fn connection_count(&self) -> usize {
+        self.state.active_connections.load(Ordering::SeqCst)
+    }
+
+    /// Makes the next full-body fetches wait until [`Self::release_body_fetches`].
+    pub fn hold_body_fetches(&self) {
+        self.state.body_waiting.store(0, Ordering::SeqCst);
+        self.state
+            .body_hold
+            .send(true)
+            .expect("body-hold receiver is kept");
+    }
+
+    /// Lets held full-body fetches continue.
+    pub fn release_body_fetches(&self) {
+        self.state
+            .body_hold
+            .send(false)
+            .expect("body-hold receiver is kept");
+    }
+
+    /// How many full-body fetches are blocked in [`Self::hold_body_fetches`].
+    pub fn body_fetches_waiting(&self) -> usize {
+        self.state.body_waiting.load(Ordering::SeqCst)
+    }
+
     /// Replaces the messages in an existing mock mailbox between sync runs.
     pub fn set_messages(&self, folder: &str, messages: Vec<MockMessage>) {
         let mut mailboxes = self.state.mailboxes.lock().expect("mailboxes lock");
@@ -136,6 +208,12 @@ impl MockImapServer {
             "folders must be present when the mock server starts: {folder}"
         );
         mailboxes.insert(folder.to_string(), messages);
+    }
+
+    /// Changes a folder's UIDVALIDITY, simulating a server-side renumbering.
+    pub fn set_uidvalidity(&self, folder: &str, value: u32) {
+        let mut uidvalidity = self.state.uidvalidity.lock().expect("uidvalidity lock");
+        uidvalidity.insert(folder.to_string(), value);
     }
 }
 
@@ -347,6 +425,16 @@ async fn serve_connection(stream: TcpStream, state: Arc<MockState>) -> std::io::
                             write_half.write_all(header).await?;
                             write_half.write_all(b")\r\n").await?;
                         } else if body_fetch {
+                            if *state.body_hold.borrow() {
+                                state.body_waiting.fetch_add(1, Ordering::SeqCst);
+                                let mut hold = state.body_hold.subscribe();
+                                while *hold.borrow() {
+                                    if hold.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                                state.body_waiting.fetch_sub(1, Ordering::SeqCst);
+                            }
                             write_half
                                 .write_all(
                                     format!(

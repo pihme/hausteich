@@ -3,8 +3,9 @@ mod common;
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use common::{MockImapServer, MockMailbox, MockMessage, TestHausteich};
+use common::TestHausteich;
 use hausteich_client::ItemSummary;
+use hausteich_mock_imap::{MockImapServer, MockMailbox, MockMessage};
 use hausteich_rinnsal::conversion::{
     ConversionFuture, ConversionKind, ConversionRequest, ConvertedPart, Converter, NotConfigured,
 };

@@ -2,7 +2,8 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use common::{MockImapServer, MockMailbox, MockMessage, TestHausteich};
+use common::TestHausteich;
+use hausteich_mock_imap::{MockImapServer, MockMailbox, MockMessage};
 use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
 use hausteich_rinnsal_imap::rinnsal::Rinnsal;
 use hausteich_rinnsal_imap::state::{RinnsalState, StoredSource};

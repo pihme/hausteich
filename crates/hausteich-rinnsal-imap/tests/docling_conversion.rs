@@ -4,10 +4,9 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
 use std::time::{Duration, Instant};
 
-use common::{
-    DoclingBehavior, MockDocling, MockImapServer, MockMailbox, MockMessage, TestHausteich,
-};
+use common::{DoclingBehavior, MockDocling, TestHausteich};
 use hausteich_client::ItemSummary;
+use hausteich_mock_imap::{MockImapServer, MockMailbox, MockMessage};
 use hausteich_rinnsal::conversion::{ConversionKind, ConversionRequest, Converter};
 use hausteich_rinnsal::docling::DoclingConverter;
 use hausteich_rinnsal::DoclingConfig;

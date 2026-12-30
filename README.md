@@ -35,7 +35,8 @@ The workspace under `crates/` has:
 - `crates/hausteich-rinnsal-imap` — the long-running IMAP Rinnsal binary. It proposes its mailboxes as sources, polls for approval, stores source tokens locally, reads configured IMAP folders read-only, delivers message bodies, metadata and the attachment tree to Hausteich, and holds the per-source fetch long-poll while running to hand out raw messages as `message/rfc822` and attachment originals as their own bytes and media type.
 - `crates/hausteich-rinnsal-paperless` — the long-running paperless-ngx Rinnsal binary. It proposes one archive as one `document` source, polls for approval, stores the source token locally, reads the archive's documents through its HTTP API with a token (read-only, nothing written back), delivers one item per document with its extracted text, metadata and content hash, and holds the fetch long-poll while running to hand out each document's uploaded file.
 - `crates/hausteich-mcp` — the separate stdio MCP adapter binary offering `search`, `get_item` and `get_original` over the query interface.
-- `crates/hausteich-acceptance` — the offline first-cut acceptance suite that assembles the server, admin UI, IMAP Rinnsal, MCP adapter and a synthetic mock IMAP mailbox.
+- `crates/hausteich-mock-imap` — the synthetic read-only IMAP mailbox shared by the IMAP Rinnsal tests and the acceptance suite. It can hold a body fetch, release it, count the body fetches that are waiting, wait until it is idle, set UIDVALIDITY and count connections. It depends on neither the pond nor a Rinnsal.
+- `crates/hausteich-acceptance` — the offline first-cut acceptance suite that assembles the server, admin UI, IMAP Rinnsal, MCP adapter and the shared synthetic IMAP mailbox. The paperless stand-in stays in this crate.
 
 
 ## Getting started

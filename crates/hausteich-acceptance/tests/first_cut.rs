@@ -8,8 +8,8 @@ use base64::Engine as _;
 use common::{
     attr, pending_section, source_row, tool_result, tool_structured, McpHarness, TestHausteich,
 };
-use hausteich_acceptance::mock_imap::{MockImapServer, MockMailbox, MockMessage};
 use hausteich_client::{ItemPayload, ProposedSource, RegistrationState};
+use hausteich_mock_imap::{MockImapServer, MockMailbox, MockMessage};
 use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
 use hausteich_rinnsal_imap::rinnsal::{RegistrationDecision, Rinnsal};
 use serde_json::{json, Value};

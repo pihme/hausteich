@@ -824,6 +824,7 @@ dependencies = [
  "base64 0.23.1",
  "hausteich-client",
  "hausteich-mcp",
+ "hausteich-mock-imap",
  "hausteich-rinnsal-imap",
  "hausteich-server",
  "serde_json",
@@ -860,6 +861,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "hausteich-mock-imap"
+version = "0.1.0"
+dependencies = [
  "tokio",
 ]
 
@@ -917,6 +925,7 @@ dependencies = [
  "bzip2",
  "flate2",
  "hausteich-client",
+ "hausteich-mock-imap",
  "hausteich-rinnsal",
  "hausteich-server",
  "hyper",

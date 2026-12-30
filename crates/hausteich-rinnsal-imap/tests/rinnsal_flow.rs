@@ -3,7 +3,8 @@ mod common;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use common::{MockImapServer, MockMailbox, MockMessage, TestHausteich};
+use common::TestHausteich;
+use hausteich_mock_imap::{MockImapServer, MockMailbox, MockMessage};
 use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
 use hausteich_rinnsal_imap::rinnsal::{RegistrationDecision, Rinnsal, RinnsalError};
 use hausteich_rinnsal_imap::state::StoredSource;

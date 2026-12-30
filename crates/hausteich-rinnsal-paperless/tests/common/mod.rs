@@ -1,9 +1,8 @@
 //! What the paperless Rinnsal's tests import: the synthetic archive from
 //! `hausteich_acceptance` and a Hausteich server.
 //!
-//! The archive is the acceptance crate's, the same way the IMAP Rinnsal's
-//! tests use its `mock_imap`. The server harness below stays a copy of the one
-//! in `crates/hausteich-acceptance/tests/common/mod.rs` and in
+//! The archive stays in the acceptance crate. The server harness below stays a
+//! copy of the one in `crates/hausteich-acceptance/tests/common/mod.rs` and in
 //! `crates/hausteich-rinnsal-folder/tests/common/mod.rs`: sharing it would need
 //! `hausteich-server` as a dependency of `hausteich-acceptance`, and that builds
 //! the server crate, model download included, for the acceptance library itself.

@@ -1,8 +1,8 @@
 //! Synthetic paperless-ngx archive used by the paperless Rinnsal tests.
 //!
-//! It lives here rather than in the paperless crate's `tests/common` because it
-//! is a synthetic server, the same kind of thing as `mock_imap`, and it uses
-//! only what this crate already depends on: `serde_json` and `tokio`.
+//! It lives here rather than in the paperless crate's `tests/common`. The
+//! paperless Rinnsal tests are the only caller, and the stand-in needs only
+//! `serde_json` and `tokio`.
 //!
 //! The archive answers the three reads the Rinnsal makes, with a real token
 //! check: every request without the configured `Authorization: Token …` header

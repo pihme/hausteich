@@ -1,8 +1,6 @@
-mod common;
-
 use std::collections::BTreeMap;
 
-use common::{MockImapServer, MockMailbox, MockMessage};
+use hausteich_mock_imap::{MockImapServer, MockMailbox, MockMessage};
 use hausteich_rinnsal_imap::imap::ImapClient;
 
 fn raw_message(subject: &str, message_id: &str, body: &str) -> Vec<u8> {
