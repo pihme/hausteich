@@ -1,6 +1,6 @@
 # Hausteich specification
 
-Draft for the first cut. Stack and assumptions: [STACK.md](STACK.md). Requirements derived for RAGite: [RAGITE.md](RAGITE.md).
+Specification of Hausteich and its Rinnsale. Stack and assumptions: [STACK.md](STACK.md). Requirements derived for RAGite: [RAGITE.md](RAGITE.md).
 
 ## 1. Goal of the first cut
 
@@ -14,7 +14,7 @@ folders         ──> Rinnsal for folders   ─┼─intake──> Hausteich <
 paperless-ngx   ──> Rinnsal for paperless ─┘
 ```
 
-- **Three Rinnsale** (section 4) each read one kind of source and deliver its items to the pond. They are built in this order: IMAP, folders, paperless-ngx. The first cut is the Rinnsal for IMAP. The folder and paperless-ngx Rinnsale are specified. They use the same intake, and they add `content_hash` and the copies read (6.5).
+- **Three Rinnsale** (section 4) each read one kind of source and deliver its items to the pond. They are built in this order: IMAP, folders, paperless-ngx. The first cut is the Rinnsal for IMAP. The folder and paperless-ngx Rinnsale are built. They use the same intake, and they add `content_hash` and the copies read (6.5).
 - **Hausteich** stores what it is handed, cuts it into chunks, embeds and indexes them, and answers queries.
 - **Application:** for the first cut an existing MCP client, through a thin MCP adapter that calls the query interface.
 
@@ -122,7 +122,7 @@ Hausteich never opens a connection, not to a source and not to a Rinnsal. A Rinn
 
 Every Rinnsal is a long-running process. It compares each of its sources with the pond's list (3.4), delivers what is new or changed and removes what is gone, and stays connected to hand out originals (3.5): the raw message, the file, the archived document. It holds the credentials for its sources; Hausteich never does. A Rinnsal is expected to be online while its process runs. It is offline when its process stops, its computer is off or it cannot reach Hausteich, for example on a laptop that is switched off; then only the stored text is available.
 
-Section 4.1 is the first cut and is detailed, and so are the Docling conversion process (4.4) and pictures (4.5). Sections 4.2 and 4.3 are specified here. The Docling client, the page counter, the archive opener, the fetch long-poll, content hashing and the comparison with the pond list are one shared library. Each Rinnsal calls it and keeps only the walk of its own sources.
+Sections 4.1 to 4.5 are built and detailed: the IMAP Rinnsal (4.1), the folder Rinnsal (4.2), the paperless-ngx Rinnsal (4.3), the Docling conversion process (4.4) and pictures (4.5). The Docling client, the page counter, the archive opener, the fetch long-poll, content hashing and the comparison with the pond list are one shared library. Each Rinnsal calls it and keeps only the walk of its own sources.
 
 ### 4.1 IMAP
 
@@ -137,7 +137,7 @@ Section 4.1 is the first cut and is detailed, and so are the Docling conversion 
 - The version of an attachment item is the SHA-256 of its decoded bytes, and its `content_hash` is that same value. The message's `content_hash` is the SHA-256 of the raw message. When the stored item has no `content_hash`, the Rinnsal patches it the next time the body is read. A flag change does not read the body. The same version stays in place, and Docling and OCR are not called again for it. Changed bytes are delivered again under the same id. A part that has no item yet is tried again the next time the message body is read, including a child of a forwarded message or archive file whose own bytes are unchanged. The message version above changes with the folder, so that read happens when the message is new to the pond or its folder has changed. A flag change patches `fields.flags` and does not fetch the body. The Rinnsal compares the mailbox flags with `fields.flags` on the pond list and sends the patch only when they differ, ignoring order. A later sync that sees the same folder and the same flags does not fetch the body. A restart uses that same comparison.
 - The pond list used for reconcile carries every stored attribute except `text` and `format` (3.4). The Rinnsal recomputes the attachment ids from the mailbox. Message items are reconciled against the mailbox; attachment items are reconciled against the attachments of their parent. An attachment that disappeared is deleted. A different version is a full delivery, so a folder change still fetches the body. A folder change that leaves the part bytes the same updates the message and leaves its attachment items in place. A flag change patches `fields.flags` and leaves the message and its attachment items in place. Removing a message removes its descendants (3.3).
 - The original of an attachment item is that part's decoded bytes and that part's media type. The original of the message is the raw message, `message/rfc822`. The fetch rules in 3.5 apply, including the 50 MB pass-through. A part larger than 50 MB stays in the list and is not sent to Docling or OCR.
-- Once the Docling conversion process and the OCR process are in place (4.4, 4.5), a listed part becomes an attachment item as follows. The 15-word rule is the only relevance rule; a more sophisticated classifier is future work. There is no deduplication across messages.
+- With the Docling conversion process and the OCR process (4.4, 4.5), a listed part becomes an attachment item as follows. The 15-word rule is the only relevance rule; a more sophisticated classifier is future work. There is no deduplication across messages.
   - `text/plain`, `text/markdown` and `text/html` keep that type. Any other `text/*` part is delivered as `text/plain` with the decoded text. A text part with no characters stays in the list.
   - `application/pdf` and an office document type (Word, Excel, PowerPoint, OpenDocument, RTF) are sent to Docling. The item is delivered only when Docling returns a document, as `application/vnd.docling.document+json`. A part Docling does not turn into a document stays in the list. The Rinnsal does not keep a further allow-list of office versions.
   - A picture, attached or embedded (`image/*`), is delivered only when OCR recognises at least 15 words. Its text is that reading, as `text/plain`.
@@ -235,7 +235,7 @@ Answer: a list of hits, best first. A search returns one hit per item, with up t
 - All six filters narrow candidates before ranking. `sources`, `kinds`, `author` and `container` use equality or `IN`; `after` is inclusive and `before` exclusive, both ISO-8601 UTC dates. `kinds` is the source kind, so `mail` includes a mailbox's messages, forwarded messages, archive files and other attachment items.
 - Hausteich uses RAGite's grouped document-level search surface for the one-hit-per-item answer.
 - A search needs no language model.
-- In the first cut an application needs no token for reading: search, get item, get original and the copies read are open on the home network. Writes require source tokens.
+- In the first cut an application needs no token for reading: search, get item, get original, the item list and the copies read are open on the home network. A read that carries a bearer token must carry the token of the source it reads: Hausteich answers `401` for a token it does not know and `403` for another source's token. Writes require source tokens.
 
 ### 6.2 Fetch an item
 
@@ -292,7 +292,7 @@ The read is open on the home network. The answer lists every item whose `content
 
 ## 9. Done when
 
-The first cut is reached with the Rinnsal for IMAP alone, with message bodies. The folder and paperless-ngx Rinnsale follow on this interface. They add `content_hash` and the copies read (6.5). Attachments are part of the IMAP Rinnsal design (4.1), but their delivery waits for the Docling conversion and OCR processes and is not part of the first-cut acceptance. For the first cut:
+The first cut was reached with the Rinnsal for IMAP alone, with message bodies. The folder and paperless-ngx Rinnsale are built on this interface. They add `content_hash` and the copies read (6.5). Attachments are delivered by the IMAP Rinnsal (4.1); their delivery was not part of the first-cut acceptance. For the first cut:
 
 - Everything from the mailbox is in the pond, and a second run delivers only what changed.
 - An item deleted or moved in the mailbox is gone or moved in the pond after the next run.
@@ -304,7 +304,7 @@ The first cut is reached with the Rinnsal for IMAP alone, with message bodies. T
 - A new Rinnsal registers, appears as pending in the admin UI, is approved, receives its tokens and can deliver items. A denied Rinnsal exits. A revoked Rinnsal's sources and items are gone and its tokens stop working.
 - The dashboard shows online and offline Rinnsale, item counts, last changes and search traffic.
 
-For each later Rinnsal, the same points apply in the order of section 4. Once the Docling conversion process and OCR process are in place:
+For each later Rinnsal, the same points apply in the order of section 4. With the Docling conversion process and the OCR process in place:
 
 - A PDF or office file in a listed folder is found by its content, and no picture data is in the pond. A folder image file is not an item.
 - A picture with at least 15 words of recognised text, in a mail, is found by words that are on it, and the picture comes back as the original.
