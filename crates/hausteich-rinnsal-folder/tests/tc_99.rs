@@ -249,7 +249,10 @@ async fn tc_99_a_pdf_is_found_by_its_content_and_the_picture_is_not_an_item() {
     // (`docling.rs`, `strip_picture_data`) before this trait sees them, and a
     // stand-in's answer reaches the pond whole; so this pins what a test can
     // prove at the seam: no picture is ever offered as a document, and a
-    // picture file is offered to no process at all.
+    // picture file is offered to no process at all. The stripping itself is
+    // pinned by the unit tests `picture_data_is_stripped_wherever_it_sits` and
+    // `stripping_keeps_keys_that_only_contain_image_or_page_image` in
+    // `docling.rs`.
     let offered = docling.offers();
     assert_eq!(offered.len(), 1, "one part is offered");
     assert_eq!(offered[0].kind, ConversionKind::Document);
