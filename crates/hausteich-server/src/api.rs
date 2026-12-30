@@ -216,7 +216,11 @@ pub(super) async fn patch_item(
 pub(super) async fn get_item(
     State(state): State<AppState>,
     Path((source_id, item_id)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
+    if let Err(response) = verify_read_token(&state, &source_id, &headers).await {
+        return response;
+    }
     let storage = state.storage.clone();
     match run_storage(move || storage.get_item(&source_id, &item_id)).await {
         Ok(item) => (StatusCode::OK, Json(item_json(&item, true))).into_response(),
@@ -227,7 +231,11 @@ pub(super) async fn get_item(
 pub(super) async fn get_copies(
     State(state): State<AppState>,
     Path((source_id, item_id)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
+    if let Err(response) = verify_read_token(&state, &source_id, &headers).await {
+        return response;
+    }
     let storage = state.storage.clone();
     match run_storage(move || storage.item_copies(&source_id, &item_id)).await {
         Ok(copies) => {
@@ -475,7 +483,13 @@ fn original_gone() -> Response {
 pub(super) async fn get_original(
     State(state): State<AppState>,
     Path((source_id, item_id)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
+    // A refused token is answered before the Rinnsal is asked, so it costs no
+    // fetch and cannot be mistaken for the usual `503` (REQ-67).
+    if let Err(response) = verify_read_token(&state, &source_id, &headers).await {
+        return response;
+    }
     let storage = state.storage.clone();
     let read_source = source_id.clone();
     let item = match run_storage(move || storage.get_item(&read_source, &item_id)).await {
@@ -544,11 +558,8 @@ pub(super) async fn list_items(
     // A read with no token is open on the home network (REQ-67). A token that
     // is sent must be this source's own: an unknown one is `401` and another
     // source's is `403`, as on the neighbouring source routes.
-    let token = bearer_token(&headers).map(str::to_string);
-    if token.is_some() {
-        if let Err(response) = authorize_source_or_record(&state, &source_id, token).await {
-            return response;
-        }
+    if let Err(response) = verify_read_token(&state, &source_id, &headers).await {
+        return response;
     }
     let limit = match query.limit.as_deref() {
         None => DEFAULT_ITEM_LIST_LIMIT,
@@ -629,6 +640,7 @@ impl OneOrMany {
 
 pub(super) async fn search(
     State(state): State<AppState>,
+    headers: HeaderMap,
     payload: Result<Json<SearchBody>, JsonRejection>,
 ) -> Response {
     let Json(body) = match payload {
@@ -642,6 +654,26 @@ pub(super) async fn search(
         }
     };
     let filters = body.filters.unwrap_or_default();
+    if let Some(token) = bearer_token(&headers) {
+        // Search names no source in its path, so a presented token is
+        // attributed through `filters.sources` (REQ-67, TC-67): the token is
+        // looked up to the source that owns it, one Hausteich does not know is
+        // `401` in every shape, and the token must be one of the requested
+        // sources' own (`403` otherwise). With exactly one source in the
+        // filter that is simply "this source's token". No filter, or an empty
+        // list, requests every source, so any source's token is accepted; that
+        // is what keeps an unfiltered search open to a Rinnsal, and it hides
+        // nothing the filter would have hidden, because hits stay attributed
+        // by their own source (REQ-65).
+        let requested: Vec<String> = match &filters.sources {
+            None => Vec::new(),
+            Some(OneOrMany::One(source)) => vec![source.clone()],
+            Some(OneOrMany::Many(sources)) => sources.clone(),
+        };
+        if let Err(response) = authorize_search_token(&state, &requested, token.to_string()).await {
+            return response;
+        }
+    }
     let request = SearchRequest {
         query: body.query,
         filters: SearchFilters {
@@ -672,6 +704,55 @@ pub(super) async fn search(
 async fn record_failed_auth(state: &AppState) {
     let storage = state.storage.clone();
     let _ = tokio::task::spawn_blocking(move || storage.record_failed_auth()).await;
+}
+
+/// The token rule every read named in REQ-67 follows: no token is open on the
+/// home network, and a token that is sent must be `source_id`'s own, with the
+/// same `401`/`403` answers as the writes (TC-67).
+async fn verify_read_token(
+    state: &AppState,
+    source_id: &str,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    let token = bearer_token(headers).map(str::to_string);
+    if token.is_some() {
+        authorize_source_or_record(state, source_id, token).await?;
+    }
+    Ok(())
+}
+
+/// The token rule for search, which names no source in its path. A token is
+/// first attributed to the source that owns it: one Hausteich does not know is
+/// `401` whatever the filter says. With one requested source the token must be
+/// that source's own (`403` otherwise); with several, it must be one of them.
+/// With no filter, or an empty list, every source is requested, so any source's
+/// token passes (REQ-67, TC-67).
+async fn authorize_search_token(
+    state: &AppState,
+    requested: &[String],
+    token: String,
+) -> Result<(), Response> {
+    let storage = state.storage.clone();
+    let owner = match tokio::task::spawn_blocking(move || storage.source_of_token(&token)).await {
+        Ok(Ok(owner)) => owner,
+        Ok(Err(err)) => return Err(storage_error_response(err)),
+        Err(err) => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("storage task failed: {err}")})),
+            )
+                .into_response());
+        }
+    };
+    let Some(owner) = owner else {
+        record_failed_auth(state).await;
+        return Err(storage_error_response(StorageError::Unauthorized));
+    };
+    if !requested.is_empty() && !requested.contains(&owner) {
+        record_failed_auth(state).await;
+        return Err(storage_error_response(StorageError::Forbidden));
+    }
+    Ok(())
 }
 
 async fn authorize_source_or_record(

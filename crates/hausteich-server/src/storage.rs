@@ -702,6 +702,22 @@ impl Storage {
         })
     }
 
+    /// The source that owns `token`, if any.
+    ///
+    /// Search names no source in its path, so its token check needs the owner
+    /// rather than a pass/fail against one source (REQ-67).
+    pub fn source_of_token(&self, token: &str) -> Result<Option<String>, StorageError> {
+        self.with_read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id FROM sources WHERE token = ?1",
+                    params![token],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+    }
+
     /// Marks a source online and records the current time as last seen.
     pub fn mark_source_online(&self, source_id: &str) -> Result<(), StorageError> {
         self.with_write(|conn| {

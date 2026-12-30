@@ -2750,3 +2750,320 @@ async fn tc_120_content_hash_is_returned_listed_patched_and_leaves_chunks_alone(
     assert_eq!(listed[0]["content_hash"], hash);
     assert_eq!(listed[1]["content_hash"], hash);
 }
+
+/// One `GET` with an optional bearer token (TC-67).
+async fn read_with_token(ts: &TestPond, path: &str, token: Option<&str>) -> ClientResponse {
+    ts.client
+        .get_with_token(path, token)
+        .await
+        .unwrap_or_else(|err| panic!("GET {path} with a token fails to complete: {err}"))
+}
+
+/// Answers to one read that carries no token, the source's own token, a token
+/// Hausteich never issued and another source's token (TC-67).
+async fn assert_read_token_answers(
+    anonymous: ClientResponse,
+    own: ClientResponse,
+    unknown: ClientResponse,
+    foreign: ClientResponse,
+    secrets: &[&str],
+    read: &str,
+) {
+    assert_eq!(
+        anonymous.status,
+        200,
+        "{read} with no token is open on the home network: {}",
+        anonymous.text()
+    );
+    assert_eq!(
+        own.status,
+        200,
+        "{read} with the source's own token: {}",
+        own.text()
+    );
+    assert_eq!(
+        unknown.status,
+        401,
+        "{read} with an unknown token is refused: {}",
+        unknown.text()
+    );
+    assert_eq!(
+        foreign.status,
+        403,
+        "{read} with another source's token is refused: {}",
+        foreign.text()
+    );
+    for refused in [&unknown, &foreign] {
+        let text = refused.text();
+        for secret in secrets {
+            assert!(
+                !text.contains(secret),
+                "{read} refusal echoes no token: {text}"
+            );
+        }
+    }
+}
+
+// TC-67: get item is open without a token, and a token it carries must be the
+// read source's own: an unknown token is `401`, another source's token `403`,
+// the same answers the item list gives (REQ-67).
+#[tokio::test]
+async fn tc_67_get_item_verifies_a_presented_token() {
+    let ts = TestPond::start().await;
+    let source = approve_source(&ts, "INBOX", "mail").await;
+    let other_source = approve_source(&ts, "Archive", "document").await;
+    let body = json!({
+        "version": "v1",
+        "format": "text/plain",
+        "text": "tokenreadword body"
+    });
+    assert_eq!(put_item(&ts, &source, "msg-1", &body).await.status, 201);
+
+    let path = format!("/v1/sources/{}/items/msg-1", source.id);
+    let anonymous = read_with_token(&ts, &path, None).await;
+    let own = read_with_token(&ts, &path, Some(&source.token)).await;
+    let unknown = read_with_token(&ts, &path, Some("synthetic-token-never-issued")).await;
+    let foreign = read_with_token(&ts, &path, Some(&other_source.token)).await;
+    assert_read_token_answers(
+        anonymous,
+        own,
+        unknown,
+        foreign,
+        &[&source.token, &other_source.token],
+        "get item",
+    )
+    .await;
+}
+
+// TC-67: the copies read is open without a token, and a token it carries must
+// be the read source's own: an unknown token is `401`, another source's token
+// `403`. The copies themselves may belong to other sources (REQ-122); the
+// token is checked against the source in the path, as on the item list.
+#[tokio::test]
+async fn tc_67_copies_read_verifies_a_presented_token() {
+    let ts = TestPond::start().await;
+    let source = approve_source(&ts, "INBOX", "mail").await;
+    let other_source = approve_source(&ts, "Archive", "document").await;
+    let body = json!({
+        "version": "v1",
+        "format": "text/plain",
+        "text": "tokencopiesword body",
+        "content_hash": "sha256:tc67copiessecret"
+    });
+    assert_eq!(put_item(&ts, &source, "msg-1", &body).await.status, 201);
+
+    let path = format!("/v1/sources/{}/items/msg-1/copies", source.id);
+    let anonymous = read_with_token(&ts, &path, None).await;
+    let own = read_with_token(&ts, &path, Some(&source.token)).await;
+    let unknown = read_with_token(&ts, &path, Some("synthetic-token-never-issued")).await;
+    let foreign = read_with_token(&ts, &path, Some(&other_source.token)).await;
+    assert_read_token_answers(
+        anonymous,
+        own,
+        unknown,
+        foreign,
+        &[&source.token, &other_source.token],
+        "the copies read",
+    )
+    .await;
+}
+
+// TC-67: get original is open without a token, and a token it carries must be
+// the read source's own: an unknown token is `401`, another source's token
+// `403`. The token is refused before the Rinnsal is asked, so an offline pond
+// answers `401`/`403` here and not its usual `503`.
+#[tokio::test]
+async fn tc_67_get_original_verifies_a_presented_token() {
+    let ts = TestPond::start().await;
+    let source = approve_source(&ts, "INBOX", "mail").await;
+    let other_source = approve_source(&ts, "Archive", "document").await;
+    let body = json!({
+        "version": "v1",
+        "format": "text/plain",
+        "text": "tokenoriginalword body",
+        "locator": "imap:message-id:tc67@example.test"
+    });
+    assert_eq!(put_item(&ts, &source, "msg-1", &body).await.status, 201);
+
+    let path = format!("/v1/sources/{}/items/msg-1/original", source.id);
+    let anonymous = read_with_token(&ts, &path, None).await;
+    let own = read_with_token(&ts, &path, Some(&source.token)).await;
+    let unknown = read_with_token(&ts, &path, Some("synthetic-token-never-issued")).await;
+    let foreign = read_with_token(&ts, &path, Some(&other_source.token)).await;
+    // No Rinnsal is online in this test, so the two accepted reads answer
+    // `503` with `Retry-After` instead of the original; the point is that a
+    // token is not what stands between the caller and that answer.
+    for accepted in [&anonymous, &own] {
+        assert_eq!(
+            accepted.status,
+            503,
+            "an accepted read reaches the Rinnsal path (offline here): {}",
+            accepted.text()
+        );
+        assert_eq!(accepted.retry_after, Some(30));
+    }
+    assert_eq!(
+        unknown.status,
+        401,
+        "get original with an unknown token is refused: {}",
+        unknown.text()
+    );
+    assert_eq!(
+        foreign.status,
+        403,
+        "get original with another source's token is refused: {}",
+        foreign.text()
+    );
+    for refused in [&unknown, &foreign] {
+        let text = refused.text();
+        assert!(
+            !text.contains(&source.token) && !text.contains(&other_source.token),
+            "a refusal echoes no token: {text}"
+        );
+    }
+}
+
+/// One search answer with an optional bearer token (TC-67).
+async fn search_with_token(ts: &TestPond, token: Option<&str>, body: &Value) -> ClientResponse {
+    let bytes = serde_json::to_vec(body).expect("JSON body serializes");
+    ts.client
+        .send(
+            "POST",
+            "/v1/search",
+            token,
+            Some("application/json"),
+            Some(&bytes),
+        )
+        .await
+        .expect("search request completes")
+}
+
+fn hit_sources(response: &ClientResponse) -> Vec<String> {
+    assert_eq!(response.status, 200, "body: {}", response.text());
+    let body: Value = response.json().expect("search JSON");
+    body["hits"]
+        .as_array()
+        .expect("hits array")
+        .iter()
+        .map(|hit| hit["source"].as_str().expect("hit source").to_string())
+        .collect()
+}
+
+// TC-67: search has no source in its path, so a token it carries is attributed
+// through `filters.sources`: the token is looked up to the source that owns
+// it. One Hausteich does not know is `401` whatever the filter says; another
+// source's token is `403` against a filter of one source, `403` against a
+// wider filter that does not name its owner, and the open answer against a
+// wider filter that does. With no filter every source is requested. The cited
+// sources are ordered so "the first one" is never the rule.
+#[tokio::test]
+async fn tc_67_search_verifies_a_presented_token() {
+    let ts = TestPond::start().await;
+    let source = approve_source(&ts, "INBOX", "mail").await;
+    let other_source = approve_source(&ts, "Archive", "document").await;
+    let third_source = approve_source(&ts, "Scans", "document").await;
+    for (owner, id) in [
+        (&source, "m1"),
+        (&other_source, "d1"),
+        (&third_source, "s1"),
+    ] {
+        let body = json!({
+            "version": "v1",
+            "format": "text/plain",
+            "text": "tokensearchword body"
+        });
+        assert_eq!(put_item(&ts, owner, id, &body).await.status, 201);
+    }
+    let secrets = [
+        source.token.as_str(),
+        other_source.token.as_str(),
+        third_source.token.as_str(),
+    ];
+
+    // No token: open, and the unfiltered search sees every source.
+    let anonymous = search_with_token(&ts, None, &json!({"query": "tokensearchword"})).await;
+    let mut seen = hit_sources(&anonymous);
+    seen.sort();
+    let mut expected = vec![
+        source.id.clone(),
+        other_source.id.clone(),
+        third_source.id.clone(),
+    ];
+    expected.sort();
+    assert_eq!(seen, expected);
+
+    // The source's own token with its own source in the filter.
+    let one_source = json!({
+        "query": "tokensearchword",
+        "filters": {"sources": [source.id]}
+    });
+    let own = search_with_token(&ts, Some(&source.token), &one_source).await;
+    assert_eq!(hit_sources(&own), vec![source.id.clone()]);
+
+    // A token Hausteich does not know is refused, with and without a filter.
+    let unknown = search_with_token(
+        &ts,
+        Some("synthetic-token-never-issued"),
+        &json!({"query": "tokensearchword"}),
+    )
+    .await;
+    assert_eq!(
+        unknown.status,
+        401,
+        "search with an unknown token is refused: {}",
+        unknown.text()
+    );
+    let unknown_filtered =
+        search_with_token(&ts, Some("synthetic-token-never-issued"), &one_source).await;
+    assert_eq!(
+        unknown_filtered.status,
+        401,
+        "search with an unknown token and a one-source filter is refused: {}",
+        unknown_filtered.text()
+    );
+
+    // Another source's token: 403 against a filter of exactly one source.
+    let foreign = search_with_token(&ts, Some(&other_source.token), &one_source).await;
+    assert_eq!(
+        foreign.status,
+        403,
+        "another source's token with a one-source filter is refused: {}",
+        foreign.text()
+    );
+
+    // The same token with a wider filter: the open answer, because one of the
+    // requested sources owns it. Hits stay attributed by their own source.
+    let wider = json!({
+        "query": "tokensearchword",
+        "filters": {"sources": [source.id, other_source.id]}
+    });
+    let wider_hits = search_with_token(&ts, Some(&other_source.token), &wider).await;
+    let mut wider_seen = hit_sources(&wider_hits);
+    wider_seen.sort();
+    let mut wider_expected = vec![source.id.clone(), other_source.id.clone()];
+    wider_expected.sort();
+    assert_eq!(wider_seen, wider_expected);
+
+    // Another source's token naming sources that do not own it: 403.
+    let not_owning = json!({
+        "query": "tokensearchword",
+        "filters": {"sources": [source.id, third_source.id]}
+    });
+    let not_owning = search_with_token(&ts, Some(&other_source.token), &not_owning).await;
+    assert_eq!(
+        not_owning.status,
+        403,
+        "another source's token naming sources that do not own it is refused: {}",
+        not_owning.text()
+    );
+
+    for refused in [&unknown, &unknown_filtered, &foreign, &not_owning] {
+        let text = refused.text();
+        for secret in secrets {
+            assert!(
+                !text.contains(secret),
+                "a search refusal echoes no token: {text}"
+            );
+        }
+    }
+}
