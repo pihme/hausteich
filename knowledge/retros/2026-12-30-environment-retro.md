@@ -1,37 +1,31 @@
 ---
 type: Retro
 title: Retro of the retro: what the environment cost the folder and paperless run
-description: "Five environment candidates measured from 30 sessions: no pre-commit guardrail, no cheap test mode in the pointer set, no REQ index, hand-built subagent briefs, and no verifiable green. Each with its number."
-tags: [retro, process, environment, subagents, guardrail]
-generated: { by: agent/mcp, at: "2026-12-30T00:40:00Z" }
-status: draft
+description: "Five environment observations from 30 sessions and the owner's decisions on them: no pre-commit fmt hook, the test loop in the agent prompt, a REQ index adopted, dispatch briefs and report standards owned by the driving agent."
+tags: [retro, process, environment, subagents, decisions]
+generated: { by: agent/mcp, at: "2026-12-30T00:50:00Z" }
+status: stable
 ---
 
-Recorded 2026-12-30 from the session in [history/2026-12-29-folder-and-paperless-implementation](../history/2026-12-29-folder-and-paperless-implementation.md), by reading `/root/.local/share/opencode/opencode.db` read-only and the repo's own `ci.yml` and `AGENTS.md`. Candidates only; none is adopted.
+Recorded 2026-12-30 from the session in [history/2026-12-29-folder-and-paperless-implementation](../history/2026-12-29-folder-and-paperless-implementation.md), by reading `/root/.local/share/opencode/opencode.db` read-only and the repo's own `ci.yml` and `AGENTS.md`. The numbers are for the 30 sessions of that day: 2,900 shell commands, 60 `cargo fmt` runs, 66 `cargo clippy` runs, 378 single-test runs, 457 package runs, 43 workspace runs, 323 no-op commands, the two specs opened by tool 172 times.
 
-The numbers are for the 30 sessions of that day: 2,900 shell commands, 60 `cargo fmt` runs, 66 `cargo clippy` runs, 378 single-test runs, 457 package runs, 43 workspace runs, 323 no-op commands, 24 of 30 sessions running `cargo fetch --locked`.
+The owner read the five candidates and decided each. The decisions are recorded here because they bind the next run; they are not open for a reviewer to reopen.
 
-## Candidates, by severity
+## Decisions
 
-1. **A pre-commit guardrail for fmt, because the cheap check was run by hand 60 times.** The repo has no `.git/hooks` hook and no `core.hooksPath`, so `cargo fmt` ran in a 15–25 GB worktree 60 times and two pushes still failed the format check, one of them amended onto a merge and producing a duplicate merge commit. CI's "Format check" step exists and catches it only after a push. Cheap fix: a pre-commit hook running `cargo fmt --all -- --check` on staged `.rs` files; fmt needs no model download.
+1. **No pre-commit format hook. Rejected.** Formatting does not belong to each commit. It is done once before a push and after a merge. The 60 manual runs are the agent's cost, not a reason for a guardrail; the run's shape is to format once at the merge, which is what the merger brief already says.
+2. **The cheap test loop belongs in the subagent prompt, not in `AGENTS.md`.** The driving agent writes each implementer's and merger's brief, and that is where `cargo check -p <crate>`, `cargo test -p <crate> --test <file>`, one workspace suite per merge wave and the `target/` cleanup belong. `AGENTS.md` keeps only the rule that must hold whoever the agent is: `cargo test --workspace` before `main`.
+3. **A requirement index is adopted.** [SPEC-INDEX.md](../../SPEC-INDEX.md) at the repo root maps section to requirement range and names the two one-command reads, so a ticket that cites a REQ does not need the whole file. The owner asked for it; it is the only candidate that became a repo file.
+4. **Dispatch briefs stay the driving agent's job.** They are written per call by the agent that runs the session, not turned into a skill or a repo document. A wrong brief is the driving agent's mistake to correct, and two of them were corrected in this session only after a round had been wasted.
+5. **Report standards are the driving agent's job too.** What a subagent reports and how is set in its prompt, for each call: commits on the branch rather than modified files, the command and its real exit code, the test names a suite ran, what was dropped and why, and the head SHA. It is not a repo file.
 
-2. **The iterate command is not in the pointer set.** `AGENTS.md:17` names `cargo test --workspace` for landing and `-p hausteich-acceptance` for the assembled suite, and nothing names the cheap loop. The cost: 378 single-test and 457 package runs, 95 workspace runs. Navigation pointer, one line beside the Tests bullet: `cargo check -p <crate>` to compile, `cargo test -p <crate> --test <file>` to iterate, one workspace suite per merge wave. The disk cost is in [A workspace build costs 15-25 GB](../convention/workspace-build-disk-cost.md).
+## What the owner's decisions imply for the next run
 
-3. **No REQ index, so the specs were read whole and often.** `SPEC-formal.md` (398 lines) and `TESTSPEC.md` (529) were opened by tool 172 times across the sessions; a ticket names a REQ and the agent has to find it. Fix: a five-line index at the top of `SPEC-formal.md` (topic → REQ range: 41–49 folders, 50–58 Docling and pictures, 120–127 hash, copies and folder rules) and one `AGENTS.md` line naming the index as the entry point for a ticket that cites a REQ.
-
-4. **Subagent dispatch briefs were built by hand, and two were wrong in the shape the repo cares about.** Nine brief files; the #91 brief left the long-poll in the IMAP crate while the ticket said otherwise (three rounds), and a rebuilt worktree checked out at an older commit, moving `feat/95-folder-archive` off its accepted fix. What to build belongs to the ticket; how this repo builds (worktree from the integration tip, merge the tip back before reporting, commit as you go, one package test, no mutation probes) belongs in one skill so it has one source of truth.
-
-5. **A green suite is believed less than a red one, so a report has no artifact.** One merger's verdict rested on a summary over 29 binaries without names; one implementer's green suite held a test that passed with the feature removed. A `scripts/verify.sh <package>` writing `verification.json` (command, exit code, totals per binary, head SHA) would make "green" a file; it is last because it costs build time.
-
-## Judgement calls, for review, not for a linter
-
-- A test that passes with the feature removed is not proof.
-- A report names a command whose exit code can be found in the tree or the log.
-- A refactor is green only when the workspace suite says so: a shared module's own binaries do not cover the error handling that stayed behind. #91 passed fmt, clippy and three fetch binaries, then failed the workspace suite on `tc_09`.
-
-None of these is mechanical; the review is the right owner. `AGENTS.md` (77 lines) and `docs/agents/team.md` (191) are not too large and caused no missed finding.
+- The driving agent reads the ticket before writing a brief and names the file each step touches; the two wasted rounds were a brief that contradicted its ticket and a rebuild that left a branch on an older commit.
+- The driving agent checks an agent's claims against the branch and the log before relaying them; a green suite from a report is not a green suite.
+- The driving agent writes the report shape into every brief, and the review brief carries the judgement calls no linter settles: a test that passes with the feature removed is not proof, and a refactor is green only when the workspace suite says so.
 
 # Related Concepts
-- [Folder and paperless Rinnsale for tickets #91 to #97](../history/2026-12-29-folder-and-paperless-implementation.md): The session these numbers come from.
+- [Folder and paperless Rinnsale for tickets #91 to #97](../history/2026-12-29-folder-and-paperless-implementation.md): The session these numbers and decisions come from.
 - [Retro of the folder and paperless implementation](2026-12-29-folder-and-paperless-implementation.md): The same session's process candidates, from the agent's side.
-- [A workspace build costs 15-25 GB](../convention/workspace-build-disk-cost.md): The cost candidates 1 and 2 spend.
+- [A workspace build costs 15-25 GB](../convention/workspace-build-disk-cost.md): Why the test loop and the target cleanup matter.
