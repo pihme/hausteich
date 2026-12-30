@@ -2,10 +2,11 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use common::{MockImapServer, MockMailbox, MockMessage, TestHausteich};
+use hausteich_mock_imap::{MockImapServer, MockMailbox, MockMessage};
 use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
 use hausteich_rinnsal_imap::rinnsal::Rinnsal;
 use hausteich_rinnsal_imap::state::{RinnsalState, StoredSource};
+use hausteich_test_pond::TestPond;
 use serde_json::{json, Value};
 
 fn raw_message(subject: &str, message_id: &str, body: &str) -> Vec<u8> {
@@ -35,7 +36,7 @@ fn mailbox(name: &str, port: u16, folders: &[&str]) -> MailboxConfig {
 }
 
 fn config(
-    ts: &TestHausteich,
+    ts: &TestPond,
     state_file: std::path::PathBuf,
     mailboxes: Vec<MailboxConfig>,
 ) -> RinnsalConfig {
@@ -51,7 +52,7 @@ fn config(
     }
 }
 
-async fn approved_source(ts: &TestHausteich, mailbox_name: &str) -> StoredSource {
+async fn approved_source(ts: &TestPond, mailbox_name: &str) -> StoredSource {
     let registration = ts
         .client
         .register(
@@ -63,12 +64,8 @@ async fn approved_source(ts: &TestHausteich, mailbox_name: &str) -> StoredSource
         )
         .await
         .expect("register");
-    ts.decide_registration(
-        &registration.registration_id,
-        "approve",
-        &[(mailbox_name, "mail")],
-    )
-    .await;
+    ts.decide(&registration.registration_id, "approve", &[mailbox_name])
+        .await;
     let sources = match ts
         .client
         .poll_registration(&registration.registration_id, &registration.secret)
@@ -95,7 +92,7 @@ fn state_for(source: StoredSource) -> RinnsalState {
     }
 }
 
-async fn item_detail(ts: &TestHausteich, source_id: &str, id: &str) -> Value {
+async fn item_detail(ts: &TestPond, source_id: &str, id: &str) -> Value {
     ts.client
         .get(&format!("/v1/sources/{source_id}/items/{id}"))
         .await
@@ -104,7 +101,7 @@ async fn item_detail(ts: &TestHausteich, source_id: &str, id: &str) -> Value {
         .expect("item JSON")
 }
 
-async fn item_id_for_locator(ts: &TestHausteich, source_id: &str, locator: &str) -> String {
+async fn item_id_for_locator(ts: &TestPond, source_id: &str, locator: &str) -> String {
     let list: Value = ts
         .client
         .get(&format!("/v1/sources/{source_id}/items"))
@@ -127,7 +124,7 @@ async fn item_id_for_locator(ts: &TestHausteich, source_id: &str, locator: &str)
 // thing that made the old full re-scan re-download the whole mailbox.
 #[tokio::test]
 async fn no_change_sync_fetches_no_bodies_or_headers() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let raw = raw_message("Stable", "stable@example.test", "stable body");
     let mut mail = BTreeMap::new();
     mail.insert(
@@ -139,7 +136,7 @@ async fn no_change_sync_fetches_no_bodies_or_headers() {
     let state = state_for(source.clone());
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     ))
     .expect("rinnsal");
@@ -181,7 +178,7 @@ async fn no_change_sync_fetches_no_bodies_or_headers() {
 // delete+add, and without re-fetching the bodies of the messages that stayed.
 #[tokio::test]
 async fn move_is_detected_incrementally_as_an_in_place_put() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let stayer = raw_message("Stayer", "stayer@example.test", "stayer body");
     let mover = raw_message("Mover", "mover@example.test", "mover body");
     let mut mail = BTreeMap::new();
@@ -198,7 +195,7 @@ async fn move_is_detected_incrementally_as_an_in_place_put() {
     let state = state_for(source.clone());
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX", "Archive"])],
     ))
     .expect("rinnsal");
@@ -260,7 +257,7 @@ async fn move_is_detected_incrementally_as_an_in_place_put() {
 // re-fetching any message body.
 #[tokio::test]
 async fn delete_is_detected_incrementally_without_a_body_rescan() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let keep = raw_message("Keep", "keep@example.test", "keep body");
     let gone = raw_message("Gone", "gone@example.test", "gone body");
     let mut mail = BTreeMap::new();
@@ -276,7 +273,7 @@ async fn delete_is_detected_incrementally_without_a_body_rescan() {
     let state = state_for(source.clone());
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     ))
     .expect("rinnsal");
@@ -314,31 +311,6 @@ async fn delete_is_detected_incrementally_without_a_body_rescan() {
     );
 }
 
-fn source_online(ts: &TestHausteich, source_id: &str) -> bool {
-    let conn =
-        rusqlite::Connection::open(ts.dir.path().join("hausteich.sqlite3")).expect("open database");
-    let online: i64 = conn
-        .query_row(
-            "SELECT online FROM sources WHERE id = ?1",
-            [source_id],
-            |row| row.get(0),
-        )
-        .expect("source status row");
-    online != 0
-}
-
-async fn wait_until_online(ts: &TestHausteich, source_id: &str) {
-    let timeout = std::time::Duration::from_secs(2);
-    let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
-        if source_online(ts, source_id) {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!("source did not come online within {timeout:?}");
-}
-
 // A UIDVALIDITY change between two syncs voids the folder's stored
 // uid -> item id index. The sync must treat every UID of that folder as new
 // and re-derive the item ids from headers. Here the server renumbers INBOX and
@@ -349,7 +321,7 @@ async fn wait_until_online(ts: &TestHausteich, source_id: &str) {
 // falling back to a Message-ID search.
 #[tokio::test]
 async fn uidvalidity_change_between_syncs_rebuilds_the_folder_subtree_from_headers() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let alpha = raw_message("Alpha", "alpha@example.test", "alpha body");
     let beta = raw_message("Beta", "beta@example.test", "beta body");
     let mut mail = BTreeMap::new();
@@ -365,7 +337,7 @@ async fn uidvalidity_change_between_syncs_rebuilds_the_folder_subtree_from_heade
     let state = state_for(source.clone());
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     ))
     .expect("rinnsal");
@@ -442,7 +414,8 @@ async fn uidvalidity_change_between_syncs_rebuilds_the_folder_subtree_from_heade
         let state = state.clone();
         async move { rinnsal.serve_fetches(&state).await }
     });
-    wait_until_online(&ts, &source.id).await;
+    ts.wait_for_online(&source.id, true, std::time::Duration::from_secs(2))
+        .await;
 
     for (item_id, uid, raw) in [(&alpha_id, 2, &alpha), (&beta_id, 1, &beta)] {
         imap.wait_idle().await;
@@ -492,7 +465,7 @@ async fn uidvalidity_change_between_syncs_rebuilds_the_folder_subtree_from_heade
 // the stored text and its chunks stay, and `tags` stays empty for mail.
 #[tokio::test]
 async fn tc_34_tc_104_flag_change_patches_fields_flags_without_body_fetch() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let raw = raw_message(
         "Read later",
         "flagpatch@example.test",
@@ -508,7 +481,7 @@ async fn tc_34_tc_104_flag_change_patches_fields_flags_without_body_fetch() {
     let state = state_for(source.clone());
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     ))
     .expect("rinnsal");
@@ -612,7 +585,7 @@ async fn tc_34_tc_104_flag_change_patches_fields_flags_without_body_fetch() {
 // would never get its empty list written.
 #[tokio::test]
 async fn tc_104_item_without_a_stored_flag_list_is_patched_with_an_empty_list() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let raw = raw_message("NoFlags", "noflags@example.test", "noflags stored body");
     let mut mail = BTreeMap::new();
     mail.insert(
@@ -651,7 +624,7 @@ async fn tc_104_item_without_a_stored_flag_list_is_patched_with_an_empty_list() 
 
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     ))
     .expect("rinnsal");
@@ -684,7 +657,7 @@ async fn tc_104_item_without_a_stored_flag_list_is_patched_with_an_empty_list() 
 // stays where it was and the stored flag order stays as delivered.
 #[tokio::test]
 async fn tc_104_tc_119_same_flag_set_in_any_order_writes_nothing() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let raw = raw_message("Order", "flagorder@example.test", "flagorder stored body");
     let mut mail = BTreeMap::new();
     mail.insert(
@@ -700,7 +673,7 @@ async fn tc_104_tc_119_same_flag_set_in_any_order_writes_nothing() {
     let state = state_for(source.clone());
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     ))
     .expect("rinnsal");
@@ -760,7 +733,7 @@ async fn tc_104_tc_119_same_flag_set_in_any_order_writes_nothing() {
 // and neither fetches a body.
 #[tokio::test]
 async fn tc_104_restart_compares_flags_with_the_item_list() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let raw = raw_message("Restart", "restart@example.test", "restart stored body");
     let mut mail = BTreeMap::new();
     mail.insert(
@@ -770,7 +743,7 @@ async fn tc_104_restart_compares_flags_with_the_item_list() {
     let imap = MockImapServer::start(mail).await;
     let source = approved_source(&ts, "Personal").await;
     let state = state_for(source.clone());
-    let state_file = ts.dir.path().join("state.json");
+    let state_file = ts.data_dir.join("state.json");
     let first_rinnsal = Rinnsal::new(config(
         &ts,
         state_file.clone(),
@@ -848,7 +821,7 @@ async fn tc_104_restart_compares_flags_with_the_item_list() {
 // compare equal and nothing is written.
 #[tokio::test]
 async fn tc_34_tc_35_item_stored_under_the_old_version_is_delivered_once() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let raw = raw_message("Legacy", "legacy@example.test", "legacy re-delivered body");
     let mut mail = BTreeMap::new();
     mail.insert(
@@ -892,7 +865,7 @@ async fn tc_34_tc_35_item_stored_under_the_old_version_is_delivered_once() {
 
     let config = config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     );
     let rinnsal = Rinnsal::new(config).expect("rinnsal");
@@ -921,7 +894,7 @@ async fn tc_34_tc_35_item_stored_under_the_old_version_is_delivered_once() {
 // flag change on a hashed item reads no body and leaves the hash alone.
 #[tokio::test]
 async fn tc_120_tc_104_missing_content_hash_is_patched_on_the_next_body_read() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let raw = raw_message(
         "Hash me",
         "contenthash@example.test",
@@ -973,7 +946,7 @@ async fn tc_120_tc_104_missing_content_hash_is_patched_on_the_next_body_read() {
     // hash with the flags; the stored version does not change.
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     ))
     .expect("rinnsal");

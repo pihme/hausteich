@@ -1,7 +1,5 @@
-mod common;
-
-use common::TestServer;
 use hausteich_client::ProposedSource;
+use hausteich_test_pond::TestPond;
 
 fn proposed(name: &str, kind: &str) -> ProposedSource {
     ProposedSource {
@@ -15,7 +13,7 @@ fn proposed(name: &str, kind: &str) -> ProposedSource {
 // dashboard is rendered with the error shown in place and a way back.
 #[tokio::test]
 async fn decision_error_renders_the_dashboard_with_context() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
 
     // Approving a registration that does not exist shows the error on the dashboard.
     let missing = ts

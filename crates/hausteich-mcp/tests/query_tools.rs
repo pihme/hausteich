@@ -1,7 +1,8 @@
 mod common;
 
-use common::{McpProcess, TestServer};
+use common::{approved_source, deliver_item, McpProcess};
 use hausteich_client::ItemPayload;
+use hausteich_test_pond::TestPond;
 use serde_json::{json, Value};
 
 fn custom_fields(value: Value) -> serde_json::Map<String, Value> {
@@ -13,10 +14,11 @@ fn custom_fields(value: Value) -> serde_json::Map<String, Value> {
 // item unchanged through the separate process.
 #[tokio::test]
 async fn tc_3_tc_72_tc_73_tc_74_search_and_get_item_map_query_interface_results() {
-    let ts = TestServer::start().await;
-    let source = ts.approve_source("Personal", "mail").await;
+    let ts = TestPond::start().await;
+    let source = approved_source(&ts, "Personal", "mail").await;
 
-    ts.deliver_item(
+    deliver_item(
+        &ts,
         &source,
         "parent-1",
         &ItemPayload {
@@ -34,7 +36,8 @@ async fn tc_3_tc_72_tc_73_tc_74_search_and_get_item_map_query_interface_results(
         "attachments": [{"name": "offer.pdf", "media_type": "application/pdf", "size": 42}],
         "nested": {"kept": true}
     }));
-    ts.deliver_item(
+    deliver_item(
+        &ts,
         &source,
         "msg-1",
         &ItemPayload {

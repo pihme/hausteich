@@ -1,13 +1,11 @@
 //! TC-122, REQ-122: `GET /v1/sources/{source}/items/{id}/copies` lists the
 //! items that carry the same original bytes, computed for the request.
 
-mod common;
-
-use common::TestServer;
-use hausteich_client::{ApprovedSource, ClientResponse, ProposedSource, RegistrationState};
+use hausteich_client::{ApprovedSource, ClientResponse, ProposedSource};
+use hausteich_test_pond::TestPond;
 use serde_json::{json, Value};
 
-async fn approve_source(ts: &TestServer, rinnsal: &str, name: &str, kind: &str) -> ApprovedSource {
+async fn approve_source(ts: &TestPond, rinnsal: &str, name: &str, kind: &str) -> ApprovedSource {
     let registration = ts
         .client
         .register(
@@ -19,32 +17,15 @@ async fn approve_source(ts: &TestServer, rinnsal: &str, name: &str, kind: &str) 
         )
         .await
         .expect("registration succeeds");
-    let response = ts
-        .client
-        .post_form(
-            &format!("/admin/registrations/{}", registration.registration_id),
-            &[
-                ("action", "approve"),
-                ("source_0_name", name),
-                ("source_0_kind", kind),
-            ],
-        )
+    ts.approve(&registration.registration_id, &registration.secret, &[name])
         .await
-        .expect("approval request completes");
-    assert_eq!(response.status, 303);
-    match ts
-        .client
-        .poll_registration(&registration.registration_id, &registration.secret)
-        .await
-        .expect("poll succeeds")
-    {
-        RegistrationState::Approved { sources } => sources.into_iter().next().unwrap(),
-        other => panic!("expected approved, got {other:?}"),
-    }
+        .into_iter()
+        .next()
+        .expect("one approved source")
 }
 
 async fn put_item(
-    ts: &TestServer,
+    ts: &TestPond,
     source: &ApprovedSource,
     id: &str,
     body: &Value,
@@ -63,7 +44,7 @@ async fn put_item(
         .expect("PUT request completes")
 }
 
-async fn copies(ts: &TestServer, source_id: &str, id: &str) -> ClientResponse {
+async fn copies(ts: &TestPond, source_id: &str, id: &str) -> ClientResponse {
     let path = format!(
         "/v1/sources/{source_id}/items/{}/copies",
         encode_segment(id)
@@ -107,7 +88,7 @@ fn entries(response: &ClientResponse) -> Vec<(String, String)> {
     entries
 }
 
-async fn get_item(ts: &TestServer, source_id: &str, id: &str) -> Value {
+async fn get_item(ts: &TestPond, source_id: &str, id: &str) -> Value {
     ts.client
         .get_item(source_id, id)
         .await
@@ -122,7 +103,7 @@ async fn get_item(ts: &TestServer, source_id: &str, id: &str) -> Value {
 // list is not stored on the items.
 #[tokio::test]
 async fn tc_122_copies_lists_items_with_the_same_content_hash_across_sources() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let mailbox = approve_source(&ts, "imap-1", "INBOX", "mail").await;
     let files = approve_source(&ts, "files-1", "Laptop", "file").await;
     let documents = approve_source(&ts, "paperless-1", "Paperless", "document").await;
@@ -347,7 +328,7 @@ async fn tc_122_copies_lists_items_with_the_same_content_hash_across_sources() {
 // TC-122: an unknown item is a `404`, and the read is open like the other reads.
 #[tokio::test]
 async fn tc_122_copies_of_an_unknown_item_is_not_found() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let mailbox = approve_source(&ts, "imap-1", "INBOX", "mail").await;
     let unknown_item = copies(&ts, &mailbox.id, "msg-missing").await;
     assert_eq!(unknown_item.status, 404, "body: {}", unknown_item.text());
@@ -357,5 +338,105 @@ async fn tc_122_copies_of_an_unknown_item_is_not_found() {
         404,
         "body: {}",
         unknown_source.text()
+    );
+}
+
+// TC-120, TC-122: two stored hashes that are the same 64 hex characters,
+// ignoring letter case, are copies. The stored text keeps the case it was given.
+#[tokio::test]
+async fn copies_match_64_hex_characters_ignoring_letter_case() {
+    let ts = TestPond::start().await;
+    let files = approve_source(&ts, "files-1", "Laptop", "file").await;
+    let documents = approve_source(&ts, "paperless-1", "Paperless", "document").await;
+    let lower = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    let upper = "9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08";
+
+    let file = json!({
+        "version": lower,
+        "format": "text/plain",
+        "text": "The report on the laptop.",
+        "title": "offer.txt",
+        "content_hash": lower
+    });
+    assert_eq!(put_item(&ts, &files, "offer.txt", &file).await.status, 201);
+    let document = json!({
+        "version": "4217",
+        "format": "text/plain",
+        "text": "The same report in the archive.",
+        "title": "Offer",
+        "content_hash": upper
+    });
+    assert_eq!(
+        put_item(&ts, &documents, "4217", &document).await.status,
+        201
+    );
+
+    let stored = get_item(&ts, &documents.id, "4217").await;
+    assert_eq!(
+        stored["content_hash"], upper,
+        "the stored hash keeps its letter case"
+    );
+    let mut expected = vec![
+        (documents.id.clone(), "4217".to_string()),
+        (files.id.clone(), "offer.txt".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(
+        entries(&copies(&ts, &files.id, "offer.txt").await),
+        expected
+    );
+    assert_eq!(entries(&copies(&ts, &documents.id, "4217").await), expected);
+}
+
+// TC-120, TC-122: a stored value that is not 64 hex characters stays stored and
+// is not a copies key, the same as a missing hash. Another item that stores
+// the same text is not a copy.
+#[tokio::test]
+async fn a_stored_value_that_is_not_64_hex_characters_is_not_a_copies_key() {
+    let ts = TestPond::start().await;
+    let files = approve_source(&ts, "files-1", "Laptop", "file").await;
+    let documents = approve_source(&ts, "paperless-1", "Paperless", "document").await;
+
+    for (source, id) in [(&files, "short.txt"), (&documents, "also-short.txt")] {
+        let body = json!({
+            "version": "1",
+            "format": "text/plain",
+            "text": "Not a digest.",
+            "title": id,
+            "content_hash": "abcd"
+        });
+        assert_eq!(put_item(&ts, source, id, &body).await.status, 201);
+    }
+    let stored = get_item(&ts, &files.id, "short.txt").await;
+    assert_eq!(stored["content_hash"], "abcd", "a short value stays stored");
+    assert_eq!(
+        entries(&copies(&ts, &files.id, "short.txt").await),
+        vec![(files.id.clone(), "short.txt".to_string())]
+    );
+    assert_eq!(
+        entries(&copies(&ts, &documents.id, "also-short.txt").await),
+        vec![(documents.id.clone(), "also-short.txt".to_string())]
+    );
+
+    let not_hex = "g".repeat(64);
+    for (source, id) in [(&files, "letters.txt"), (&documents, "also-letters.txt")] {
+        let body = json!({
+            "version": "1",
+            "format": "text/plain",
+            "text": "Sixty-four letters, not hex.",
+            "title": id,
+            "content_hash": not_hex
+        });
+        assert_eq!(put_item(&ts, source, id, &body).await.status, 201);
+    }
+    let stored = get_item(&ts, &files.id, "letters.txt").await;
+    assert_eq!(stored["content_hash"], not_hex);
+    assert_eq!(
+        entries(&copies(&ts, &files.id, "letters.txt").await),
+        vec![(files.id.clone(), "letters.txt".to_string())]
+    );
+    assert_eq!(
+        entries(&copies(&ts, &documents.id, "also-letters.txt").await),
+        vec![(documents.id, "also-letters.txt".to_string())]
     );
 }

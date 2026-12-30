@@ -6,15 +6,15 @@ mod common;
 use std::io::Write;
 use std::path::PathBuf;
 
-use common::TestHausteich;
 use hausteich_client::{ItemSummary, ProposedSource};
 use hausteich_rinnsal_folder::archive;
 use hausteich_rinnsal_folder::config::{RinnsalConfig, RootConfig};
 use hausteich_rinnsal_folder::rinnsal::Rinnsal;
 use hausteich_rinnsal_folder::state::{RinnsalState, StoredSource};
+use hausteich_test_pond::TestPond;
 use serde_json::{json, Value};
 
-fn config(ts: &TestHausteich, state_file: PathBuf, fixture: &common::Fixture) -> RinnsalConfig {
+fn config(ts: &TestPond, state_file: PathBuf, fixture: &common::Fixture) -> RinnsalConfig {
     RinnsalConfig {
         computer_name: "laptop".to_string(),
         server_url: ts.base_url(),
@@ -34,7 +34,7 @@ fn config(ts: &TestHausteich, state_file: PathBuf, fixture: &common::Fixture) ->
     }
 }
 
-async fn approved_source(ts: &TestHausteich) -> StoredSource {
+async fn approved_source(ts: &TestPond) -> StoredSource {
     let registration = ts
         .client
         .register(
@@ -46,12 +46,8 @@ async fn approved_source(ts: &TestHausteich) -> StoredSource {
         )
         .await
         .expect("register");
-    ts.decide_registration(
-        &registration.registration_id,
-        "approve",
-        &[("laptop docs", "file")],
-    )
-    .await;
+    ts.decide(&registration.registration_id, "approve", &["laptop docs"])
+        .await;
     let sources = match ts
         .client
         .poll_registration(&registration.registration_id, &registration.secret)
@@ -79,7 +75,7 @@ fn state_for(source: StoredSource) -> RinnsalState {
     }
 }
 
-async fn pond(ts: &TestHausteich, source_id: &str) -> Vec<String> {
+async fn pond(ts: &TestPond, source_id: &str) -> Vec<String> {
     let items: Vec<ItemSummary> = ts
         .client
         .list_all_items(source_id)
@@ -89,7 +85,7 @@ async fn pond(ts: &TestHausteich, source_id: &str) -> Vec<String> {
 }
 
 /// One item's full JSON, by id.
-async fn item(ts: &TestHausteich, source_id: &str, item_id: &str) -> Value {
+async fn item(ts: &TestPond, source_id: &str, item_id: &str) -> Value {
     let mut encoded = String::new();
     for byte in item_id.bytes() {
         match byte {
@@ -143,7 +139,7 @@ fn tar(members: &[(&str, &[u8])]) -> Vec<u8> {
 // members.
 #[tokio::test]
 async fn tc_123_a_folder_archive_is_an_item_and_its_text_members_are_delivered() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let fixture = common::Fixture::new();
     let nested = zip(&[("inner.txt", b"inner\n")]);
     let big = vec![b'x'; 100];
@@ -286,7 +282,7 @@ async fn tc_123_a_folder_archive_is_an_item_and_its_text_members_are_delivered()
 // file is delivered with an empty listing.
 #[tokio::test]
 async fn tc_123_the_member_limit_is_the_file_cap_and_a_bad_archive_lists_nothing() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let fixture = common::Fixture::new();
     let inner = tar(&[("small.txt", b"ok\n"), ("big.txt", &[b'y'; 100])]);
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());

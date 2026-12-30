@@ -1,13 +1,11 @@
-mod common;
-
 use std::time::Duration;
 
-use common::TestServer;
 use hausteich_client::{ApprovedSource, ProposedSource, RegistrationState};
+use hausteich_test_pond::TestPond;
 use serde_json::{json, Value};
 
 async fn register_and_approve(
-    ts: &TestServer,
+    ts: &TestPond,
     rinnsal: &str,
     sources: &[(&str, &str)],
 ) -> (hausteich_client::RegistrationResponse, Vec<ApprovedSource>) {
@@ -23,57 +21,19 @@ async fn register_and_approve(
         .register(rinnsal, &proposed)
         .await
         .expect("registration succeeds");
-    let mut fields = vec![("action", "approve")];
-    let names: Vec<String> = sources
-        .iter()
-        .map(|(name, _)| (*name).to_string())
-        .collect();
-    let kinds: Vec<String> = sources
-        .iter()
-        .map(|(_, kind)| (*kind).to_string())
-        .collect();
-    let name_fields: Vec<(String, String)> = names
-        .into_iter()
-        .enumerate()
-        .map(|(index, name)| (format!("source_{index}_name"), name))
-        .collect();
-    let kind_fields: Vec<(String, String)> = kinds
-        .into_iter()
-        .enumerate()
-        .map(|(index, kind)| (format!("source_{index}_kind"), kind))
-        .collect();
-    let fields: Vec<(&str, &str)> = fields
-        .drain(..)
-        .chain(name_fields.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .chain(kind_fields.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .collect();
-    let response = ts
-        .client
-        .post_form(
-            &format!("/admin/registrations/{}", registration.registration_id),
-            &fields,
-        )
-        .await
-        .expect("approval request completes");
-    assert_eq!(response.status, 303, "body: {}", response.text());
-    let approved = match ts
-        .client
-        .poll_registration(&registration.registration_id, &registration.secret)
-        .await
-        .expect("poll succeeds")
-    {
-        RegistrationState::Approved { sources } => sources,
-        other => panic!("expected approved, got {other:?}"),
-    };
+    let names: Vec<&str> = sources.iter().map(|(name, _)| *name).collect();
+    let approved = ts
+        .approve(&registration.registration_id, &registration.secret, &names)
+        .await;
     (registration, approved)
 }
 
-async fn approve(ts: &TestServer, rinnsal: &str, sources: &[(&str, &str)]) -> Vec<ApprovedSource> {
+async fn approve(ts: &TestPond, rinnsal: &str, sources: &[(&str, &str)]) -> Vec<ApprovedSource> {
     register_and_approve(ts, rinnsal, sources).await.1
 }
 
 async fn put_item(
-    ts: &TestServer,
+    ts: &TestPond,
     source: &ApprovedSource,
     id: &str,
     body: &Value,
@@ -92,7 +52,7 @@ async fn put_item(
         .expect("PUT request completes")
 }
 
-async fn search(ts: &TestServer, query: &str) -> Value {
+async fn search(ts: &TestPond, query: &str) -> Value {
     let response = ts
         .client
         .post_json("/v1/search", &json!({"query": query, "limit": 10}))
@@ -102,7 +62,7 @@ async fn search(ts: &TestServer, query: &str) -> Value {
     response.json().expect("search JSON")
 }
 
-async fn dashboard(ts: &TestServer) -> String {
+async fn dashboard(ts: &TestPond) -> String {
     let response = ts.client.get("/").await.expect("admin UI loads");
     assert_eq!(response.status, 200);
     response.text()
@@ -147,7 +107,7 @@ fn source_row<'a>(html: &'a str, source_id: &str) -> &'a str {
 // (main database file plus WAL).
 #[tokio::test]
 async fn tc_78_tc_97_dashboard_lists_registered_sources_counts_and_size() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let sources = approve(
         &ts,
         "imap-home",
@@ -242,7 +202,7 @@ async fn tc_78_tc_97_dashboard_lists_registered_sources_counts_and_size() {
 // metrics persist in SQLite across a restart.
 #[tokio::test]
 async fn tc_78_dashboard_records_search_traffic_without_query_text_and_failed_auth() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let sources = approve(&ts, "imap-metrics", &[("INBOX", "mail")]).await;
     let source = &sources[0];
     let item = json!({
@@ -400,13 +360,13 @@ async fn tc_78_dashboard_records_search_traffic_without_query_text_and_failed_au
 // updates on disconnect, and is honest about offline state after a restart.
 #[tokio::test]
 async fn tc_29_tc_78_dashboard_shows_online_offline_last_seen_and_restart() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let sources = approve(&ts, "imap-status", &[("INBOX", "mail")]).await;
     let source = &sources[0];
 
     let page = dashboard(&ts).await;
     let row = source_row(&page, &source.id);
-    assert_eq!(attr(row, "data-online=\""), "false");
+    assert_eq!(ts.online_marker(&source.id).await, "false");
     assert!(row.contains("offline"));
     assert!(row.contains("never"));
 
@@ -417,18 +377,9 @@ async fn tc_29_tc_78_dashboard_shows_online_offline_last_seen_and_restart() {
         async move { client.long_poll_fetch(&source_id, &token).await }
     });
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    let online_page = loop {
-        let page = dashboard(&ts).await;
-        if source_row(&page, &source.id).contains("data-online=\"true\"") {
-            break page;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "source did not become online in dashboard:\n{page}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    ts.wait_for_online(&source.id, true, Duration::from_secs(3))
+        .await;
+    let online_page = dashboard(&ts).await;
     let online_row = source_row(&online_page, &source.id);
     assert!(online_row.contains("online"));
     let seen_online: i64 = attr(online_row, "data-last-seen=\"")
@@ -437,18 +388,9 @@ async fn tc_29_tc_78_dashboard_shows_online_offline_last_seen_and_restart() {
     assert!(seen_online > 0);
 
     long_poll.abort();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    let offline_page = loop {
-        let page = dashboard(&ts).await;
-        if source_row(&page, &source.id).contains("data-online=\"false\"") {
-            break page;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "source did not become offline in dashboard:\n{page}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    ts.wait_for_online(&source.id, false, Duration::from_secs(3))
+        .await;
+    let offline_page = dashboard(&ts).await;
     let offline_row = source_row(&offline_page, &source.id);
     assert!(offline_row.contains("offline"));
     let seen_offline: i64 = attr(offline_row, "data-last-seen=\"")
@@ -468,7 +410,7 @@ async fn tc_29_tc_78_dashboard_shows_online_offline_last_seen_and_restart() {
     let ts = ts.restart().await;
     let page = dashboard(&ts).await;
     let row = source_row(&page, &source.id);
-    assert_eq!(attr(row, "data-online=\""), "false");
+    assert_eq!(ts.online_marker(&source.id).await, "false");
     assert!(row.contains("offline"));
     let seen_after_restart: i64 = attr(row, "data-last-seen=\"")
         .parse()
@@ -477,7 +419,7 @@ async fn tc_29_tc_78_dashboard_shows_online_offline_last_seen_and_restart() {
 }
 
 async fn token_put(
-    ts: &TestServer,
+    ts: &TestPond,
     source_id: &str,
     token: &str,
     id: &str,
@@ -506,7 +448,7 @@ async fn token_put(
 // deletes everything and invalidates every token; it may register again.
 #[tokio::test]
 async fn tc_09_tc_79_revoke_source_and_rinnsal_with_isolation_and_reregister() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let (registration, sources) = register_and_approve(
         &ts,
         "imap-revoke",
@@ -759,7 +701,7 @@ async fn tc_09_tc_79_revoke_source_and_rinnsal_with_isolation_and_reregister() {
 // rolls back item, chunk/document and token deletion together.
 #[tokio::test]
 async fn tc_09_tc_79_revocation_is_atomic_on_transaction_failure() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let (registration, sources) =
         register_and_approve(&ts, "imap-atomic", &[("Atomic", "mail")]).await;
     let source = &sources[0];

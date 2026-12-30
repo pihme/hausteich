@@ -1,9 +1,10 @@
 //! The library every Rinnsal calls (REQ-126).
 //!
-//! The Docling client, the page counter, the archive opener and content
-//! hashing live here once. A Rinnsal keeps only the walk of its own sources:
-//! it decides which parts exist, hands them to this library, and stores what
-//! comes back.
+//! The Docling client, the page counter, the archive opener, content hashing,
+//! the pond-answer classification and the state-file write live here once. A
+//! Rinnsal keeps only the walk of its own sources: it decides which parts
+//! exist, hands them to this library, and stores what comes back. The record
+//! in a state file stays in that Rinnsal.
 //!
 //! - [`docling`] — the Docling conversion client (4.4, 4.5): one file in
 //!   flight at a time, the wait from the page budget.
@@ -13,6 +14,11 @@
 //! - [`conversion`] — the seam between a Rinnsal and the conversion processes.
 //! - [`hash`] — lowercase hexadecimal SHA-256, the digest form item ids and
 //!   versions use.
+//! - [`pond`] — one classification of a pond answer for list, deliver, patch
+//!   and delete.
+//! - [`state`] — one state-file write: a missing file is no state, the
+//!   directory and the file are owner-only, and the write renames a temporary
+//!   file into place.
 
 pub mod archive;
 pub mod conversion;
@@ -20,6 +26,8 @@ pub mod docling;
 pub mod fetch;
 pub mod hash;
 pub mod pagecount;
+pub mod pond;
+pub mod state;
 
 pub use archive::{ArchiveKind, ArchiveLimits};
 pub use conversion::{

@@ -214,7 +214,7 @@ Unless a case says otherwise:
 
 ## REQ-49
 
-- **TC-49** A paperless-ngx item carries the extracted content as `text/plain`, including empty content, the title, the correspondent or an empty author, the created date, the tag names, the storage path or an empty container, the document address, and the document type. The original is the upload. `content_hash` is `original_checksum` when that value is 64 hex characters, and otherwise the SHA-256 of the upload. The hash is not written back. Custom fields stay in the archive.
+- **TC-49** A paperless-ngx item carries the extracted content as `text/plain`, including empty content, the title, the correspondent or an empty author, the created date, the tag names, the storage path or an empty container, the document address, and the document type. A correspondent, tag, storage path or document type the archive answers `404` for is empty, not a failed sync: that reference has no name, the document is still delivered, and the other documents still sync. A later sync delivers the document again when a correspondent, tag, storage path, or document type name changed or disappeared, even though `modified` did not. The original is the upload. `content_hash` is `original_checksum` when that value is 64 hex characters, and otherwise the SHA-256 of the upload. The hash is not written back. Custom fields stay in the archive. A later sync stores the locator for the configured URL even when `modified` did not change.
 
 ## REQ-50
 
@@ -498,7 +498,7 @@ Unless a case says otherwise:
 
 ## REQ-120
 
-- **TC-120** `content_hash` is the lowercase hex SHA-256 of the original bytes. Hausteich stores it, returns it on the item list and in search hits, and matches it for the copies read. A patch that sets it leaves the text and the chunks unchanged. A PUT with the same version does nothing, so a missing hash arrives by patch. A mail attachment and a folder file use the same value as their version. A mailbox message uses the SHA-256 of the raw message, patched on the next body read, and a flag change does not read the body. A paperless document uses `original_checksum` when it is 64 hex characters, and otherwise the SHA-256 of the upload, and the hash is not written back.
+- **TC-120** `content_hash` is the lowercase hex SHA-256 of the original bytes. Hausteich stores it and returns it on the item list and in search hits. The copies read matches 64 hex characters ignoring letter case, and any other stored value is not a copies key. A patch that sets it leaves the text and the chunks unchanged. A PUT with the same version does nothing, so a missing hash arrives by patch. A mail attachment and a folder file use the same value as their version. A mailbox message uses the SHA-256 of the raw message, patched on the next body read, and a flag change does not read the body. A paperless document uses `original_checksum` when it is 64 hex characters, and otherwise the SHA-256 of the upload, and the hash is not written back.
 
 ## REQ-121
 

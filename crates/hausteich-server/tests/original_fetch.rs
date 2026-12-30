@@ -1,12 +1,10 @@
-mod common;
-
 use std::time::Duration;
 
-use common::TestServer;
-use hausteich_client::{ApprovedSource, ProposedSource, RegistrationState};
-use hausteich_server::FetchConfig;
+use hausteich_client::{ApprovedSource, ProposedSource};
+use hausteich_test_pond::FetchConfig;
+use hausteich_test_pond::TestPond;
 
-async fn approve_source(ts: &TestServer, name: &str, kind: &str) -> ApprovedSource {
+async fn approve_source(ts: &TestPond, name: &str, kind: &str) -> ApprovedSource {
     let registration = ts
         .client
         .register(
@@ -18,37 +16,14 @@ async fn approve_source(ts: &TestServer, name: &str, kind: &str) -> ApprovedSour
         )
         .await
         .expect("registration succeeds");
-    let response = ts
-        .client
-        .post_form(
-            &format!("/admin/registrations/{}", registration.registration_id),
-            &[
-                ("action", "approve"),
-                ("source_0_name", name),
-                ("source_0_kind", kind),
-            ],
-        )
+    ts.approve(&registration.registration_id, &registration.secret, &[name])
         .await
-        .expect("approval request completes");
-    assert_eq!(response.status, 303);
-    match ts
-        .client
-        .poll_registration(&registration.registration_id, &registration.secret)
-        .await
-        .expect("poll succeeds")
-    {
-        RegistrationState::Approved { sources } => sources.into_iter().next().unwrap(),
-        other => panic!("expected approved, got {other:?}"),
-    }
+        .into_iter()
+        .next()
+        .expect("one approved source")
 }
 
-async fn deliver_item(
-    ts: &TestServer,
-    source: &ApprovedSource,
-    id: &str,
-    text: &str,
-    locator: &str,
-) {
+async fn deliver_item(ts: &TestPond, source: &ApprovedSource, id: &str, text: &str, locator: &str) {
     let payload = hausteich_client::ItemPayload {
         version: "v1".to_string(),
         format: "text/plain".to_string(),
@@ -64,36 +39,12 @@ async fn deliver_item(
     assert_eq!(response.status, 201, "body: {}", response.text());
 }
 
-fn source_online(ts: &TestServer, source_id: &str) -> bool {
-    let conn =
-        rusqlite::Connection::open(ts.data_dir.join("hausteich.sqlite3")).expect("open database");
-    let online: i64 = conn
-        .query_row(
-            "SELECT online FROM sources WHERE id = ?1",
-            [source_id],
-            |row| row.get(0),
-        )
-        .expect("source status row");
-    online != 0
-}
-
-async fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
-        if condition() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("condition was not met within {timeout:?}");
-}
-
 // TC-26, TC-27, TC-69: a source's long-poll stays open and marks the source
 // online, the fetch PUT delivers exact raw bytes with their media type, and
 // the open call ending marks the source offline.
 #[tokio::test]
 async fn tc_26_tc_27_tc_69_online_fetch_returns_raw_original_and_media_type() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "Personal", "mail").await;
     deliver_item(
         &ts,
@@ -104,7 +55,11 @@ async fn tc_26_tc_27_tc_69_online_fetch_returns_raw_original_and_media_type() {
     )
     .await;
 
-    assert!(!source_online(&ts, &source.id), "source starts offline");
+    assert_eq!(
+        ts.online_marker(&source.id).await,
+        "false",
+        "source starts offline"
+    );
 
     let long_poll = tokio::spawn({
         let client = ts.client.clone();
@@ -112,7 +67,8 @@ async fn tc_26_tc_27_tc_69_online_fetch_returns_raw_original_and_media_type() {
         let token = source.token.clone();
         async move { client.long_poll_fetch(&source_id, &token).await }
     });
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
 
     let original = tokio::spawn({
         let client = ts.client.clone();
@@ -155,7 +111,8 @@ async fn tc_26_tc_27_tc_69_online_fetch_returns_raw_original_and_media_type() {
     assert_eq!(response.body, raw, "exact raw original bytes");
     assert_eq!(response.content_type.as_deref(), Some("message/rfc822"));
 
-    wait_until(Duration::from_secs(2), || !source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, false, Duration::from_secs(2))
+        .await;
 
     // Offline after the long-poll ends: original is unavailable while stored
     // text is still readable.
@@ -175,7 +132,7 @@ async fn tc_26_tc_27_tc_69_online_fetch_returns_raw_original_and_media_type() {
 }
 
 async fn start_long_poll(
-    ts: &TestServer,
+    ts: &TestPond,
     source: &ApprovedSource,
 ) -> tokio::task::JoinHandle<Result<hausteich_client::FetchTask, hausteich_client::ClientError>> {
     let handle = tokio::spawn({
@@ -184,7 +141,8 @@ async fn start_long_poll(
         let token = source.token.clone();
         async move { client.long_poll_fetch(&source_id, &token).await }
     });
-    wait_until(Duration::from_secs(2), || source_online(ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
     handle
 }
 
@@ -193,7 +151,7 @@ async fn start_long_poll(
 // text remains readable and searchable without being used as a fallback.
 #[tokio::test]
 async fn tc_29_tc_70_tc_94_offline_timeout_gone_and_no_stored_text_fallback() {
-    let ts = TestServer::start_with_fetch_config(FetchConfig {
+    let ts = TestPond::start_with_fetch_config(FetchConfig {
         timeout: Duration::from_millis(150),
         max_original_bytes: 1024,
     })
@@ -302,14 +260,15 @@ async fn tc_29_tc_70_tc_94_offline_timeout_gone_and_no_stored_text_fallback() {
 // marks the source offline.
 #[tokio::test]
 async fn tc_26_tc_29_dropped_long_poll_marks_source_offline() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "Personal", "mail").await;
     deliver_item(&ts, &source, "msg-1", "text", "locator").await;
 
     let long_poll = start_long_poll(&ts, &source).await;
-    assert!(source_online(&ts, &source.id));
+    assert_eq!(ts.online_marker(&source.id).await, "true");
     long_poll.abort();
-    wait_until(Duration::from_secs(2), || !source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, false, Duration::from_secs(2))
+        .await;
 
     let response = ts
         .client
@@ -324,7 +283,7 @@ async fn tc_26_tc_29_dropped_long_poll_marks_source_offline() {
 // type, and larger ones return a clear 413 error.
 #[tokio::test]
 async fn tc_69_original_size_limit_passes_up_to_limit_and_rejects_above() {
-    let ts = TestServer::start_with_fetch_config(FetchConfig {
+    let ts = TestPond::start_with_fetch_config(FetchConfig {
         timeout: Duration::from_secs(2),
         max_original_bytes: 1024,
     })
@@ -439,7 +398,7 @@ async fn tc_69_original_size_limit_passes_up_to_limit_and_rejects_above() {
 // and an offline source never replays a previous original.
 #[tokio::test]
 async fn tc_71_every_fetch_goes_to_the_rinnsal_again() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "Personal", "mail").await;
     deliver_item(&ts, &source, "msg-1", "stored", "locator").await;
 
@@ -490,7 +449,7 @@ async fn tc_71_every_fetch_goes_to_the_rinnsal_again() {
 // fetch id.
 #[tokio::test]
 async fn tc_08_tc_26_tc_27_tc_28_fetch_auth_and_source_isolation() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source_a = approve_source(&ts, "A", "mail").await;
     let source_b = approve_source(&ts, "B", "mail").await;
     deliver_item(&ts, &source_a, "msg-a", "text a", "locator-a").await;

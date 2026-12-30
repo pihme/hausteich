@@ -824,10 +824,10 @@ dependencies = [
  "base64 0.23.1",
  "hausteich-client",
  "hausteich-mcp",
+ "hausteich-mock-imap",
  "hausteich-rinnsal-imap",
- "hausteich-server",
+ "hausteich-test-pond",
  "serde_json",
- "tempfile",
  "tokio",
 ]
 
@@ -854,12 +854,18 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "hausteich-client",
- "hausteich-server",
- "rusqlite",
+ "hausteich-test-pond",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "hausteich-mock-imap"
+version = "0.1.0"
+dependencies = [
  "tokio",
 ]
 
@@ -897,10 +903,9 @@ dependencies = [
  "flate2",
  "hausteich-client",
  "hausteich-rinnsal",
- "hausteich-server",
+ "hausteich-test-pond",
  "http-body-util",
  "hyper",
- "rusqlite",
  "serde",
  "serde_json",
  "tar",
@@ -917,12 +922,12 @@ dependencies = [
  "bzip2",
  "flate2",
  "hausteich-client",
+ "hausteich-mock-imap",
  "hausteich-rinnsal",
- "hausteich-server",
+ "hausteich-test-pond",
  "hyper",
  "lzma-rust2",
  "mail-parser",
- "rusqlite",
  "rustls",
  "serde",
  "serde_json",
@@ -943,7 +948,7 @@ dependencies = [
  "hausteich-acceptance",
  "hausteich-client",
  "hausteich-rinnsal",
- "hausteich-server",
+ "hausteich-test-pond",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -967,6 +972,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "hausteich-client",
+ "hausteich-test-pond",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -983,6 +989,16 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "hausteich-test-pond"
+version = "0.1.0"
+dependencies = [
+ "hausteich-client",
+ "hausteich-server",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

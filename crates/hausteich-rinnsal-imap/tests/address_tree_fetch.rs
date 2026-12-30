@@ -3,10 +3,11 @@ mod common;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use common::{MockImapServer, MockMailbox, MockMessage, TestHausteich};
+use hausteich_mock_imap::{MockImapServer, MockMailbox, MockMessage};
 use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
 use hausteich_rinnsal_imap::rinnsal::Rinnsal;
 use hausteich_rinnsal_imap::state::{RinnsalState, StoredSource};
+use hausteich_test_pond::TestPond;
 use serde_json::Value;
 
 fn raw_message(subject: &str, message_id: &str, body: &str) -> Vec<u8> {
@@ -36,7 +37,7 @@ fn mailbox(name: &str, port: u16, folders: &[&str]) -> MailboxConfig {
 }
 
 fn config(
-    ts: &TestHausteich,
+    ts: &TestPond,
     state_file: std::path::PathBuf,
     mailboxes: Vec<MailboxConfig>,
 ) -> RinnsalConfig {
@@ -52,31 +53,7 @@ fn config(
     }
 }
 
-fn source_online(ts: &TestHausteich, source_id: &str) -> bool {
-    let conn =
-        rusqlite::Connection::open(ts.dir.path().join("hausteich.sqlite3")).expect("open database");
-    let online: i64 = conn
-        .query_row(
-            "SELECT online FROM sources WHERE id = ?1",
-            [source_id],
-            |row| row.get(0),
-        )
-        .expect("source status row");
-    online != 0
-}
-
-async fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
-        if condition() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("condition was not met within {timeout:?}");
-}
-
-async fn approved_source(ts: &TestHausteich, mailbox_name: &str) -> StoredSource {
+async fn approved_source(ts: &TestPond, mailbox_name: &str) -> StoredSource {
     let registration = ts
         .client
         .register(
@@ -88,12 +65,8 @@ async fn approved_source(ts: &TestHausteich, mailbox_name: &str) -> StoredSource
         )
         .await
         .expect("register");
-    ts.decide_registration(
-        &registration.registration_id,
-        "approve",
-        &[(mailbox_name, "mail")],
-    )
-    .await;
+    ts.decide(&registration.registration_id, "approve", &[mailbox_name])
+        .await;
     let sources = match ts
         .client
         .poll_registration(&registration.registration_id, &registration.secret)
@@ -120,7 +93,7 @@ fn state_for(source: StoredSource) -> RinnsalState {
     }
 }
 
-async fn list_item_id(ts: &TestHausteich, source_id: &str, locator: &str) -> String {
+async fn list_item_id(ts: &TestPond, source_id: &str, locator: &str) -> String {
     let list: Value = ts
         .client
         .get(&format!("/v1/sources/{source_id}/items"))
@@ -153,7 +126,7 @@ fn commands_since(imap: &MockImapServer, index: usize) -> Vec<String> {
 // folder with UID SEARCH ALL.
 #[tokio::test]
 async fn original_fetch_is_o1_and_does_not_rescan_the_folder() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let first = raw_message("First", "first@example.test", "first body");
     let second = raw_message("Second", "second@example.test", "second body");
     let third = raw_message("Third", "third@example.test", "third body");
@@ -171,7 +144,7 @@ async fn original_fetch_is_o1_and_does_not_rescan_the_folder() {
     let state = state_for(source.clone());
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     ))
     .expect("rinnsal");
@@ -183,7 +156,8 @@ async fn original_fetch_is_o1_and_does_not_rescan_the_folder() {
         let state = state.clone();
         async move { rinnsal.serve_fetches(&state).await }
     });
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
 
     imap.wait_idle().await;
     let before = imap.commands().len();
@@ -223,7 +197,7 @@ async fn original_fetch_is_o1_and_does_not_rescan_the_folder() {
 // a new IMAP connection or re-fetching the body.
 #[tokio::test]
 async fn repeated_original_is_served_from_cache_without_refetch() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let raw = raw_message("Cached", "cached@example.test", "cached body");
     let mut mail = BTreeMap::new();
     mail.insert(
@@ -235,7 +209,7 @@ async fn repeated_original_is_served_from_cache_without_refetch() {
     let state = state_for(source.clone());
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     ))
     .expect("rinnsal");
@@ -247,7 +221,8 @@ async fn repeated_original_is_served_from_cache_without_refetch() {
         let state = state.clone();
         async move { rinnsal.serve_fetches(&state).await }
     });
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
 
     let first = ts
         .client
@@ -256,7 +231,8 @@ async fn repeated_original_is_served_from_cache_without_refetch() {
         .expect("first fetch");
     assert_eq!(first.status, 200);
     assert_eq!(first.body, raw);
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
     imap.wait_idle().await;
     let fetches_after_first = imap
         .commands()
@@ -291,7 +267,7 @@ async fn repeated_original_is_served_from_cache_without_refetch() {
 // issuing UID SEARCH ALL.
 #[tokio::test]
 async fn stale_tree_entry_uses_message_id_fallback_not_a_full_rescan() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let present = raw_message("Present", "present@example.test", "present body");
     let doomed = raw_message("Doomed", "doomed@example.test", "doomed body");
     let mut mail = BTreeMap::new();
@@ -307,7 +283,7 @@ async fn stale_tree_entry_uses_message_id_fallback_not_a_full_rescan() {
     let state = state_for(source.clone());
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     ))
     .expect("rinnsal");
@@ -322,7 +298,8 @@ async fn stale_tree_entry_uses_message_id_fallback_not_a_full_rescan() {
         let state = state.clone();
         async move { rinnsal.serve_fetches(&state).await }
     });
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
 
     imap.wait_idle().await;
     let before = imap.commands().len();
@@ -351,7 +328,7 @@ async fn stale_tree_entry_uses_message_id_fallback_not_a_full_rescan() {
 // new UID.
 #[tokio::test]
 async fn uidvalidity_change_rebuilds_the_folder_subtree_and_still_serves() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let raw = raw_message("Renumbered", "renumber@example.test", "renumber body");
     let mut mail = BTreeMap::new();
     mail.insert(
@@ -363,7 +340,7 @@ async fn uidvalidity_change_rebuilds_the_folder_subtree_and_still_serves() {
     let state = state_for(source.clone());
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     ))
     .expect("rinnsal");
@@ -379,7 +356,8 @@ async fn uidvalidity_change_rebuilds_the_folder_subtree_and_still_serves() {
         let state = state.clone();
         async move { rinnsal.serve_fetches(&state).await }
     });
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
 
     imap.wait_idle().await;
     let before = imap.commands().len();
@@ -421,7 +399,7 @@ async fn uidvalidity_change_rebuilds_the_folder_subtree_and_still_serves() {
 // fresh body instead of the stale cached one.
 #[tokio::test]
 async fn cached_body_is_invalidated_when_the_address_changes() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let x_v1 = raw_message("X", "x@example.test", "v1 body");
     let x_v2 = raw_message("X", "x@example.test", "v2 body");
     let y = raw_message("Y", "y@example.test", "y body");
@@ -438,7 +416,7 @@ async fn cached_body_is_invalidated_when_the_address_changes() {
     let state = state_for(source.clone());
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     ))
     .expect("rinnsal");
@@ -451,7 +429,8 @@ async fn cached_body_is_invalidated_when_the_address_changes() {
         let state = state.clone();
         async move { rinnsal.serve_fetches(&state).await }
     });
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
 
     // The first fetch of X caches its v1 body.
     let first = ts
@@ -461,7 +440,8 @@ async fn cached_body_is_invalidated_when_the_address_changes() {
         .expect("first x fetch");
     assert_eq!(first.status, 200);
     assert_eq!(first.body, x_v1);
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
 
     // The folder is renumbered and both messages move to new UIDs; X changes.
     imap.set_uidvalidity("INBOX", 2);
@@ -481,7 +461,8 @@ async fn cached_body_is_invalidated_when_the_address_changes() {
         .await
         .expect("y fetch");
     assert_eq!(y_fetch.status, 200);
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
 
     // Fetching X again must not serve the stale cached v1 body.
     let second = ts
@@ -505,7 +486,7 @@ fn state_for_mailboxes(sources: Vec<StoredSource>) -> RinnsalState {
     }
 }
 
-async fn approved_mailboxes(ts: &TestHausteich, names: &[&str]) -> Vec<StoredSource> {
+async fn approved_mailboxes(ts: &TestPond, names: &[&str]) -> Vec<StoredSource> {
     let proposed: Vec<hausteich_client::ProposedSource> = names
         .iter()
         .map(|name| hausteich_client::ProposedSource {
@@ -518,8 +499,7 @@ async fn approved_mailboxes(ts: &TestHausteich, names: &[&str]) -> Vec<StoredSou
         .register("imap-home", &proposed)
         .await
         .expect("register");
-    let edits: Vec<(&str, &str)> = names.iter().map(|name| (*name, "mail")).collect();
-    ts.decide_registration(&registration.registration_id, "approve", &edits)
+    ts.decide(&registration.registration_id, "approve", names)
         .await;
     let sources = match ts
         .client
@@ -550,7 +530,7 @@ struct ListedItem {
     text: String,
 }
 
-async fn listed_items(ts: &TestHausteich, source_id: &str) -> Vec<ListedItem> {
+async fn listed_items(ts: &TestPond, source_id: &str) -> Vec<ListedItem> {
     let list: Value = ts
         .client
         .get(&format!("/v1/sources/{source_id}/items"))
@@ -582,7 +562,7 @@ async fn listed_items(ts: &TestHausteich, source_id: &str) -> Vec<ListedItem> {
 // of the first mailbox reuses the second mailbox's item id and deletes its own.
 #[tokio::test]
 async fn two_mailboxes_with_the_same_folder_and_uid_keep_separate_trees() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let alpha = raw_message("Alpha", "alpha@example.test", "alpha body");
     let beta = raw_message("Beta", "beta@example.test", "beta body");
     let mut alpha_mail = BTreeMap::new();
@@ -602,7 +582,7 @@ async fn two_mailboxes_with_the_same_folder_and_uid_keep_separate_trees() {
     let state = state_for_mailboxes(sources);
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("separate-trees.json"),
+        ts.data_dir.join("separate-trees.json"),
         vec![
             mailbox("Personal", alpha_imap.port(), &["INBOX"]),
             mailbox("Work", beta_imap.port(), &["INBOX"]),
@@ -627,7 +607,7 @@ async fn two_mailboxes_with_the_same_folder_and_uid_keep_separate_trees() {
 // The same Message-ID in two mailboxes must not share a cached body.
 #[tokio::test]
 async fn two_mailboxes_do_not_share_a_cached_original() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let alpha = raw_message("Shared", "shared@example.test", "alpha body");
     let beta = raw_message("Shared", "shared@example.test", "beta body");
     let mut alpha_mail = BTreeMap::new();
@@ -647,7 +627,7 @@ async fn two_mailboxes_do_not_share_a_cached_original() {
     let state = state_for_mailboxes(sources);
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("separate-caches.json"),
+        ts.data_dir.join("separate-caches.json"),
         vec![
             mailbox("Personal", alpha_imap.port(), &["INBOX"]),
             mailbox("Work", beta_imap.port(), &["INBOX"]),
@@ -663,10 +643,10 @@ async fn two_mailboxes_do_not_share_a_cached_original() {
         let state = state.clone();
         async move { rinnsal.serve_fetches(&state).await }
     });
-    wait_until(Duration::from_secs(2), || {
-        source_online(&ts, &state.sources[0].id) && source_online(&ts, &state.sources[1].id)
-    })
-    .await;
+    ts.wait_for_online(&state.sources[0].id, true, Duration::from_secs(2))
+        .await;
+    ts.wait_for_online(&state.sources[1].id, true, Duration::from_secs(2))
+        .await;
 
     let personal = ts
         .client
@@ -675,10 +655,10 @@ async fn two_mailboxes_do_not_share_a_cached_original() {
         .expect("personal original");
     assert_eq!(personal.status, 200, "body: {}", personal.text());
     assert_eq!(personal.body, alpha);
-    wait_until(Duration::from_secs(2), || {
-        source_online(&ts, &state.sources[0].id) && source_online(&ts, &state.sources[1].id)
-    })
-    .await;
+    ts.wait_for_online(&state.sources[0].id, true, Duration::from_secs(2))
+        .await;
+    ts.wait_for_online(&state.sources[1].id, true, Duration::from_secs(2))
+        .await;
 
     let work = ts
         .client

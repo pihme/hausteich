@@ -11,8 +11,8 @@ tokio.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
+hausteich-mock-imap = { path = "../hausteich-mock-imap" }
 hausteich-client = { path = "../hausteich-client" }
 hausteich-mcp = { path = "../hausteich-mcp" }
 hausteich-rinnsal-imap = { path = "../hausteich-rinnsal-imap" }
-hausteich-server = { path = "../hausteich-server" }
-tempfile = "3"
+hausteich-test-pond = { path = "../hausteich-test-pond" }

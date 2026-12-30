@@ -1,10 +1,8 @@
-mod common;
-
-use common::TestServer;
 use hausteich_client::{
     ApprovedSource, ClientResponse, ItemPayload, PinnedClient, ProposedSource,
     RegistrationResponse, RegistrationState,
 };
+use hausteich_test_pond::TestPond;
 
 fn proposed(name: &str, kind: &str) -> ProposedSource {
     ProposedSource {
@@ -18,21 +16,21 @@ const CROSS_SITE: &[(&str, &str)] = &[
     ("sec-fetch-site", "cross-site"),
 ];
 
-async fn register_one(ts: &TestServer, name: &str) -> RegistrationResponse {
+async fn register_one(ts: &TestPond, name: &str) -> RegistrationResponse {
     ts.client
         .register(name, &[proposed("Inbox", "mail")])
         .await
         .expect("registration succeeds")
 }
 
-async fn poll(ts: &TestServer, registration: &RegistrationResponse) -> RegistrationState {
+async fn poll(ts: &TestPond, registration: &RegistrationResponse) -> RegistrationState {
     ts.client
         .poll_registration(&registration.registration_id, &registration.secret)
         .await
         .expect("poll succeeds")
 }
 
-async fn poll_status(ts: &TestServer, registration: &RegistrationResponse) -> u16 {
+async fn poll_status(ts: &TestPond, registration: &RegistrationResponse) -> u16 {
     ts.client
         .send(
             "GET",
@@ -53,20 +51,16 @@ fn approved_sources(state: RegistrationState) -> Vec<ApprovedSource> {
     }
 }
 
-async fn approve(ts: &TestServer, registration: &RegistrationResponse) -> Vec<ApprovedSource> {
-    let response = ts
-        .client
-        .post_form(
-            &format!("/admin/registrations/{}", registration.registration_id),
-            &[("action", "approve"), ("source_0_name", "Inbox")],
-        )
-        .await
-        .expect("approve request completes");
-    assert_eq!(response.status, 303, "body: {}", response.text());
-    approved_sources(poll(ts, registration).await)
+async fn approve(ts: &TestPond, registration: &RegistrationResponse) -> Vec<ApprovedSource> {
+    ts.approve(
+        &registration.registration_id,
+        &registration.secret,
+        &["Inbox"],
+    )
+    .await
 }
 
-async fn dashboard(ts: &TestServer) -> String {
+async fn dashboard(ts: &TestPond) -> String {
     let page = ts.client.get("/").await.expect("dashboard loads");
     assert_eq!(page.status, 200, "body: {}", page.text());
     page.text()
@@ -109,7 +103,7 @@ fn assert_forbidden(response: &ClientResponse) {
     assert_eq!(response.text(), "forbidden");
 }
 
-async fn put_marker(ts: &TestServer, source: &ApprovedSource) {
+async fn put_marker(ts: &TestPond, source: &ApprovedSource) {
     let item = ItemPayload {
         version: "v1".to_string(),
         format: "text/plain".to_string(),
@@ -124,7 +118,7 @@ async fn put_marker(ts: &TestServer, source: &ApprovedSource) {
     assert_eq!(response.status, 201, "body: {}", response.text());
 }
 
-async fn marker_status(ts: &TestServer, source_id: &str) -> u16 {
+async fn marker_status(ts: &TestPond, source_id: &str) -> u16 {
     ts.client
         .get_item(source_id, "item-1")
         .await
@@ -137,7 +131,7 @@ async fn marker_status(ts: &TestServer, source_id: &str) -> u16 {
 // client's own origin and no CSRF token, which is what a same-origin form does.
 #[tokio::test]
 async fn same_origin_approve_deny_and_revoke_change_state() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
 
     let pending = register_one(&ts, "imap-approve").await;
     let token = csrf_token(&dashboard(&ts).await);
@@ -236,7 +230,7 @@ async fn same_origin_approve_deny_and_revoke_change_state() {
 // returns 403 and leaves the registration or source unchanged.
 #[tokio::test]
 async fn cross_site_admin_posts_are_rejected_without_changing_state() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
 
     let v1_body = r#"{"name":"imap-v1","sources":[{"name":"Inbox","kind":"mail"}]}"#;
     let v1 = ts
@@ -325,7 +319,7 @@ async fn cross_site_admin_posts_are_rejected_without_changing_state() {
 
 #[tokio::test]
 async fn admin_post_without_origin_or_token_is_rejected() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let registration = register_one(&ts, "imap-notoken").await;
     let decide = format!("/admin/registrations/{}", registration.registration_id);
 
@@ -361,7 +355,7 @@ async fn admin_post_without_origin_or_token_is_rejected() {
 
 #[tokio::test]
 async fn admin_post_without_origin_accepts_dashboard_csrf_token() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let registration = register_one(&ts, "imap-token").await;
     let other = register_one(&ts, "imap-token-deny").await;
     let page = dashboard(&ts).await;

@@ -5,12 +5,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use hausteich_client::content_hash::ContentHash;
 use hausteich_client::{
-    ClientError, ItemPayload, ItemSummary, PinnedClient, ProposedSource, RegistrationState,
+    ClientError, ClientResponse, ItemPayload, ItemSummary, PinnedClient, ProposedSource,
+    RegistrationState,
 };
 use hausteich_rinnsal::fetch::SourceTokenRejected as SharedTokenRejected;
+use hausteich_rinnsal::pond::{self, Outcome, Verb};
 
-use crate::client::{Archive, ArchiveDocument, ArchiveError, ArchiveFile, HttpArchive};
+use crate::client::{
+    locator, tag_names, Archive, ArchiveDocument, ArchiveError, ArchiveFile, HttpArchive,
+    DOCUMENT_TYPE_FIELD,
+};
 use crate::config::{ConfigError, RinnsalConfig};
 use crate::document::{self, item_id};
 pub use crate::fetch::fetch_failure as loop_failure;
@@ -33,7 +39,7 @@ pub struct SyncReport {
     pub delivered: usize,
     /// Number of items removed from Hausteich in this pass.
     pub deleted: usize,
-    /// Number of items already present with the same version and hash.
+    /// Number of items already present with the same version, hash, names and locator.
     pub unchanged: usize,
 }
 
@@ -330,7 +336,7 @@ impl Rinnsal {
             // second listing entry for the same id is delivered once: the last
             // one wins.
             if let Some(stored_item) = pond_items.get(&id) {
-                if stored_item_is_current(stored_item, listed) {
+                if stored_item_is_current(stored_item, listed, &self.config.paperless.url) {
                     unchanged += 1;
                     continue;
                 }
@@ -345,6 +351,20 @@ impl Rinnsal {
                 // The uploaded file is gone; the item cannot carry its hash.
                 continue;
             };
+            // A PUT of the version the pond already stores changes nothing.
+            // A correspondent, tag, storage path or document type can be
+            // renamed or removed without `modified` changing, and so can the
+            // locator when `paperless.url` changes. The item is removed and
+            // the delivery below stores the current names and locator.
+            if let Some(stored_item) = pond_items.get(&id) {
+                let locator_matches = stored_item.locator.as_deref()
+                    == Some(locator(&self.config.paperless.url, listed.id).as_str());
+                if stored_item.version == listed.modified
+                    && (!stored_names_match(stored_item, listed) || !locator_matches)
+                {
+                    self.delete_item(&stored, &id).await?;
+                }
+            }
             let payload = document::item(&self.config.paperless.url, &document, Some(&file));
             self.put_item(&stored, &id, &payload).await?;
             delivered += 1;
@@ -411,61 +431,18 @@ impl Rinnsal {
         id: &str,
         payload: &ItemPayload,
     ) -> Result<(), RinnsalError> {
-        let response = self
+        let answer = self
             .client
             .put_item(&stored.id, id, &stored.token, payload)
-            .await
-            .map_err(|source| RinnsalError::DeliveryClient {
-                source_name: stored.name.clone(),
-                source_id: stored.id.clone(),
-                item_id: id.to_string(),
-                source: Box::new(source),
-            })?;
-        match response.status {
-            200 | 201 => Ok(()),
-            401 | 403 => Err(RinnsalError::refused(
-                stored,
-                response.status,
-                response.text(),
-            )),
-            status => Err(RinnsalError::DeliveryRejected {
-                source_name: stored.name.clone(),
-                source_id: stored.id.clone(),
-                item_id: id.to_string(),
-                status,
-                body: response.text(),
-            }),
-        }
+            .await;
+        delivery_failure(stored, id, answer)
     }
 
     /// Removes one item from the pond. Removing a parent takes its children, so
     /// a deleted document's items go with it.
     async fn delete_item(&self, stored: &StoredSource, id: &str) -> Result<(), RinnsalError> {
-        let response = self
-            .client
-            .delete_item(&stored.id, id, &stored.token)
-            .await
-            .map_err(|source| RinnsalError::DeletionClient {
-                source_name: stored.name.clone(),
-                source_id: stored.id.clone(),
-                item_id: id.to_string(),
-                source: Box::new(source),
-            })?;
-        match response.status {
-            204 => Ok(()),
-            401 | 403 => Err(RinnsalError::refused(
-                stored,
-                response.status,
-                response.text(),
-            )),
-            status => Err(RinnsalError::DeletionRejected {
-                source_name: stored.name.clone(),
-                source_id: stored.id.clone(),
-                item_id: id.to_string(),
-                status,
-                body: response.text(),
-            }),
-        }
+        let answer = self.client.delete_item(&stored.id, id, &stored.token).await;
+        verb_result(stored, Verb::Delete, Some(id), answer)
     }
 
     /// Lists a source's items from the pond and returns them by id.
@@ -488,50 +465,169 @@ impl Rinnsal {
     }
 }
 
-/// The failure one refused pond listing is reported as, with this source's name
-/// and id. A `401` or `403` is the source's own token refusal (REQ-47); any
-/// other rejected status and any transport error are the listing errors.
+/// The failure one pond listing is reported as, with this source's name and id.
+/// The status match is [`pond::classify`]. A `401` or `403` is the source's own
+/// token refusal (REQ-47); any other rejected status and any transport error
+/// are the listing errors.
 fn listing_failure(stored: &StoredSource, source: ClientError) -> RinnsalError {
-    match source {
-        ClientError::UnexpectedStatus { status, body } if matches!(status, 401 | 403) => {
-            RinnsalError::SourceTokenRejected {
-                source_name: stored.name.clone(),
-                source_id: stored.id.clone(),
-                status,
-                body,
-            }
+    match verb_result(stored, Verb::List, None, Err(source)) {
+        Err(error) => error,
+        // List 200 is the items, not an error status. The client does not
+        // report that status as `UnexpectedStatus`.
+        Ok(()) => unreachable!("list 200 is returned as items, not as an error status"),
+    }
+}
+
+/// Deliver's pond answer, as this Rinnsal reports it.
+fn delivery_failure(
+    stored: &StoredSource,
+    item_id: &str,
+    answer: Result<ClientResponse, ClientError>,
+) -> Result<(), RinnsalError> {
+    verb_result(stored, Verb::Deliver, Some(item_id), answer)
+}
+
+/// One classified pond answer, as this Rinnsal reports it. Paperless has no patch.
+fn verb_result(
+    stored: &StoredSource,
+    verb: Verb,
+    item_id: Option<&str>,
+    answer: Result<ClientResponse, ClientError>,
+) -> Result<(), RinnsalError> {
+    match pond::classify(verb, answer) {
+        Ok(Outcome::Success) => Ok(()),
+        Ok(Outcome::TokenRefused(refused)) => {
+            Err(RinnsalError::refused(stored, refused.status, refused.body))
         }
-        ClientError::UnexpectedStatus { status, body } => RinnsalError::ListingRejected {
-            source_name: stored.name.clone(),
-            source_id: stored.id.clone(),
+        Ok(Outcome::Rejected { status, body }) => {
+            Err(rejected(stored, verb, item_id, status, body))
+        }
+        Err(source) => Err(transport(stored, verb, item_id, source)),
+    }
+}
+
+fn rejected(
+    stored: &StoredSource,
+    verb: Verb,
+    item_id: Option<&str>,
+    status: u16,
+    body: String,
+) -> RinnsalError {
+    let name = stored.name.clone();
+    let id = stored.id.clone();
+    match verb {
+        Verb::Deliver => RinnsalError::DeliveryRejected {
+            source_name: name,
+            source_id: id,
+            item_id: item_id.expect("deliver names an item").to_string(),
             status,
             body,
         },
-        other => RinnsalError::ListingClient {
-            source_name: stored.name.clone(),
-            source_id: stored.id.clone(),
-            source: Box::new(other),
+        Verb::Delete => RinnsalError::DeletionRejected {
+            source_name: name,
+            source_id: id,
+            item_id: item_id.expect("delete names an item").to_string(),
+            status,
+            body,
         },
+        Verb::List => RinnsalError::ListingRejected {
+            source_name: name,
+            source_id: id,
+            status,
+            body,
+        },
+        Verb::Patch => unreachable!("the paperless Rinnsal does not patch"),
+    }
+}
+
+fn transport(
+    stored: &StoredSource,
+    verb: Verb,
+    item_id: Option<&str>,
+    source: ClientError,
+) -> RinnsalError {
+    let name = stored.name.clone();
+    let id = stored.id.clone();
+    let source = Box::new(source);
+    match verb {
+        Verb::Deliver => RinnsalError::DeliveryClient {
+            source_name: name,
+            source_id: id,
+            item_id: item_id.expect("deliver names an item").to_string(),
+            source,
+        },
+        Verb::Delete => RinnsalError::DeletionClient {
+            source_name: name,
+            source_id: id,
+            item_id: item_id.expect("delete names an item").to_string(),
+            source,
+        },
+        Verb::List => RinnsalError::ListingClient {
+            source_name: name,
+            source_id: id,
+            source,
+        },
+        Verb::Patch => unreachable!("the paperless Rinnsal does not patch"),
     }
 }
 
 /// Whether the pond's item for one document still matches the archive's list
-/// entry: the same version, and the hash the archive's checksum already gives
-/// when that checksum is usable (REQ-120). A hash the archive cannot supply
-/// without the file does not make the item stale here; the file is read only
-/// for a document that needs delivering, so an unchanged one is recognised
-/// without it.
-fn stored_item_is_current(item: &ItemSummary, listed: &ArchiveDocument) -> bool {
+/// entry: the same version, the hash the archive's checksum already gives
+/// when that checksum is usable (REQ-120), the author, tags, container and
+/// document type [`document::item`] would store, and the locator for the
+/// configured archive URL. A hash the archive cannot supply without the file
+/// does not make the item stale here; the file is read only for a document
+/// that needs delivering, so an unchanged one is recognised without it.
+fn stored_item_is_current(item: &ItemSummary, listed: &ArchiveDocument, archive_url: &str) -> bool {
     if item.version != listed.modified {
         return false;
     }
-    match listed.original_checksum.as_deref() {
-        Some(checksum) if document::is_sha256_hex(checksum) => {
-            let checksum = checksum.to_ascii_lowercase();
-            item.content_hash.as_deref() == Some(checksum.as_str())
+    let checksum_matches = match listed
+        .original_checksum
+        .as_deref()
+        .and_then(ContentHash::recognize)
+    {
+        Some(checksum) => {
+            item.content_hash
+                .as_deref()
+                .and_then(ContentHash::recognize)
+                == Some(checksum)
         }
-        _ => true,
-    }
+        // A checksum the recognizer does not accept is not decided here. The
+        // file, and the SHA-256 of its bytes, is read only when delivering.
+        None => true,
+    };
+    checksum_matches
+        && stored_names_match(item, listed)
+        && item.locator.as_deref() == Some(locator(archive_url, listed.id).as_str())
+}
+
+/// Whether the stored author, tags, container and document type are the names
+/// [`document::item`] would store from this list entry. The list already
+/// carries those names.
+fn stored_names_match(item: &ItemSummary, listed: &ArchiveDocument) -> bool {
+    let author = listed
+        .correspondent
+        .as_ref()
+        .and_then(ArchiveDocument::reference_name)
+        .unwrap_or_default();
+    let container = listed
+        .storage_path
+        .as_ref()
+        .and_then(ArchiveDocument::reference_name)
+        .unwrap_or_default();
+    let document_type = listed
+        .document_type
+        .as_ref()
+        .and_then(ArchiveDocument::reference_name);
+    item.author.as_deref().unwrap_or("") == author
+        && item.container.as_deref().unwrap_or("") == container
+        && item.tags == tag_names(listed)
+        && item
+            .fields
+            .get(DOCUMENT_TYPE_FIELD)
+            .and_then(serde_json::Value::as_str)
+            == document_type.as_deref()
 }
 
 /// The stored items no longer in the archive's visible list. The items of a
@@ -614,6 +710,98 @@ mod tests {
             assert!(message.contains("rejected its token"));
             assert!(!message.contains("tok_synthetic_never_printed"));
         }
+    }
+
+    // A refused token on deliver is the same source refusal as on the list.
+    // Deliver's status arrives on the response; the list's arrives as
+    // `UnexpectedStatus`. Both name this source.
+    #[test]
+    fn a_refused_token_on_list_and_deliver_names_the_source() {
+        for status in [401u16, 403] {
+            let body = "{\"error\":\"nope\"}".to_string();
+            let delivered = delivery_failure(
+                &source(),
+                "doc-1",
+                Ok(hausteich_client::ClientResponse {
+                    status,
+                    body: body.as_bytes().to_vec(),
+                    content_type: None,
+                    retry_after: None,
+                }),
+            )
+            .expect_err("a refused delivery");
+            assert_token_refusal(&delivered, status);
+            let listed = listing_failure(
+                &source(),
+                ClientError::UnexpectedStatus {
+                    status,
+                    body: body.clone(),
+                },
+            );
+            assert_token_refusal(&listed, status);
+            let delivered_as_error = delivery_failure(
+                &source(),
+                "doc-1",
+                Err(ClientError::UnexpectedStatus { status, body }),
+            )
+            .expect_err("a refused delivery reported as a client error");
+            assert_token_refusal(&delivered_as_error, status);
+        }
+    }
+
+    fn assert_token_refusal(error: &RinnsalError, status: u16) {
+        assert!(
+            matches!(
+                error,
+                RinnsalError::SourceTokenRejected {
+                    source_name,
+                    source_id,
+                    status: rejected,
+                    ..
+                } if source_name == "paperless"
+                    && source_id == "src_paperless"
+                    && *rejected == status
+            ),
+            "a {status} is the source's token refusal: {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.starts_with("source \"paperless\" (src_paperless)"),
+            "the message names the source: {message}"
+        );
+        assert!(message.contains("rejected its token"));
+        assert!(!message.contains("tok_synthetic_never_printed"));
+    }
+
+    #[test]
+    fn a_rejected_delivery_names_the_source_and_the_item() {
+        let error = delivery_failure(
+            &source(),
+            "doc-1",
+            Ok(hausteich_client::ClientResponse {
+                status: 422,
+                body: b"no".to_vec(),
+                content_type: None,
+                retry_after: None,
+            }),
+        )
+        .expect_err("422 rejects the delivery");
+        assert!(
+            matches!(
+                &error,
+                RinnsalError::DeliveryRejected {
+                    source_name,
+                    source_id,
+                    item_id,
+                    status: 422,
+                    body,
+                } if source_name == "paperless"
+                    && source_id == "src_paperless"
+                    && item_id == "doc-1"
+                    && body == "no"
+            ),
+            "{error:?}"
+        );
     }
 
     // TC-47: a listing that fails for any other reason stays a listing error;

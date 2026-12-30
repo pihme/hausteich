@@ -1,9 +1,7 @@
-mod common;
-
 use std::time::Duration;
 
-use common::TestServer;
 use hausteich_client::{ClientError, PinnedClient};
+use hausteich_test_pond::TestPond;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -25,8 +23,8 @@ fn colon_hex(hex: &str) -> String {
 // rejects a different fingerprint. Read endpoints are open without a token.
 #[tokio::test]
 async fn tc_10_tc_86_https_self_signed_certificate_and_fingerprint_pinning() {
-    let ts = TestServer::start().await;
-    let fingerprint = ts.server.fingerprint();
+    let ts = TestPond::start().await;
+    let fingerprint = ts.fingerprint();
     assert_eq!(fingerprint.len(), 64);
     assert!(fingerprint
         .chars()
@@ -64,7 +62,7 @@ async fn tc_10_tc_86_https_self_signed_certificate_and_fingerprint_pinning() {
 
     // A client configured with the right fingerprint connects; colon-separated
     // fingerprints are accepted too.
-    let pinned = PinnedClient::new(&ts.server.base_url(), &fingerprint).expect("pinned client");
+    let pinned = PinnedClient::new(&ts.base_url(), &fingerprint).expect("pinned client");
     assert_eq!(
         pinned
             .get("/v1/tls-fingerprint")
@@ -74,7 +72,7 @@ async fn tc_10_tc_86_https_self_signed_certificate_and_fingerprint_pinning() {
         200
     );
     let colon_pinned =
-        PinnedClient::new(&ts.server.base_url(), &colon_hex(&fingerprint)).expect("colon client");
+        PinnedClient::new(&ts.base_url(), &colon_hex(&fingerprint)).expect("colon client");
     assert_eq!(
         colon_pinned
             .get("/v1/tls-fingerprint")
@@ -89,8 +87,7 @@ async fn tc_10_tc_86_https_self_signed_certificate_and_fingerprint_pinning() {
     let last = wrong.last_mut().expect("non-empty fingerprint");
     *last = if *last == b'0' { b'1' } else { b'0' };
     let wrong = String::from_utf8(wrong).expect("hex is ASCII");
-    let mismatched =
-        PinnedClient::new(&ts.server.base_url(), &wrong).expect("configuration is valid");
+    let mismatched = PinnedClient::new(&ts.base_url(), &wrong).expect("configuration is valid");
     let error = mismatched
         .get("/v1/tls-fingerprint")
         .await
@@ -109,8 +106,8 @@ async fn tc_10_tc_86_https_self_signed_certificate_and_fingerprint_pinning() {
 // response and no data.
 #[tokio::test]
 async fn tc_86_plain_http_is_not_served() {
-    let ts = TestServer::start().await;
-    let addr = ts.server.local_addr();
+    let ts = TestPond::start().await;
+    let addr = ts.local_addr();
     let mut stream = TcpStream::connect(addr).await.expect("TCP connect");
     stream
         .write_all(
@@ -137,13 +134,13 @@ async fn tc_86_plain_http_is_not_served() {
 // the fingerprint stays stable.
 #[tokio::test]
 async fn tc_10_certificate_is_generated_once_and_reused() {
-    let first = TestServer::start().await;
-    let fingerprint = first.server.fingerprint();
+    let first = TestPond::start().await;
+    let fingerprint = first.fingerprint();
     let cert_before = std::fs::read(first.data_dir.join("tls-cert.pem")).expect("cert");
     let key_before = std::fs::read(first.data_dir.join("tls-key.pem")).expect("key");
 
     let second = first.restart().await;
-    assert_eq!(second.server.fingerprint(), fingerprint);
+    assert_eq!(second.fingerprint(), fingerprint);
     assert_eq!(
         std::fs::read(second.data_dir.join("tls-cert.pem")).expect("cert"),
         cert_before

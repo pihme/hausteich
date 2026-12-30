@@ -1,7 +1,5 @@
-mod common;
-
-use common::TestServer;
 use hausteich_client::{ProposedSource, RegistrationState};
+use hausteich_test_pond::TestPond;
 
 fn proposed(name: &str, kind: &str) -> ProposedSource {
     ProposedSource {
@@ -15,7 +13,7 @@ fn proposed(name: &str, kind: &str) -> ProposedSource {
 // a server restart.
 #[tokio::test]
 async fn tc_08_tc_96_sqlite_schema_wal_and_persistence() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let registration = ts
         .client
         .register(
@@ -77,29 +75,13 @@ async fn tc_08_tc_96_sqlite_schema_wal_and_persistence() {
         assert_eq!(source_count, 0, "no sources exist before approval");
     }
 
-    let approved = ts
-        .client
-        .post_form(
-            &format!("/admin/registrations/{}", registration.registration_id),
-            &[
-                ("action", "approve"),
-                ("source_0_name", "Personal"),
-                ("source_1_name", "Work"),
-            ],
+    let expected_sources = ts
+        .approve(
+            &registration.registration_id,
+            &registration.secret,
+            &["Personal", "Work"],
         )
-        .await
-        .expect("approval succeeds");
-    assert_eq!(approved.status, 303);
-
-    let expected_sources = match ts
-        .client
-        .poll_registration(&registration.registration_id, &registration.secret)
-        .await
-        .expect("poll succeeds")
-    {
-        RegistrationState::Approved { sources } => sources,
-        other => panic!("expected approved, got {other:?}"),
-    };
+        .await;
 
     {
         let conn = rusqlite::Connection::open(&db_path).expect("open database");
@@ -151,30 +133,19 @@ async fn tc_08_tc_96_sqlite_schema_wal_and_persistence() {
 // its decoded bytes, so its hash is that same stored version (REQ-104, REQ-120).
 #[tokio::test]
 async fn tc_120_a_database_without_the_hash_gains_the_column_and_stays_readable() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let registration = ts
         .client
         .register("imap-home", &[proposed("Personal", "mail")])
         .await
         .expect("registration succeeds");
-    let approved = ts
-        .client
-        .post_form(
-            &format!("/admin/registrations/{}", registration.registration_id),
-            &[("action", "approve"), ("source_0_name", "Personal")],
+    let sources = ts
+        .approve(
+            &registration.registration_id,
+            &registration.secret,
+            &["Personal"],
         )
-        .await
-        .expect("approval succeeds");
-    assert_eq!(approved.status, 303);
-    let sources = match ts
-        .client
-        .poll_registration(&registration.registration_id, &registration.secret)
-        .await
-        .expect("poll succeeds")
-    {
-        RegistrationState::Approved { sources } => sources,
-        other => panic!("expected approved, got {other:?}"),
-    };
+        .await;
     let source = &sources[0];
 
     let message_version = "v2-dc1a5c3b3a6f0e2d8f4b7a9c1e5d3f2a0b8c6d4e2f0a1b3c5d7e9f1a3b5c7d9e";
@@ -209,8 +180,8 @@ async fn tc_120_a_database_without_the_hash_gains_the_column_and_stays_readable(
         .expect("attachment delivery");
     assert_eq!(put.status, 201, "body: {}", put.text());
 
-    ts.server.shutdown().await;
-    let data_dir = ts.data_dir.clone();
+    let parked = ts.shutdown().await;
+    let data_dir = parked.data_dir.clone();
     let db_path = data_dir.join("hausteich.sqlite3");
 
     // Rewrite the database into the shape this release's predecessor wrote:
@@ -247,7 +218,7 @@ async fn tc_120_a_database_without_the_hash_gains_the_column_and_stays_readable(
 
     // The server opens that database: the column and its index are added, and
     // the stored text is readable.
-    let ts = TestServer::start_in(&data_dir).await;
+    let ts = TestPond::start_in(&data_dir).await;
     {
         let conn = rusqlite::Connection::open(&db_path).expect("open database");
         let indexes: Vec<String> = conn
@@ -376,7 +347,7 @@ async fn tc_120_a_database_without_the_hash_gains_the_column_and_stays_readable(
 // proposed sources unchanged, and approving it later still works.
 #[tokio::test]
 async fn tc_07_invalid_admin_edit_changes_nothing() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let registration = ts
         .client
         .register("imap-home", &[proposed("INBOX", "mail")])
@@ -421,7 +392,7 @@ async fn tc_07_invalid_admin_edit_changes_nothing() {
 // name still denies the pending registration.
 #[tokio::test]
 async fn deny_ignores_empty_and_whitespace_source_names() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
 
     let empty = ts
         .client

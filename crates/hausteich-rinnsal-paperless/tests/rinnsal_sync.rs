@@ -10,7 +10,7 @@ mod common;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use common::{MockDocument, MockPaperless, TestHausteich, TOKEN};
+use common::{MockDocument, MockPaperless, TOKEN};
 use hausteich_client::{ItemSummary, ProposedSource};
 use hausteich_rinnsal_paperless::config::{PaperlessConfig, RinnsalConfig};
 use hausteich_rinnsal_paperless::hausteich_rinnsal::hash::sha256_hex;
@@ -18,14 +18,15 @@ use hausteich_rinnsal_paperless::rinnsal::{
     RegistrationDecision, Rinnsal, RinnsalError, SyncReport,
 };
 use hausteich_rinnsal_paperless::state::{RinnsalState, StoredSource};
+use hausteich_test_pond::TestPond;
 use serde_json::{json, Value};
 
-fn config(ts: &TestHausteich, paperless: &MockPaperless) -> RinnsalConfig {
+fn config(ts: &TestPond, paperless: &MockPaperless) -> RinnsalConfig {
     RinnsalConfig {
         server_url: ts.base_url(),
         fingerprint: ts.fingerprint(),
         rinnsal_name: "paperless".to_string(),
-        state_file: ts.dir.path().join("state").join("paperless.json"),
+        state_file: ts.data_dir.join("state").join("paperless.json"),
         poll_interval_ms: 10,
         sync_interval_secs: 300,
         paperless: PaperlessConfig {
@@ -36,13 +37,12 @@ fn config(ts: &TestHausteich, paperless: &MockPaperless) -> RinnsalConfig {
 }
 
 /// Registers the Rinnsal and approves it in the admin UI, as the owner does.
-async fn registered(ts: &TestHausteich, config: &RinnsalConfig) -> RinnsalState {
+async fn registered(ts: &TestPond, config: &RinnsalConfig) -> RinnsalState {
     let rinnsal = Rinnsal::new(config.clone()).expect("rinnsal");
     let pending =
         tokio::spawn(async move { rinnsal.load_or_register(Duration::from_millis(10)).await });
     let registration_id = ts.wait_for_pending_registration().await;
-    ts.decide_registration(&registration_id, "approve", &[("paperless", "document")])
-        .await;
+    ts.decide(&registration_id, "approve", &["paperless"]).await;
     match tokio::time::timeout(Duration::from_secs(5), pending)
         .await
         .expect("registration finishes")
@@ -65,14 +65,14 @@ fn write_state(config: &RinnsalConfig, source: StoredSource) -> RinnsalState {
     state
 }
 
-async fn pond_items(ts: &TestHausteich, source_id: &str) -> Vec<ItemSummary> {
+async fn pond_items(ts: &TestPond, source_id: &str) -> Vec<ItemSummary> {
     ts.client
         .list_all_items(source_id)
         .await
         .expect("pond item list")
 }
 
-async fn stored_item(ts: &TestHausteich, source_id: &str, item_id: &str) -> Value {
+async fn stored_item(ts: &TestPond, source_id: &str, item_id: &str) -> Value {
     let response = ts
         .client
         .get_item(source_id, item_id)
@@ -88,7 +88,7 @@ async fn stored_item(ts: &TestHausteich, source_id: &str, item_id: &str) -> Valu
 // upload's hash. A second sync writes nothing.
 #[tokio::test]
 async fn tc_47_tc_48_tc_49_register_one_document_source_and_deliver() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mut invoice = MockDocument::new(2, "Invoice 2026-03", b"%PDF-1.4 invoice".to_vec());
     invoice.original_checksum = Some("b".repeat(64));
     let mut trashed = MockDocument::new(3, "In the bin", b"%PDF-1.4 bin".to_vec());
@@ -105,8 +105,7 @@ async fn tc_47_tc_48_tc_49_register_one_document_source_and_deliver() {
     let pending =
         tokio::spawn(async move { rinnsal.load_or_register(Duration::from_millis(10)).await });
     let registration_id = ts.wait_for_pending_registration().await;
-    ts.decide_registration(&registration_id, "approve", &[("paperless", "document")])
-        .await;
+    ts.decide(&registration_id, "approve", &["paperless"]).await;
     let state = match tokio::time::timeout(Duration::from_secs(5), pending)
         .await
         .expect("registration finishes")
@@ -206,7 +205,7 @@ async fn tc_47_tc_48_tc_49_register_one_document_source_and_deliver() {
 // replaces its pond item, and one item per document id is kept.
 #[tokio::test]
 async fn tc_48_the_version_is_the_modification_time_and_one_item_per_id() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let paperless =
         MockPaperless::start(vec![MockDocument::new(1, "Offer", b"%PDF-1.4 v1".to_vec())]).await;
     let config = config(&ts, &paperless);
@@ -233,7 +232,7 @@ async fn tc_48_the_version_is_the_modification_time_and_one_item_per_id() {
 // a document restored from the trash is delivered again.
 #[tokio::test]
 async fn tc_48_trash_deletes_and_restore_delivers_again() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let paperless = MockPaperless::start(vec![
         MockDocument::new(1, "Kept", b"%PDF-1.4 kept".to_vec()),
         MockDocument::new(2, "Trashed", b"%PDF-1.4 trashed".to_vec()),
@@ -306,7 +305,7 @@ async fn tc_48_trash_deletes_and_restore_delivers_again() {
 // the upload, and the hash is not written back: the archive sees reads only.
 #[tokio::test]
 async fn tc_120_the_hash_falls_back_to_the_upload_and_is_not_written_back() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mut document = MockDocument::new(4, "Upload signed elsewhere", b"%PDF-1.4 bytes".to_vec());
     document.original_checksum = Some("5f2a".to_string());
     let paperless = MockPaperless::start(vec![document]).await;
@@ -334,6 +333,423 @@ async fn tc_120_the_hash_falls_back_to_the_upload_and_is_not_written_back() {
     );
 }
 
+// TC-49: a 404 for one referenced id (correspondent, document type, storage
+// path or tag) does not fail the sync. That reference has no name. The
+// document that carried it is still delivered, and so are the others.
+#[tokio::test]
+async fn tc_49_a_dangling_reference_is_empty_and_does_not_fail_the_sync() {
+    let ts = TestPond::start().await;
+    let mut kept = MockDocument::new(1, "Kept", b"%PDF-1.4 kept".to_vec());
+    kept.correspondent = Some((2, "Alice".to_string()));
+    kept.document_type = Some((3, "Invoice".to_string()));
+    kept.storage_path = Some((4, "Heating".to_string()));
+    kept.tags = vec![(5, "house".to_string())];
+
+    let mut dangling = MockDocument::new(2, "Dangling", b"%PDF-1.4 dangling".to_vec());
+    dangling.dangling_correspondent = Some(20);
+    dangling.dangling_document_type = Some(30);
+    dangling.dangling_storage_path = Some(40);
+    dangling.tags = vec![(5, "house".to_string())];
+    dangling.dangling_tags = vec![99];
+
+    let paperless = MockPaperless::start(vec![kept, dangling]).await;
+    let config = config(&ts, &paperless);
+    let state = registered(&ts, &config).await;
+    let rinnsal = Rinnsal::new(config).expect("rinnsal");
+    let source_id = state.sources[0].id.clone();
+
+    let report = rinnsal
+        .sync_once(&state)
+        .await
+        .expect("a 404 for one referenced id does not fail the sync");
+    assert_eq!(
+        report,
+        SyncReport {
+            documents: 2,
+            delivered: 2,
+            deleted: 0,
+            unchanged: 0,
+        }
+    );
+
+    let mut ids: Vec<String> = pond_items(&ts, &source_id)
+        .await
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, vec!["1".to_string(), "2".to_string()]);
+
+    let kept_item = stored_item(&ts, &source_id, "1").await;
+    assert_eq!(kept_item["author"], json!("Alice"));
+    assert_eq!(kept_item["container"], json!("Heating"));
+    assert_eq!(kept_item["tags"], json!(["house"]));
+    assert_eq!(kept_item["fields"]["document_type"], json!("Invoice"));
+
+    let delivered = stored_item(&ts, &source_id, "2").await;
+    assert_eq!(delivered["title"], json!("Dangling"));
+    assert_eq!(
+        delivered["text"],
+        json!("Extracted text of Dangling."),
+        "the document that carried the dangling ids is still delivered"
+    );
+    assert_eq!(
+        delivered["author"],
+        json!(""),
+        "a missing correspondent has no name"
+    );
+    assert_eq!(
+        delivered["container"],
+        json!(""),
+        "a missing storage path has no name"
+    );
+    assert_eq!(
+        delivered["tags"],
+        json!(["house"]),
+        "a missing tag has no name and the tag that resolved stays"
+    );
+    assert!(
+        delivered["fields"].get("document_type").is_none(),
+        "a missing document type has no name: {}",
+        delivered["fields"]
+    );
+    assert!(paperless.writes().is_empty(), "the archive is only read");
+    assert!(
+        paperless.unexpected().is_empty(),
+        "a dangling reference is a path the Rinnsal reads: {:?}",
+        paperless.unexpected()
+    );
+}
+
+// TC-49: renaming or deleting a correspondent, tag, storage path or document
+// type delivers the stored item again. The archive leaves `modified` as it is.
+#[tokio::test]
+async fn tc_49_a_renamed_or_deleted_name_is_delivered_again() {
+    let ts = TestPond::start().await;
+    let mut document = MockDocument::new(1, "Jahresabrechnung", b"%PDF-1.4 abrechnung".to_vec());
+    document.original_checksum = Some("ab".repeat(32));
+    document.correspondent = Some((2, "Stadtwerke Leipzig".to_string()));
+    document.document_type = Some((3, "Rechnung".to_string()));
+    document.storage_path = Some((4, "Wohnung/Heizung".to_string()));
+    document.tags = vec![
+        (5, "energie".to_string()),
+        (6, "prüfen".to_string()),
+        (7, "wird-geloescht".to_string()),
+    ];
+    let paperless = MockPaperless::start(vec![document]).await;
+    let config = config(&ts, &paperless);
+    let state = registered(&ts, &config).await;
+    let rinnsal = Rinnsal::new(config).expect("rinnsal");
+    let source_id = state.sources[0].id.clone();
+
+    let report = rinnsal.sync_once(&state).await.expect("first sync");
+    assert_eq!(
+        report,
+        SyncReport {
+            documents: 1,
+            delivered: 1,
+            deleted: 0,
+            unchanged: 0,
+        }
+    );
+    let stored = stored_item(&ts, &source_id, "1").await;
+    assert_eq!(stored["version"], json!("2026-03-01T10:26:53Z"));
+    assert_eq!(stored["author"], json!("Stadtwerke Leipzig"));
+    assert_eq!(stored["container"], json!("Wohnung/Heizung"));
+    assert_eq!(
+        stored["tags"],
+        json!(["energie", "prüfen", "wird-geloescht"])
+    );
+    assert_eq!(stored["fields"]["document_type"], json!("Rechnung"));
+    assert_eq!(stored["content_hash"], json!("ab".repeat(32)));
+
+    // The archive renames every name and does not touch `modified`.
+    paperless.update(1, |document| {
+        document.correspondent = Some((2, "Stadtwerke neu".to_string()));
+        document.document_type = Some((3, "Rechnung neu".to_string()));
+        document.storage_path = Some((4, "Wohnung/Heizung neu".to_string()));
+        document.tags = vec![
+            (5, "Energie neu".to_string()),
+            (6, "prüfen".to_string()),
+            (7, "wird-geloescht".to_string()),
+        ];
+    });
+    assert_eq!(
+        paperless.document(1).modified,
+        "2026-03-01T10:26:53Z",
+        "a renamed name does not change modified"
+    );
+    let report = rinnsal.sync_once(&state).await.expect("sync after rename");
+    assert_eq!(
+        report,
+        SyncReport {
+            documents: 1,
+            delivered: 1,
+            deleted: 0,
+            unchanged: 0,
+        },
+        "a renamed name is delivered again"
+    );
+    let renamed = stored_item(&ts, &source_id, "1").await;
+    assert_eq!(renamed["version"], json!("2026-03-01T10:26:53Z"));
+    assert_eq!(renamed["author"], json!("Stadtwerke neu"));
+    assert_eq!(renamed["container"], json!("Wohnung/Heizung neu"));
+    assert_eq!(
+        renamed["tags"],
+        json!(["Energie neu", "prüfen", "wird-geloescht"])
+    );
+    assert_eq!(renamed["fields"]["document_type"], json!("Rechnung neu"));
+
+    // The correspondent, the storage path, the document type and the tag
+    // `wird-geloescht` are gone. `modified` stays.
+    paperless.update(1, |document| {
+        document.correspondent = None;
+        document.document_type = None;
+        document.storage_path = None;
+        document.tags = vec![(5, "Energie neu".to_string()), (6, "prüfen".to_string())];
+    });
+    assert_eq!(paperless.document(1).modified, "2026-03-01T10:26:53Z");
+    let report = rinnsal.sync_once(&state).await.expect("sync after delete");
+    assert_eq!(
+        report,
+        SyncReport {
+            documents: 1,
+            delivered: 1,
+            deleted: 0,
+            unchanged: 0,
+        },
+        "a deleted name is delivered again"
+    );
+    let deleted = stored_item(&ts, &source_id, "1").await;
+    assert_eq!(deleted["version"], json!("2026-03-01T10:26:53Z"));
+    assert_eq!(
+        deleted["author"],
+        json!(""),
+        "a deleted correspondent is an empty author"
+    );
+    assert_eq!(
+        deleted["container"],
+        json!(""),
+        "a deleted storage path is an empty container"
+    );
+    assert_eq!(
+        deleted["tags"],
+        json!(["Energie neu", "prüfen"]),
+        "a deleted tag is gone and the others stay in archive order"
+    );
+    assert!(
+        deleted["fields"].get("document_type").is_none(),
+        "a deleted document type is absent: {}",
+        deleted["fields"]
+    );
+
+    let report = rinnsal
+        .sync_once(&state)
+        .await
+        .expect("sync with no further name change");
+    assert_eq!(
+        report,
+        SyncReport {
+            documents: 1,
+            delivered: 0,
+            deleted: 0,
+            unchanged: 1,
+        }
+    );
+    let quiet = stored_item(&ts, &source_id, "1").await;
+    assert_eq!(quiet["author"], json!(""));
+    assert_eq!(quiet["container"], json!(""));
+    assert_eq!(quiet["tags"], json!(["Energie neu", "prüfen"]));
+    assert!(quiet["fields"].get("document_type").is_none());
+    assert!(paperless.writes().is_empty(), "the archive is only read");
+    assert!(
+        paperless.unexpected().is_empty(),
+        "only the paths the Rinnsal reads: {:?}",
+        paperless.unexpected()
+    );
+}
+
+// TC-49: after `paperless.url` changes, every stored document uses the new
+// base, including one whose `modified` did not change. A changed document and
+// a new document already receive the new URL. The next sync with the same URL
+// leaves that unchanged document alone. The archive sees no writes.
+#[tokio::test]
+async fn tc_49_a_changed_archive_url_replaces_every_stored_locator() {
+    let ts = TestPond::start().await;
+    let mut kept = MockDocument::new(1, "Kept notice", b"%PDF-1.4 kept".to_vec());
+    kept.modified = "2026-03-01T10:26:53Z".to_string();
+    let changed = MockDocument::new(2, "Old title", b"%PDF-1.4 old".to_vec());
+    let paperless = MockPaperless::start(vec![kept, changed]).await;
+    let port = paperless
+        .base_url()
+        .rsplit_once(':')
+        .expect("host and port")
+        .1
+        .to_string();
+    let mut subpath_config = config(&ts, &paperless);
+    subpath_config.paperless.url = format!("http://127.0.0.1:{port}/subpath");
+    let state = registered(&ts, &subpath_config).await;
+    let source_id = state.sources[0].id.clone();
+    let rinnsal = Rinnsal::new(subpath_config.clone()).expect("rinnsal");
+
+    let report = rinnsal.sync_once(&state).await.expect("first sync");
+    assert_eq!(
+        report,
+        SyncReport {
+            documents: 2,
+            delivered: 2,
+            deleted: 0,
+            unchanged: 0,
+        }
+    );
+    let kept_item = stored_item(&ts, &source_id, "1").await;
+    let changed_item = stored_item(&ts, &source_id, "2").await;
+    assert_eq!(
+        kept_item["locator"],
+        json!(format!("http://127.0.0.1:{port}/subpath/documents/1/"))
+    );
+    assert_eq!(
+        changed_item["locator"],
+        json!(format!("http://127.0.0.1:{port}/subpath/documents/2/"))
+    );
+    assert_eq!(kept_item["version"], json!("2026-03-01T10:26:53Z"));
+
+    paperless.update(2, |document| {
+        document.title = "New title".to_string();
+        document.modified = "2026-04-02T11:00:00Z".to_string();
+    });
+    paperless.add(MockDocument::new(
+        3,
+        "New meter reading",
+        b"%PDF-1.4 new".to_vec(),
+    ));
+    let mut root_config = subpath_config;
+    root_config.paperless.url = format!("http://127.0.0.1:{port}");
+    let rinnsal = Rinnsal::new(root_config).expect("rinnsal for the root url");
+    rinnsal
+        .sync_once(&state)
+        .await
+        .expect("sync after the archive url changes");
+
+    let kept_item = stored_item(&ts, &source_id, "1").await;
+    let changed_item = stored_item(&ts, &source_id, "2").await;
+    let new_item = stored_item(&ts, &source_id, "3").await;
+    assert_eq!(
+        changed_item["locator"],
+        json!(format!("http://127.0.0.1:{port}/documents/2/")),
+        "a changed document stores the new base"
+    );
+    assert_eq!(changed_item["title"], json!("New title"));
+    assert_eq!(changed_item["version"], json!("2026-04-02T11:00:00Z"));
+    assert_eq!(
+        new_item["locator"],
+        json!(format!("http://127.0.0.1:{port}/documents/3/")),
+        "a new document stores the new base"
+    );
+    assert_eq!(new_item["title"], json!("New meter reading"));
+    assert_eq!(
+        kept_item["locator"],
+        json!(format!("http://127.0.0.1:{port}/documents/1/")),
+        "an unchanged document stores the new base"
+    );
+    assert_eq!(
+        kept_item["version"],
+        json!("2026-03-01T10:26:53Z"),
+        "modified stays the version"
+    );
+
+    let report = rinnsal
+        .sync_once(&state)
+        .await
+        .expect("sync with the same root url");
+    assert_eq!(
+        report,
+        SyncReport {
+            documents: 3,
+            delivered: 0,
+            deleted: 0,
+            unchanged: 3,
+        },
+        "the document whose modified did not change is unchanged"
+    );
+    let kept_item = stored_item(&ts, &source_id, "1").await;
+    assert_eq!(kept_item["version"], json!("2026-03-01T10:26:53Z"));
+    assert_eq!(
+        kept_item["locator"],
+        json!(format!("http://127.0.0.1:{port}/documents/1/"))
+    );
+    assert!(paperless.writes().is_empty(), "the archive sees no writes");
+    assert!(
+        paperless.unexpected().is_empty(),
+        "a subpath read is a path the Rinnsal uses: {:?}",
+        paperless.unexpected()
+    );
+}
+
+// TC-120: an archive checksum and the stored hash are the same content hash
+// when they are the same 64 hex characters, ignoring letter case. The upload
+// is not read again just to settle the case.
+#[tokio::test]
+async fn tc_120_letter_case_does_not_make_a_stored_checksum_stale() {
+    let ts = TestPond::start().await;
+    let mut document = MockDocument::new(1, "Offer", b"%PDF-1.4 offer".to_vec());
+    let checksum = "AB".repeat(32);
+    document.original_checksum = Some(checksum.clone());
+    let paperless = MockPaperless::start(vec![document]).await;
+    let config = config(&ts, &paperless);
+    let state = registered(&ts, &config).await;
+    let rinnsal = Rinnsal::new(config).expect("rinnsal");
+    let source = &state.sources[0];
+
+    let report = rinnsal.sync_once(&state).await.expect("first sync");
+    assert_eq!(report.delivered, 1);
+    let stored = stored_item(&ts, &source.id, "1").await;
+    assert_eq!(
+        stored["content_hash"],
+        json!("ab".repeat(32)),
+        "delivery stores the checksum in lowercase"
+    );
+
+    let patched = ts
+        .client
+        .patch_item(
+            &source.id,
+            "1",
+            &source.token,
+            &json!({ "content_hash": checksum }),
+        )
+        .await
+        .expect("patch");
+    assert_eq!(patched.status, 200, "body: {}", patched.text());
+    let stored = stored_item(&ts, &source.id, "1").await;
+    assert_eq!(
+        stored["content_hash"],
+        json!(checksum),
+        "the stored letter case stays as given"
+    );
+
+    let before = paperless.requests().len();
+    let report = rinnsal.sync_once(&state).await.expect("second sync");
+    assert_eq!(
+        report,
+        SyncReport {
+            documents: 1,
+            delivered: 0,
+            deleted: 0,
+            unchanged: 1,
+        },
+        "the same 64 hex characters are still current"
+    );
+    let later = paperless.requests();
+    assert!(
+        later[before..]
+            .iter()
+            .all(|request| !request.path().contains("download")),
+        "a case difference does not read the upload: {:?}",
+        &later[before..]
+    );
+}
+
 // TC-47: a listing refused with 401 or 403 is the source's own token refusal,
 // naming the source, not a bare client error. The listing is the first call the
 // sync makes, with the source's token, and nobody but this Rinnsal knows which
@@ -345,7 +761,7 @@ async fn tc_120_the_hash_falls_back_to_the_upload_and_is_not_written_back() {
 // real list route, and the archive is a stand-in it must not reach.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_listing_token_refusal_names_the_source() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let source = approve_one(&ts, "paperless").await;
     let other = approve_one(&ts, "paperless-other").await;
     assert_ne!(source.id, other.id);
@@ -430,7 +846,7 @@ fn expected_status(token: &str, own: &str, other: &str) -> u16 {
 
 /// Registers one Rinnsal with one proposed source, approves it as the owner and
 /// returns the approved source.
-async fn approve_one(ts: &TestHausteich, name: &str) -> hausteich_client::ApprovedSource {
+async fn approve_one(ts: &TestPond, name: &str) -> hausteich_client::ApprovedSource {
     let registration = ts
         .client
         .register(
@@ -443,8 +859,7 @@ async fn approve_one(ts: &TestHausteich, name: &str) -> hausteich_client::Approv
         .await
         .expect("registration");
     let registration_id = ts.wait_for_pending_registration().await;
-    ts.decide_registration(&registration_id, "approve", &[(name, "document")])
-        .await;
+    ts.decide(&registration_id, "approve", &[name]).await;
     let decision = ts
         .client
         .wait_for_decision(&registration, Duration::from_millis(10))
@@ -464,7 +879,7 @@ async fn approve_one(ts: &TestHausteich, name: &str) -> hausteich_client::Approv
 // answered gone.
 #[tokio::test]
 async fn tc_47_the_binary_delivers_once_and_serves_the_upload() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let upload = b"%PDF-1.4 the original upload".to_vec();
     let paperless =
         MockPaperless::start(vec![MockDocument::new(11, "Binary run", upload.clone())]).await;
@@ -485,8 +900,7 @@ async fn tc_47_the_binary_delivers_once_and_serves_the_upload() {
         .spawn()
         .expect("spawn the paperless binary");
     let registration_id = ts.wait_for_pending_registration().await;
-    ts.decide_registration(&registration_id, "approve", &[("paperless", "document")])
-        .await;
+    ts.decide(&registration_id, "approve", &["paperless"]).await;
     let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
         .await
         .expect("the binary exits after one pass")
@@ -520,8 +934,8 @@ async fn tc_47_the_binary_delivers_once_and_serves_the_upload() {
         .kill_on_drop(true)
         .spawn()
         .expect("spawn the paperless binary again");
-    let online = wait_until(Duration::from_secs(10), || source_online(&ts, &source_id)).await;
-    assert!(online, "the source is online while the process runs");
+    ts.wait_for_online(&source_id, true, Duration::from_secs(10))
+        .await;
     let response = ts
         .client
         .get_original(&source_id, "11")
@@ -573,8 +987,8 @@ async fn tc_47_the_binary_delivers_once_and_serves_the_upload() {
     assert!(paperless.unexpected().is_empty());
 }
 
-fn write_config(ts: &TestHausteich, config: &RinnsalConfig) -> PathBuf {
-    let path = ts.dir.path().join("paperless-config.json");
+fn write_config(ts: &TestPond, config: &RinnsalConfig) -> PathBuf {
+    let path = ts.data_dir.join("paperless-config.json");
     std::fs::write(
         &path,
         serde_json::to_vec_pretty(config).expect("config serializes"),
@@ -584,26 +998,13 @@ fn write_config(ts: &TestHausteich, config: &RinnsalConfig) -> PathBuf {
 }
 
 /// Whether the pond holds one item of a source.
-async fn pond_has(ts: &TestHausteich, source_id: &str, item_id: &str) -> bool {
+async fn pond_has(ts: &TestPond, source_id: &str, item_id: &str) -> bool {
     ts.client
         .list_all_items(source_id)
         .await
         .expect("pond item list")
         .iter()
         .any(|item| item.id == item_id)
-}
-
-/// Whether the dashboard marks one source online.
-async fn source_online(ts: &TestHausteich, source_id: &str) -> bool {
-    let page = ts.admin_page().await;
-    let marker = format!("data-source-id=\"{source_id}\"");
-    let Some(start) = page.find(&marker) else {
-        return false;
-    };
-    let row = &page[start..];
-    let end = row.find('>').map(|end| end + 1).unwrap_or(row.len());
-    let tag = &row[..end];
-    tag.contains("data-online=\"true\"")
 }
 
 async fn wait_until<F, Fut>(timeout: Duration, mut condition: F) -> bool

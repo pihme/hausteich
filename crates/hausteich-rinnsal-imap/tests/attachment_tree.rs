@@ -3,8 +3,8 @@ mod common;
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use common::{MockImapServer, MockMailbox, MockMessage, TestHausteich};
 use hausteich_client::ItemSummary;
+use hausteich_mock_imap::{MockImapServer, MockMailbox, MockMessage};
 use hausteich_rinnsal::conversion::{
     ConversionFuture, ConversionKind, ConversionRequest, ConvertedPart, Converter, NotConfigured,
 };
@@ -12,6 +12,7 @@ use hausteich_rinnsal_imap::attachment::attachment_id;
 use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
 use hausteich_rinnsal_imap::rinnsal::Rinnsal;
 use hausteich_rinnsal_imap::state::{RinnsalState, StoredSource};
+use hausteich_test_pond::TestPond;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -87,7 +88,7 @@ fn mailbox(name: &str, port: u16) -> MailboxConfig {
 }
 
 fn config(
-    ts: &TestHausteich,
+    ts: &TestPond,
     state_file: std::path::PathBuf,
     mailboxes: Vec<MailboxConfig>,
 ) -> RinnsalConfig {
@@ -103,7 +104,7 @@ fn config(
     }
 }
 
-async fn approved_source(ts: &TestHausteich, mailbox_name: &str) -> StoredSource {
+async fn approved_source(ts: &TestPond, mailbox_name: &str) -> StoredSource {
     let registration = ts
         .client
         .register(
@@ -115,12 +116,8 @@ async fn approved_source(ts: &TestHausteich, mailbox_name: &str) -> StoredSource
         )
         .await
         .expect("register");
-    ts.decide_registration(
-        &registration.registration_id,
-        "approve",
-        &[(mailbox_name, "mail")],
-    )
-    .await;
+    ts.decide(&registration.registration_id, "approve", &[mailbox_name])
+        .await;
     let sources = match ts
         .client
         .poll_registration(&registration.registration_id, &registration.secret)
@@ -150,7 +147,7 @@ fn state_for(source: StoredSource) -> RinnsalState {
 /// One running IMAP Rinnsal against a synthetic mailbox holding one message,
 /// with the real Hausteich server behind it.
 struct Harness {
-    ts: TestHausteich,
+    ts: TestPond,
     imap: MockImapServer,
     rinnsal: Rinnsal,
     source: StoredSource,
@@ -167,7 +164,7 @@ async fn harness_with_converter(
     message_id: &str,
     converter: Option<std::sync::Arc<dyn Converter>>,
 ) -> Harness {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mut mail = BTreeMap::new();
     mail.insert(
         "INBOX".to_string(),
@@ -181,7 +178,7 @@ async fn harness_with_converter(
     let rinnsal = Rinnsal::with_converter(
         config(
             &ts,
-            ts.dir.path().join("state.json"),
+            ts.data_dir.join("state.json"),
             vec![mailbox("Personal", imap.port())],
         ),
         converter,
@@ -1571,30 +1568,6 @@ async fn a_part_without_an_item_is_retried_when_the_body_is_read_again() {
     assert_eq!(converter.calls(), ["doc.pdf", "doc.pdf"]);
 }
 
-fn source_online(ts: &TestHausteich, source_id: &str) -> bool {
-    let conn =
-        rusqlite::Connection::open(ts.dir.path().join("hausteich.sqlite3")).expect("open database");
-    let online: i64 = conn
-        .query_row(
-            "SELECT online FROM sources WHERE id = ?1",
-            [source_id],
-            |row| row.get(0),
-        )
-        .expect("source status row");
-    online != 0
-}
-
-async fn wait_until_online(ts: &TestHausteich, source_id: &str) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline {
-        if source_online(ts, source_id) {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!("source did not come online");
-}
-
 // TC-111, TC-116, TC-117, TC-118: a search of kind `mail` returns the message,
 // the forward, the archive and the attachment items with role and parent, and
 // the original that comes back is the part itself.
@@ -1630,7 +1603,8 @@ async fn a_mail_search_finds_the_tree_and_fetches_each_part_as_its_original() {
         let state = h.state.clone();
         async move { rinnsal.serve_fetches(&state).await }
     });
-    wait_until_online(&h.ts, &h.source.id).await;
+    h.ts.wait_for_online(&h.source.id, true, std::time::Duration::from_secs(2))
+        .await;
 
     let log_id = attachment_id(&h.message_id, "app.log");
     let response = h.original(&log_id).await;
@@ -1823,7 +1797,8 @@ async fn attachment_place_second_fetch_does_not_open_the_archive_again() {
     let fetching = h.rinnsal.with_archive_counts(counts.clone());
 
     let service = spawn_fetches(&fetching, &h.state);
-    wait_until_online(&h.ts, &h.source.id).await;
+    h.ts.wait_for_online(&h.source.id, true, std::time::Duration::from_secs(2))
+        .await;
 
     let member_id = attachment_id(&attachment_id(&h.message_id, "logs.tar"), "wanted.log");
     let first = h.original(&member_id).await;
@@ -1882,7 +1857,8 @@ async fn attachment_place_a_sibling_archive_is_not_opened() {
     let fetching = h.rinnsal.with_archive_counts(counts.clone());
 
     let service = spawn_fetches(&fetching, &h.state);
-    wait_until_online(&h.ts, &h.source.id).await;
+    h.ts.wait_for_online(&h.source.id, true, std::time::Duration::from_secs(2))
+        .await;
 
     let member_id = attachment_id(&attachment_id(&h.message_id, "wanted.tar"), "wanted.log");
     let response = h.original(&member_id).await;
@@ -1917,7 +1893,8 @@ async fn attachment_place_a_new_uid_does_not_serve_cached_bytes() {
     let fetching = h.rinnsal.with_archive_counts(counts.clone());
 
     let service = spawn_fetches(&fetching, &h.state);
-    wait_until_online(&h.ts, &h.source.id).await;
+    h.ts.wait_for_online(&h.source.id, true, std::time::Duration::from_secs(2))
+        .await;
 
     let member_id = attachment_id(&attachment_id(&h.message_id, "logs.tar"), "wanted.log");
     let first = h.original(&member_id).await;
@@ -1988,7 +1965,8 @@ async fn attachment_original_after_restart_is_served_from_the_mailbox() {
     let restarted = Rinnsal::new(h.rinnsal.config().clone()).expect("restart");
     let before = h.imap.commands().len();
     let service = spawn_fetches(&restarted, &h.state);
-    wait_until_online(&h.ts, &h.source.id).await;
+    h.ts.wait_for_online(&h.source.id, true, std::time::Duration::from_secs(2))
+        .await;
 
     let response = h.original(&member_id).await;
     assert_eq!(response.status, 200, "{}", response.text());

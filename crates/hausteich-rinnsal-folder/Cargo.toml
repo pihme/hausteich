@@ -16,8 +16,7 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-hausteich-server = { path = "../hausteich-server" }
-rusqlite.workspace = true
+hausteich-test-pond = { path = "../hausteich-test-pond" }
 tempfile = "3"
 tar.workspace = true
 zip.workspace = true

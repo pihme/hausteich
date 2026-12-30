@@ -1,14 +1,12 @@
-mod common;
-
 use std::sync::Arc;
 
-use common::TestServer;
-use hausteich_client::{ApprovedSource, ClientResponse, ProposedSource, RegistrationState};
+use hausteich_client::{ApprovedSource, ClientResponse, ProposedSource};
+use hausteich_test_pond::TestPond;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use tokio::sync::Barrier;
 
-async fn approve_source(ts: &TestServer, name: &str, kind: &str) -> ApprovedSource {
+async fn approve_source(ts: &TestPond, name: &str, kind: &str) -> ApprovedSource {
     let registration = ts
         .client
         .register(
@@ -20,32 +18,15 @@ async fn approve_source(ts: &TestServer, name: &str, kind: &str) -> ApprovedSour
         )
         .await
         .expect("registration succeeds");
-    let response = ts
-        .client
-        .post_form(
-            &format!("/admin/registrations/{}", registration.registration_id),
-            &[
-                ("action", "approve"),
-                ("source_0_name", name),
-                ("source_0_kind", kind),
-            ],
-        )
+    ts.approve(&registration.registration_id, &registration.secret, &[name])
         .await
-        .expect("approval request completes");
-    assert_eq!(response.status, 303);
-    match ts
-        .client
-        .poll_registration(&registration.registration_id, &registration.secret)
-        .await
-        .expect("poll succeeds")
-    {
-        RegistrationState::Approved { sources } => sources.into_iter().next().unwrap(),
-        other => panic!("expected approved, got {other:?}"),
-    }
+        .into_iter()
+        .next()
+        .expect("one approved source")
 }
 
 async fn put_item(
-    ts: &TestServer,
+    ts: &TestPond,
     source: &ApprovedSource,
     id: &str,
     body: &Value,
@@ -64,7 +45,7 @@ async fn put_item(
         .expect("PUT request completes")
 }
 
-async fn search(ts: &TestServer, body: &Value) -> ClientResponse {
+async fn search(ts: &TestPond, body: &Value) -> ClientResponse {
     ts.client
         .post_json("/v1/search", body)
         .await
@@ -83,7 +64,7 @@ fn hits(response: &ClientResponse) -> Vec<Value> {
 // commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tc_30_tc_84_tc_95_search_during_host_write_transaction_sees_committed_state() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
     let v1 = json!({
         "version": "v1",
@@ -198,7 +179,7 @@ async fn tc_30_tc_84_tc_95_search_during_host_write_transaction_sees_committed_s
 // in progress, and every hit shows one complete version of an item.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tc_30_tc_31_tc_95_concurrent_imap_writers_and_searches() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
     const ITEMS: usize = 4;
     const UPDATES: usize = 6;
@@ -347,7 +328,7 @@ async fn tc_30_tc_31_tc_95_concurrent_imap_writers_and_searches() {
 // requests complete, leaving one coherent final item and no stale chunks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tc_31_concurrent_http_writers_serialize_same_item() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
     let initial = json!({
         "version": "v0",
