@@ -6,9 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hausteich_client::{
-    ClientError, ItemPayload, ItemSummary, PinnedClient, ProposedSource, RegistrationState,
+    ClientError, ClientResponse, ItemPayload, ItemSummary, PinnedClient, ProposedSource,
+    RegistrationState,
 };
 use hausteich_rinnsal::fetch::SourceTokenRejected as SharedTokenRejected;
+use hausteich_rinnsal::pond::{self, Outcome, Verb};
 
 use crate::client::{
     locator, tag_names, Archive, ArchiveDocument, ArchiveError, ArchiveFile, HttpArchive,
@@ -428,61 +430,18 @@ impl Rinnsal {
         id: &str,
         payload: &ItemPayload,
     ) -> Result<(), RinnsalError> {
-        let response = self
+        let answer = self
             .client
             .put_item(&stored.id, id, &stored.token, payload)
-            .await
-            .map_err(|source| RinnsalError::DeliveryClient {
-                source_name: stored.name.clone(),
-                source_id: stored.id.clone(),
-                item_id: id.to_string(),
-                source: Box::new(source),
-            })?;
-        match response.status {
-            200 | 201 => Ok(()),
-            401 | 403 => Err(RinnsalError::refused(
-                stored,
-                response.status,
-                response.text(),
-            )),
-            status => Err(RinnsalError::DeliveryRejected {
-                source_name: stored.name.clone(),
-                source_id: stored.id.clone(),
-                item_id: id.to_string(),
-                status,
-                body: response.text(),
-            }),
-        }
+            .await;
+        delivery_failure(stored, id, answer)
     }
 
     /// Removes one item from the pond. Removing a parent takes its children, so
     /// a deleted document's items go with it.
     async fn delete_item(&self, stored: &StoredSource, id: &str) -> Result<(), RinnsalError> {
-        let response = self
-            .client
-            .delete_item(&stored.id, id, &stored.token)
-            .await
-            .map_err(|source| RinnsalError::DeletionClient {
-                source_name: stored.name.clone(),
-                source_id: stored.id.clone(),
-                item_id: id.to_string(),
-                source: Box::new(source),
-            })?;
-        match response.status {
-            204 => Ok(()),
-            401 | 403 => Err(RinnsalError::refused(
-                stored,
-                response.status,
-                response.text(),
-            )),
-            status => Err(RinnsalError::DeletionRejected {
-                source_name: stored.name.clone(),
-                source_id: stored.id.clone(),
-                item_id: id.to_string(),
-                status,
-                body: response.text(),
-            }),
-        }
+        let answer = self.client.delete_item(&stored.id, id, &stored.token).await;
+        verb_result(stored, Verb::Delete, Some(id), answer)
     }
 
     /// Lists a source's items from the pond and returns them by id.
@@ -505,30 +464,109 @@ impl Rinnsal {
     }
 }
 
-/// The failure one refused pond listing is reported as, with this source's name
-/// and id. A `401` or `403` is the source's own token refusal (REQ-47); any
-/// other rejected status and any transport error are the listing errors.
+/// The failure one pond listing is reported as, with this source's name and id.
+/// The status match is [`pond::classify`]. A `401` or `403` is the source's own
+/// token refusal (REQ-47); any other rejected status and any transport error
+/// are the listing errors.
 fn listing_failure(stored: &StoredSource, source: ClientError) -> RinnsalError {
-    match source {
-        ClientError::UnexpectedStatus { status, body } if matches!(status, 401 | 403) => {
-            RinnsalError::SourceTokenRejected {
-                source_name: stored.name.clone(),
-                source_id: stored.id.clone(),
-                status,
-                body,
-            }
+    match verb_result(stored, Verb::List, None, Err(source)) {
+        Err(error) => error,
+        // List 200 is the items, not an error status. The client does not
+        // report that status as `UnexpectedStatus`.
+        Ok(()) => unreachable!("list 200 is returned as items, not as an error status"),
+    }
+}
+
+/// Deliver's pond answer, as this Rinnsal reports it.
+fn delivery_failure(
+    stored: &StoredSource,
+    item_id: &str,
+    answer: Result<ClientResponse, ClientError>,
+) -> Result<(), RinnsalError> {
+    verb_result(stored, Verb::Deliver, Some(item_id), answer)
+}
+
+/// One classified pond answer, as this Rinnsal reports it. Paperless has no patch.
+fn verb_result(
+    stored: &StoredSource,
+    verb: Verb,
+    item_id: Option<&str>,
+    answer: Result<ClientResponse, ClientError>,
+) -> Result<(), RinnsalError> {
+    match pond::classify(verb, answer) {
+        Ok(Outcome::Success) => Ok(()),
+        Ok(Outcome::TokenRefused(refused)) => {
+            Err(RinnsalError::refused(stored, refused.status, refused.body))
         }
-        ClientError::UnexpectedStatus { status, body } => RinnsalError::ListingRejected {
-            source_name: stored.name.clone(),
-            source_id: stored.id.clone(),
+        Ok(Outcome::Rejected { status, body }) => {
+            Err(rejected(stored, verb, item_id, status, body))
+        }
+        Err(source) => Err(transport(stored, verb, item_id, source)),
+    }
+}
+
+fn rejected(
+    stored: &StoredSource,
+    verb: Verb,
+    item_id: Option<&str>,
+    status: u16,
+    body: String,
+) -> RinnsalError {
+    let name = stored.name.clone();
+    let id = stored.id.clone();
+    match verb {
+        Verb::Deliver => RinnsalError::DeliveryRejected {
+            source_name: name,
+            source_id: id,
+            item_id: item_id.expect("deliver names an item").to_string(),
             status,
             body,
         },
-        other => RinnsalError::ListingClient {
-            source_name: stored.name.clone(),
-            source_id: stored.id.clone(),
-            source: Box::new(other),
+        Verb::Delete => RinnsalError::DeletionRejected {
+            source_name: name,
+            source_id: id,
+            item_id: item_id.expect("delete names an item").to_string(),
+            status,
+            body,
         },
+        Verb::List => RinnsalError::ListingRejected {
+            source_name: name,
+            source_id: id,
+            status,
+            body,
+        },
+        Verb::Patch => unreachable!("the paperless Rinnsal does not patch"),
+    }
+}
+
+fn transport(
+    stored: &StoredSource,
+    verb: Verb,
+    item_id: Option<&str>,
+    source: ClientError,
+) -> RinnsalError {
+    let name = stored.name.clone();
+    let id = stored.id.clone();
+    let source = Box::new(source);
+    match verb {
+        Verb::Deliver => RinnsalError::DeliveryClient {
+            source_name: name,
+            source_id: id,
+            item_id: item_id.expect("deliver names an item").to_string(),
+            source,
+        },
+        Verb::Delete => RinnsalError::DeletionClient {
+            source_name: name,
+            source_id: id,
+            item_id: item_id.expect("delete names an item").to_string(),
+            source,
+        },
+        Verb::List => RinnsalError::ListingClient {
+            source_name: name,
+            source_id: id,
+            source,
+        },
+        Verb::Patch => unreachable!("the paperless Rinnsal does not patch"),
     }
 }
 
@@ -663,6 +701,98 @@ mod tests {
             assert!(message.contains("rejected its token"));
             assert!(!message.contains("tok_synthetic_never_printed"));
         }
+    }
+
+    // A refused token on deliver is the same source refusal as on the list.
+    // Deliver's status arrives on the response; the list's arrives as
+    // `UnexpectedStatus`. Both name this source.
+    #[test]
+    fn a_refused_token_on_list_and_deliver_names_the_source() {
+        for status in [401u16, 403] {
+            let body = "{\"error\":\"nope\"}".to_string();
+            let delivered = delivery_failure(
+                &source(),
+                "doc-1",
+                Ok(hausteich_client::ClientResponse {
+                    status,
+                    body: body.as_bytes().to_vec(),
+                    content_type: None,
+                    retry_after: None,
+                }),
+            )
+            .expect_err("a refused delivery");
+            assert_token_refusal(&delivered, status);
+            let listed = listing_failure(
+                &source(),
+                ClientError::UnexpectedStatus {
+                    status,
+                    body: body.clone(),
+                },
+            );
+            assert_token_refusal(&listed, status);
+            let delivered_as_error = delivery_failure(
+                &source(),
+                "doc-1",
+                Err(ClientError::UnexpectedStatus { status, body }),
+            )
+            .expect_err("a refused delivery reported as a client error");
+            assert_token_refusal(&delivered_as_error, status);
+        }
+    }
+
+    fn assert_token_refusal(error: &RinnsalError, status: u16) {
+        assert!(
+            matches!(
+                error,
+                RinnsalError::SourceTokenRejected {
+                    source_name,
+                    source_id,
+                    status: rejected,
+                    ..
+                } if source_name == "paperless"
+                    && source_id == "src_paperless"
+                    && *rejected == status
+            ),
+            "a {status} is the source's token refusal: {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.starts_with("source \"paperless\" (src_paperless)"),
+            "the message names the source: {message}"
+        );
+        assert!(message.contains("rejected its token"));
+        assert!(!message.contains("tok_synthetic_never_printed"));
+    }
+
+    #[test]
+    fn a_rejected_delivery_names_the_source_and_the_item() {
+        let error = delivery_failure(
+            &source(),
+            "doc-1",
+            Ok(hausteich_client::ClientResponse {
+                status: 422,
+                body: b"no".to_vec(),
+                content_type: None,
+                retry_after: None,
+            }),
+        )
+        .expect_err("422 rejects the delivery");
+        assert!(
+            matches!(
+                &error,
+                RinnsalError::DeliveryRejected {
+                    source_name,
+                    source_id,
+                    item_id,
+                    status: 422,
+                    body,
+                } if source_name == "paperless"
+                    && source_id == "src_paperless"
+                    && item_id == "doc-1"
+                    && body == "no"
+            ),
+            "{error:?}"
+        );
     }
 
     // TC-47: a listing that fails for any other reason stays a listing error;

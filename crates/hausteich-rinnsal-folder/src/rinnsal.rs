@@ -34,9 +34,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hausteich_client::{
-    ClientError, FetchTask, ItemPayload, ItemSummary, PinnedClient, ProposedSource,
+    ClientError, ClientResponse, FetchTask, ItemPayload, ItemSummary, PinnedClient, ProposedSource,
     RegistrationState,
 };
+use hausteich_rinnsal::pond::{Outcome, Verb};
 use serde_json::{json, Map, Value};
 
 use hausteich_rinnsal::conversion::{ConversionKind, ConversionRequest, Converter, NotConfigured};
@@ -833,32 +834,11 @@ impl Rinnsal {
         item_id: &str,
         payload: &ItemPayload,
     ) -> Result<(), RinnsalError> {
-        let response = self
+        let answer = self
             .client
             .put_item(&stored.id, item_id, &stored.token, payload)
-            .await
-            .map_err(|source| RinnsalError::DeliveryClient {
-                source_name: stored.name.clone(),
-                source_id: stored.id.clone(),
-                item_id: item_id.to_string(),
-                source: Box::new(source),
-            })?;
-        match response.status {
-            200 | 201 => Ok(()),
-            401 | 403 => Err(RinnsalError::SourceTokenRejected {
-                source_name: stored.name.clone(),
-                source_id: stored.id.clone(),
-                status: response.status,
-                body: response.text(),
-            }),
-            status => Err(RinnsalError::DeliveryRejected {
-                source_name: stored.name.clone(),
-                source_id: stored.id.clone(),
-                item_id: item_id.to_string(),
-                status,
-                body: response.text(),
-            }),
-        }
+            .await;
+        pond_result(stored, Verb::Deliver, Some(item_id), answer)
     }
 
     async fn patch_item(
@@ -867,61 +847,19 @@ impl Rinnsal {
         item_id: &str,
         patch: &Value,
     ) -> Result<(), RinnsalError> {
-        let response = self
+        let answer = self
             .client
             .patch_item(&stored.id, item_id, &stored.token, patch)
-            .await
-            .map_err(|source| RinnsalError::PatchClient {
-                source_name: stored.name.clone(),
-                source_id: stored.id.clone(),
-                item_id: item_id.to_string(),
-                source: Box::new(source),
-            })?;
-        match response.status {
-            200 => Ok(()),
-            401 | 403 => Err(RinnsalError::SourceTokenRejected {
-                source_name: stored.name.clone(),
-                source_id: stored.id.clone(),
-                status: response.status,
-                body: response.text(),
-            }),
-            status => Err(RinnsalError::PatchRejected {
-                source_name: stored.name.clone(),
-                source_id: stored.id.clone(),
-                item_id: item_id.to_string(),
-                status,
-                body: response.text(),
-            }),
-        }
+            .await;
+        pond_result(stored, Verb::Patch, Some(item_id), answer)
     }
 
     async fn delete_item(&self, stored: &StoredSource, item_id: &str) -> Result<(), RinnsalError> {
-        let response = self
+        let answer = self
             .client
             .delete_item(&stored.id, item_id, &stored.token)
-            .await
-            .map_err(|source| RinnsalError::DeletionClient {
-                source_name: stored.name.clone(),
-                source_id: stored.id.clone(),
-                item_id: item_id.to_string(),
-                source: Box::new(source),
-            })?;
-        match response.status {
-            204 => Ok(()),
-            401 | 403 => Err(RinnsalError::SourceTokenRejected {
-                source_name: stored.name.clone(),
-                source_id: stored.id.clone(),
-                status: response.status,
-                body: response.text(),
-            }),
-            status => Err(RinnsalError::DeletionRejected {
-                source_name: stored.name.clone(),
-                source_id: stored.id.clone(),
-                item_id: item_id.to_string(),
-                status,
-                body: response.text(),
-            }),
-        }
+            .await;
+        pond_result(stored, Verb::Delete, Some(item_id), answer)
     }
 
     /// Lists a source's items from the pond and returns them by id. Every page
@@ -938,27 +876,7 @@ impl Rinnsal {
             .client
             .list_items_with_token(&stored.id, &stored.token)
             .await
-            .map_err(|source| match source {
-                ClientError::UnexpectedStatus { status, body } if matches!(status, 401 | 403) => {
-                    RinnsalError::SourceTokenRejected {
-                        source_name: stored.name.clone(),
-                        source_id: stored.id.clone(),
-                        status,
-                        body,
-                    }
-                }
-                ClientError::UnexpectedStatus { status, body } => RinnsalError::ListingRejected {
-                    source_name: stored.name.clone(),
-                    source_id: stored.id.clone(),
-                    status,
-                    body,
-                },
-                other => RinnsalError::ListingClient {
-                    source_name: stored.name.clone(),
-                    source_id: stored.id.clone(),
-                    source: Box::new(other),
-                },
-            })?;
+            .map_err(|source| list_failure(stored, source))?;
         Ok(items
             .into_iter()
             .map(|item| (item.id.clone(), item))
@@ -1035,6 +953,118 @@ enum Seen {
 /// retries, or one the bytes keep out. A file that opens but yields no bytes is
 /// empty. The read is bounded one byte past the cap and never above it, so the
 /// probe only ever holds a byte.
+/// One classified pond answer, as this Rinnsal reports it.
+fn pond_result(
+    stored: &StoredSource,
+    verb: Verb,
+    item_id: Option<&str>,
+    answer: Result<ClientResponse, ClientError>,
+) -> Result<(), RinnsalError> {
+    let source_name = stored.name.clone();
+    let source_id = stored.id.clone();
+    match hausteich_rinnsal::pond::classify(verb, answer) {
+        Ok(Outcome::Success) => Ok(()),
+        Ok(Outcome::TokenRefused(refused)) => Err(RinnsalError::SourceTokenRejected {
+            source_name,
+            source_id,
+            status: refused.status,
+            body: refused.body,
+        }),
+        Ok(Outcome::Rejected { status, body }) => Err(rejected(
+            verb,
+            source_name,
+            source_id,
+            item_id,
+            status,
+            body,
+        )),
+        Err(source) => Err(transport(verb, source_name, source_id, item_id, source)),
+    }
+}
+
+fn list_failure(stored: &StoredSource, source: ClientError) -> RinnsalError {
+    match pond_result(stored, Verb::List, None, Err(source)) {
+        Err(error) => error,
+        Ok(()) => unreachable!("list 200 is returned as items, not as an error status"),
+    }
+}
+
+fn rejected(
+    verb: Verb,
+    source_name: String,
+    source_id: String,
+    item_id: Option<&str>,
+    status: u16,
+    body: String,
+) -> RinnsalError {
+    let item_id = item_id.unwrap_or_default().to_string();
+    match verb {
+        Verb::Deliver => RinnsalError::DeliveryRejected {
+            source_name,
+            source_id,
+            item_id,
+            status,
+            body,
+        },
+        Verb::Patch => RinnsalError::PatchRejected {
+            source_name,
+            source_id,
+            item_id,
+            status,
+            body,
+        },
+        Verb::Delete => RinnsalError::DeletionRejected {
+            source_name,
+            source_id,
+            item_id,
+            status,
+            body,
+        },
+        Verb::List => RinnsalError::ListingRejected {
+            source_name,
+            source_id,
+            status,
+            body,
+        },
+    }
+}
+
+fn transport(
+    verb: Verb,
+    source_name: String,
+    source_id: String,
+    item_id: Option<&str>,
+    source: ClientError,
+) -> RinnsalError {
+    let source = Box::new(source);
+    let item_id = item_id.unwrap_or_default().to_string();
+    match verb {
+        Verb::Deliver => RinnsalError::DeliveryClient {
+            source_name,
+            source_id,
+            item_id,
+            source,
+        },
+        Verb::Patch => RinnsalError::PatchClient {
+            source_name,
+            source_id,
+            item_id,
+            source,
+        },
+        Verb::Delete => RinnsalError::DeletionClient {
+            source_name,
+            source_id,
+            item_id,
+            source,
+        },
+        Verb::List => RinnsalError::ListingClient {
+            source_name,
+            source_id,
+            source,
+        },
+    }
+}
+
 fn seen_without_bytes(file: &WalkedFile) -> Seen {
     let mut probe = [0u8; 1];
     match std::fs::File::open(&file.path) {
