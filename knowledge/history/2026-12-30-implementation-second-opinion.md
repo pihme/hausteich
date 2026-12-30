@@ -3,7 +3,7 @@ type: Session
 title: Second reading of the folder and paperless implementation
 description: "A later reading of the steering transcript and its 29 sub-agents, checking the three defects and the process claims in the implementation session record."
 tags: [history, session, implementation, review]
-generated: { by: agent/mcp, at: "2026-12-30T07:59:47Z" }
+generated: { by: agent/mcp, at: "2026-12-30T08:22:20Z" }
 status: stable
 ---
 
@@ -103,3 +103,4 @@ Changed:
 - [How session history is recorded](recording.md): Outline this note follows.
 - [Folder and paperless Rinnsale for tickets #91 to #97: the implementation, the review, and every subagent that went wrong](2026-12-29-folder-and-paperless-implementation.md): The session record this reading checks.
 - [Retro of the folder and paperless implementation](../retros/2026-12-29-folder-and-paperless-implementation.md): The retro that says three defects survived the gates. This reading keeps one of them.
+- [Pond verbs, content hash, and the copied test harnesses](2026-12-30-growth-architecture-review.md): Later architecture review of the growth that reading measured. It filed the checksum as a ticket and left the shared types off.
