@@ -10,15 +10,14 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::Engine as _;
-use common::attr;
+use common::{attr, folder_config, Computer};
 use hausteich_acceptance::mock_paperless::{MockDocument, MockPaperless, TOKEN};
 use hausteich_client::ItemSummary;
 use hausteich_mock_imap::{MockImapServer, MockMailbox, MockMessage};
-use hausteich_rinnsal_folder::config::{RinnsalConfig as FolderConfig, RootConfig};
+use hausteich_rinnsal_folder::config::RinnsalConfig as FolderConfig;
 use hausteich_rinnsal_folder::rinnsal::{
     RegistrationDecision as FolderDecision, Rinnsal as FolderRinnsal,
 };
@@ -82,57 +81,6 @@ fn mail_with_report_attachment() -> Vec<u8> {
          --synthetic-boundary--\r\n"
     )
     .into_bytes()
-}
-
-/// A folder of its own for one computer, with its own home directory so the
-/// walk's symlink check sees an ordinary tree.
-struct Computer {
-    _dir: tempfile::TempDir,
-    root: PathBuf,
-}
-
-impl Computer {
-    fn new() -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = std::fs::canonicalize(dir.path())
-            .expect("canonical temp dir")
-            .join("home")
-            .join("docs");
-        std::fs::create_dir_all(&root).expect("root");
-        Self { _dir: dir, root }
-    }
-
-    /// Writes a file below the root, below `relative` (which may hold `/`).
-    fn write(&self, relative: &str, content: impl AsRef<[u8]>) -> PathBuf {
-        let path = self.root.join(relative);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("parent directories");
-        }
-        std::fs::write(&path, content).expect("write file");
-        path
-    }
-}
-
-fn folder_config(ts: &TestPond, computer: &str, root: &Path, blacklist: &[&str]) -> FolderConfig {
-    FolderConfig {
-        computer_name: computer.to_string(),
-        server_url: ts.base_url(),
-        fingerprint: ts.fingerprint(),
-        state_file: ts
-            .data_dir
-            .join("state")
-            .join(format!("folder-{computer}.json")),
-        poll_interval_ms: 10,
-        sync_interval_secs: 300,
-        roots: vec![RootConfig {
-            name: "docs".to_string(),
-            path: root.to_path_buf(),
-        }],
-        blacklist: blacklist.iter().map(|entry| entry.to_string()).collect(),
-        skip_names: Vec::new(),
-        max_file_bytes: 1024 * 1024,
-        docling: None,
-    }
 }
 
 /// Registers a folder Rinnsal and approves its one source in the admin UI, as

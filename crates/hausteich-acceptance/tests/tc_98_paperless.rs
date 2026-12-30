@@ -28,7 +28,10 @@ mod common;
 use std::time::Duration;
 
 use base64::Engine as _;
-use common::{attr, pending_section, source_row, tool_result, tool_structured, McpHarness};
+use common::{
+    attr, hit_of, hits_containing, passages_of, pending_section, search_hits, source_row,
+    tool_result, tool_structured, McpHarness,
+};
 use hausteich_acceptance::mock_paperless::{MockDocument, MockPaperless, TOKEN};
 use hausteich_client::ProposedSource;
 use hausteich_rinnsal_paperless::config::{PaperlessConfig, RinnsalConfig as PaperlessConfigFile};
@@ -127,44 +130,6 @@ fn paperless_config(ts: &TestPond, archive_url: &str, name: &str) -> PaperlessCo
             token: TOKEN.to_string(),
         },
     }
-}
-
-/// The first ten hits of a search, best first (REQ-65).
-async fn search_hits(ts: &TestPond, query: &str) -> Vec<Value> {
-    let response = ts
-        .client
-        .post_json("/v1/search", &json!({"query": query, "limit": 10}))
-        .await
-        .expect("search request completes");
-    assert_eq!(response.status, 200, "body: {}", response.text());
-    let body: Value = response.json().expect("search JSON");
-    let hits = body["hits"].as_array().expect("hits array").clone();
-    assert!(hits.len() <= 10, "a search returns at most ten hits");
-    hits
-}
-
-/// The one hit whose source and id are `source` and `id`, within the first ten.
-fn hit_of<'a>(hits: &'a [Value], source: &str, id: &str) -> &'a Value {
-    hits.iter()
-        .find(|hit| hit["source"] == source && hit["id"] == id)
-        .unwrap_or_else(|| panic!("expected {source}/{id} within the first ten hits: {hits:?}"))
-}
-
-fn passages_of(hit: &Value) -> String {
-    hit["passages"]
-        .as_array()
-        .expect("passages")
-        .iter()
-        .filter_map(|passage| passage["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Every hit in the first ten that carries `needle` in one of its passages.
-fn hits_containing<'a>(hits: &'a [Value], needle: &str) -> Vec<&'a Value> {
-    hits.iter()
-        .filter(|hit| passages_of(hit).contains(needle))
-        .collect()
 }
 
 #[tokio::test]

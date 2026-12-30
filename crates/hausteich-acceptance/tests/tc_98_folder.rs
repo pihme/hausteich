@@ -24,13 +24,14 @@
 
 mod common;
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use base64::Engine as _;
-use common::{attr, pending_section, source_row, tool_result, tool_structured, McpHarness};
+use common::{
+    attr, folder_config, hit_of, hits_containing, passages_of, pending_section, search_hits,
+    source_row, tool_result, tool_structured, Computer, McpHarness,
+};
 use hausteich_client::ProposedSource;
-use hausteich_rinnsal_folder::config::{RinnsalConfig as FolderConfig, RootConfig};
 use hausteich_rinnsal_folder::rinnsal::{
     RegistrationDecision as FolderDecision, Rinnsal as FolderRinnsal,
 };
@@ -96,101 +97,6 @@ const REMOVED: (&str, &str) = (
 const CAR_NEW: &str =
     "The car insurance renewal quote is replacementpremium for the new electric vehicle.";
 
-/// A folder of its own for one computer, with its own home directory so the
-/// walk's symlink check sees an ordinary tree.
-struct Computer {
-    _dir: tempfile::TempDir,
-    root: PathBuf,
-}
-
-impl Computer {
-    fn new() -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = std::fs::canonicalize(dir.path())
-            .expect("canonical temp dir")
-            .join("home")
-            .join("docs");
-        std::fs::create_dir_all(&root).expect("root");
-        Self { _dir: dir, root }
-    }
-
-    /// Writes a file below the root, below `relative` (which may hold `/`).
-    fn write(&self, relative: &str, content: impl AsRef<[u8]>) -> PathBuf {
-        let path = self.root.join(relative);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("parent directories");
-        }
-        std::fs::write(&path, content).expect("write file");
-        path
-    }
-
-    /// The path below the root, as the walk sees it.
-    fn path(&self, relative: &str) -> PathBuf {
-        self.root.join(relative)
-    }
-}
-
-fn folder_config(ts: &TestPond, computer: &str, root: &std::path::Path) -> FolderConfig {
-    FolderConfig {
-        computer_name: computer.to_string(),
-        server_url: ts.base_url(),
-        fingerprint: ts.fingerprint(),
-        state_file: ts
-            .data_dir
-            .join("state")
-            .join(format!("folder-{computer}.json")),
-        poll_interval_ms: 10,
-        sync_interval_secs: 300,
-        roots: vec![RootConfig {
-            name: "docs".to_string(),
-            path: root.to_path_buf(),
-        }],
-        blacklist: Vec::new(),
-        skip_names: Vec::new(),
-        max_file_bytes: 1024 * 1024,
-        docling: None,
-    }
-}
-
-/// The first ten hits of a search, best first (REQ-65).
-async fn search_hits(ts: &TestPond, query: &str) -> Vec<Value> {
-    let response = ts
-        .client
-        .post_json("/v1/search", &json!({"query": query, "limit": 10}))
-        .await
-        .expect("search request completes");
-    assert_eq!(response.status, 200, "body: {}", response.text());
-    let body: Value = response.json().expect("search JSON");
-    let hits = body["hits"].as_array().expect("hits array").clone();
-    assert!(hits.len() <= 10, "a search returns at most ten hits");
-    hits
-}
-
-/// The one hit whose source and id are `source` and `id`, alone on the hit, so
-/// the ranking puts it within the first ten and no look-alike stands in.
-fn hit_of<'a>(hits: &'a [Value], source: &str, id: &str) -> &'a Value {
-    hits.iter()
-        .find(|hit| hit["source"] == source && hit["id"] == id)
-        .unwrap_or_else(|| panic!("expected {source}/{id} within the first ten hits: {hits:?}"))
-}
-
-fn passages_of(hit: &Value) -> String {
-    hit["passages"]
-        .as_array()
-        .expect("passages")
-        .iter()
-        .filter_map(|passage| passage["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Every hit in the first ten that carries `needle` in one of its passages.
-fn hits_containing<'a>(hits: &'a [Value], needle: &str) -> Vec<&'a Value> {
-    hits.iter()
-        .filter(|hit| passages_of(hit).contains(needle))
-        .collect()
-}
-
 #[tokio::test]
 async fn tc_98_folder_rinnsal_follows_the_section_4_acceptance_points() {
     // The two markers the later assertions turn on. They are only in this
@@ -209,7 +115,7 @@ async fn tc_98_folder_rinnsal_follows_the_section_4_acceptance_points() {
     for (relative, text) in FILES.iter().chain(std::iter::once(&REMOVED)) {
         laptop.write(relative, text);
     }
-    let config = folder_config(&ts, "laptop", &laptop.root);
+    let config = folder_config(&ts, "laptop", &laptop.root, &[]);
 
     // 2. It registers, appears pending, is approved with an edited name and
     // holds the token it writes with (REQ-4 to REQ-8, REQ-96).
