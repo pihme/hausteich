@@ -37,7 +37,7 @@ The workspace under `crates/` has:
 - `crates/hausteich-mcp` — the separate stdio MCP adapter binary offering `search`, `get_item` and `get_original` over the query interface.
 - `crates/hausteich-mock-imap` — the synthetic read-only IMAP mailbox shared by the IMAP Rinnsal tests and the acceptance suite. It can hold a body fetch, release it, count the body fetches that are waiting, wait until it is idle, set UIDVALIDITY and count connections. It depends on neither the pond nor a Rinnsal.
 - `crates/hausteich-acceptance` — the offline first-cut acceptance suite that assembles the server, admin UI, IMAP Rinnsal, MCP adapter and the shared synthetic IMAP mailbox. The paperless stand-in stays in this crate. The acceptance library does not depend on the server.
-- `crates/hausteich-test-pond` — a test-only crate that starts the pond, approves a registration and reads the dashboard online and last-item-change markers over HTTPS. Other crates depend on it only from tests.
+- `crates/hausteich-test-pond` — a test-only crate that starts the pond, approves a registration and reads the dashboard online and last-item-change markers over HTTPS. The folder, paperless, IMAP, acceptance, MCP and server tests start the pond through it. Other crates depend on it only from tests.
 
 
 ## Getting started

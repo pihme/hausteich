@@ -10,7 +10,7 @@ mod common;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use common::{MockDocument, MockPaperless, TestHausteich, TOKEN};
+use common::{MockDocument, MockPaperless, TOKEN};
 use hausteich_client::{ItemSummary, ProposedSource};
 use hausteich_rinnsal_paperless::config::{PaperlessConfig, RinnsalConfig};
 use hausteich_rinnsal_paperless::hausteich_rinnsal::hash::sha256_hex;
@@ -18,14 +18,15 @@ use hausteich_rinnsal_paperless::rinnsal::{
     RegistrationDecision, Rinnsal, RinnsalError, SyncReport,
 };
 use hausteich_rinnsal_paperless::state::{RinnsalState, StoredSource};
+use hausteich_test_pond::TestPond;
 use serde_json::{json, Value};
 
-fn config(ts: &TestHausteich, paperless: &MockPaperless) -> RinnsalConfig {
+fn config(ts: &TestPond, paperless: &MockPaperless) -> RinnsalConfig {
     RinnsalConfig {
         server_url: ts.base_url(),
         fingerprint: ts.fingerprint(),
         rinnsal_name: "paperless".to_string(),
-        state_file: ts.dir.path().join("state").join("paperless.json"),
+        state_file: ts.data_dir.join("state").join("paperless.json"),
         poll_interval_ms: 10,
         sync_interval_secs: 300,
         paperless: PaperlessConfig {
@@ -36,13 +37,12 @@ fn config(ts: &TestHausteich, paperless: &MockPaperless) -> RinnsalConfig {
 }
 
 /// Registers the Rinnsal and approves it in the admin UI, as the owner does.
-async fn registered(ts: &TestHausteich, config: &RinnsalConfig) -> RinnsalState {
+async fn registered(ts: &TestPond, config: &RinnsalConfig) -> RinnsalState {
     let rinnsal = Rinnsal::new(config.clone()).expect("rinnsal");
     let pending =
         tokio::spawn(async move { rinnsal.load_or_register(Duration::from_millis(10)).await });
     let registration_id = ts.wait_for_pending_registration().await;
-    ts.decide_registration(&registration_id, "approve", &[("paperless", "document")])
-        .await;
+    ts.decide(&registration_id, "approve", &["paperless"]).await;
     match tokio::time::timeout(Duration::from_secs(5), pending)
         .await
         .expect("registration finishes")
@@ -65,14 +65,14 @@ fn write_state(config: &RinnsalConfig, source: StoredSource) -> RinnsalState {
     state
 }
 
-async fn pond_items(ts: &TestHausteich, source_id: &str) -> Vec<ItemSummary> {
+async fn pond_items(ts: &TestPond, source_id: &str) -> Vec<ItemSummary> {
     ts.client
         .list_all_items(source_id)
         .await
         .expect("pond item list")
 }
 
-async fn stored_item(ts: &TestHausteich, source_id: &str, item_id: &str) -> Value {
+async fn stored_item(ts: &TestPond, source_id: &str, item_id: &str) -> Value {
     let response = ts
         .client
         .get_item(source_id, item_id)
@@ -88,7 +88,7 @@ async fn stored_item(ts: &TestHausteich, source_id: &str, item_id: &str) -> Valu
 // upload's hash. A second sync writes nothing.
 #[tokio::test]
 async fn tc_47_tc_48_tc_49_register_one_document_source_and_deliver() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mut invoice = MockDocument::new(2, "Invoice 2026-03", b"%PDF-1.4 invoice".to_vec());
     invoice.original_checksum = Some("b".repeat(64));
     let mut trashed = MockDocument::new(3, "In the bin", b"%PDF-1.4 bin".to_vec());
@@ -105,8 +105,7 @@ async fn tc_47_tc_48_tc_49_register_one_document_source_and_deliver() {
     let pending =
         tokio::spawn(async move { rinnsal.load_or_register(Duration::from_millis(10)).await });
     let registration_id = ts.wait_for_pending_registration().await;
-    ts.decide_registration(&registration_id, "approve", &[("paperless", "document")])
-        .await;
+    ts.decide(&registration_id, "approve", &["paperless"]).await;
     let state = match tokio::time::timeout(Duration::from_secs(5), pending)
         .await
         .expect("registration finishes")
@@ -206,7 +205,7 @@ async fn tc_47_tc_48_tc_49_register_one_document_source_and_deliver() {
 // replaces its pond item, and one item per document id is kept.
 #[tokio::test]
 async fn tc_48_the_version_is_the_modification_time_and_one_item_per_id() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let paperless =
         MockPaperless::start(vec![MockDocument::new(1, "Offer", b"%PDF-1.4 v1".to_vec())]).await;
     let config = config(&ts, &paperless);
@@ -233,7 +232,7 @@ async fn tc_48_the_version_is_the_modification_time_and_one_item_per_id() {
 // a document restored from the trash is delivered again.
 #[tokio::test]
 async fn tc_48_trash_deletes_and_restore_delivers_again() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let paperless = MockPaperless::start(vec![
         MockDocument::new(1, "Kept", b"%PDF-1.4 kept".to_vec()),
         MockDocument::new(2, "Trashed", b"%PDF-1.4 trashed".to_vec()),
@@ -306,7 +305,7 @@ async fn tc_48_trash_deletes_and_restore_delivers_again() {
 // the upload, and the hash is not written back: the archive sees reads only.
 #[tokio::test]
 async fn tc_120_the_hash_falls_back_to_the_upload_and_is_not_written_back() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mut document = MockDocument::new(4, "Upload signed elsewhere", b"%PDF-1.4 bytes".to_vec());
     document.original_checksum = Some("5f2a".to_string());
     let paperless = MockPaperless::start(vec![document]).await;
@@ -339,7 +338,7 @@ async fn tc_120_the_hash_falls_back_to_the_upload_and_is_not_written_back() {
 // document that carried it is still delivered, and so are the others.
 #[tokio::test]
 async fn tc_49_a_dangling_reference_is_empty_and_does_not_fail_the_sync() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mut kept = MockDocument::new(1, "Kept", b"%PDF-1.4 kept".to_vec());
     kept.correspondent = Some((2, "Alice".to_string()));
     kept.document_type = Some((3, "Invoice".to_string()));
@@ -426,7 +425,7 @@ async fn tc_49_a_dangling_reference_is_empty_and_does_not_fail_the_sync() {
 // type delivers the stored item again. The archive leaves `modified` as it is.
 #[tokio::test]
 async fn tc_49_a_renamed_or_deleted_name_is_delivered_again() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mut document = MockDocument::new(1, "Jahresabrechnung", b"%PDF-1.4 abrechnung".to_vec());
     document.original_checksum = Some("ab".repeat(32));
     document.correspondent = Some((2, "Stadtwerke Leipzig".to_string()));
@@ -576,7 +575,7 @@ async fn tc_49_a_renamed_or_deleted_name_is_delivered_again() {
 // leaves that unchanged document alone. The archive sees no writes.
 #[tokio::test]
 async fn tc_49_a_changed_archive_url_replaces_every_stored_locator() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mut kept = MockDocument::new(1, "Kept notice", b"%PDF-1.4 kept".to_vec());
     kept.modified = "2026-03-01T10:26:53Z".to_string();
     let changed = MockDocument::new(2, "Old title", b"%PDF-1.4 old".to_vec());
@@ -692,7 +691,7 @@ async fn tc_49_a_changed_archive_url_replaces_every_stored_locator() {
 // is not read again just to settle the case.
 #[tokio::test]
 async fn tc_120_letter_case_does_not_make_a_stored_checksum_stale() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mut document = MockDocument::new(1, "Offer", b"%PDF-1.4 offer".to_vec());
     let checksum = "AB".repeat(32);
     document.original_checksum = Some(checksum.clone());
@@ -762,7 +761,7 @@ async fn tc_120_letter_case_does_not_make_a_stored_checksum_stale() {
 // real list route, and the archive is a stand-in it must not reach.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_listing_token_refusal_names_the_source() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let source = approve_one(&ts, "paperless").await;
     let other = approve_one(&ts, "paperless-other").await;
     assert_ne!(source.id, other.id);
@@ -847,7 +846,7 @@ fn expected_status(token: &str, own: &str, other: &str) -> u16 {
 
 /// Registers one Rinnsal with one proposed source, approves it as the owner and
 /// returns the approved source.
-async fn approve_one(ts: &TestHausteich, name: &str) -> hausteich_client::ApprovedSource {
+async fn approve_one(ts: &TestPond, name: &str) -> hausteich_client::ApprovedSource {
     let registration = ts
         .client
         .register(
@@ -860,8 +859,7 @@ async fn approve_one(ts: &TestHausteich, name: &str) -> hausteich_client::Approv
         .await
         .expect("registration");
     let registration_id = ts.wait_for_pending_registration().await;
-    ts.decide_registration(&registration_id, "approve", &[(name, "document")])
-        .await;
+    ts.decide(&registration_id, "approve", &[name]).await;
     let decision = ts
         .client
         .wait_for_decision(&registration, Duration::from_millis(10))
@@ -881,7 +879,7 @@ async fn approve_one(ts: &TestHausteich, name: &str) -> hausteich_client::Approv
 // answered gone.
 #[tokio::test]
 async fn tc_47_the_binary_delivers_once_and_serves_the_upload() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let upload = b"%PDF-1.4 the original upload".to_vec();
     let paperless =
         MockPaperless::start(vec![MockDocument::new(11, "Binary run", upload.clone())]).await;
@@ -902,8 +900,7 @@ async fn tc_47_the_binary_delivers_once_and_serves_the_upload() {
         .spawn()
         .expect("spawn the paperless binary");
     let registration_id = ts.wait_for_pending_registration().await;
-    ts.decide_registration(&registration_id, "approve", &[("paperless", "document")])
-        .await;
+    ts.decide(&registration_id, "approve", &["paperless"]).await;
     let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
         .await
         .expect("the binary exits after one pass")
@@ -937,8 +934,8 @@ async fn tc_47_the_binary_delivers_once_and_serves_the_upload() {
         .kill_on_drop(true)
         .spawn()
         .expect("spawn the paperless binary again");
-    let online = wait_until(Duration::from_secs(10), || source_online(&ts, &source_id)).await;
-    assert!(online, "the source is online while the process runs");
+    ts.wait_for_online(&source_id, true, Duration::from_secs(10))
+        .await;
     let response = ts
         .client
         .get_original(&source_id, "11")
@@ -990,8 +987,8 @@ async fn tc_47_the_binary_delivers_once_and_serves_the_upload() {
     assert!(paperless.unexpected().is_empty());
 }
 
-fn write_config(ts: &TestHausteich, config: &RinnsalConfig) -> PathBuf {
-    let path = ts.dir.path().join("paperless-config.json");
+fn write_config(ts: &TestPond, config: &RinnsalConfig) -> PathBuf {
+    let path = ts.data_dir.join("paperless-config.json");
     std::fs::write(
         &path,
         serde_json::to_vec_pretty(config).expect("config serializes"),
@@ -1001,26 +998,13 @@ fn write_config(ts: &TestHausteich, config: &RinnsalConfig) -> PathBuf {
 }
 
 /// Whether the pond holds one item of a source.
-async fn pond_has(ts: &TestHausteich, source_id: &str, item_id: &str) -> bool {
+async fn pond_has(ts: &TestPond, source_id: &str, item_id: &str) -> bool {
     ts.client
         .list_all_items(source_id)
         .await
         .expect("pond item list")
         .iter()
         .any(|item| item.id == item_id)
-}
-
-/// Whether the dashboard marks one source online.
-async fn source_online(ts: &TestHausteich, source_id: &str) -> bool {
-    let page = ts.admin_page().await;
-    let marker = format!("data-source-id=\"{source_id}\"");
-    let Some(start) = page.find(&marker) else {
-        return false;
-    };
-    let row = &page[start..];
-    let end = row.find('>').map(|end| end + 1).unwrap_or(row.len());
-    let tag = &row[..end];
-    tag.contains("data-online=\"true\"")
 }
 
 async fn wait_until<F, Fut>(timeout: Duration, mut condition: F) -> bool

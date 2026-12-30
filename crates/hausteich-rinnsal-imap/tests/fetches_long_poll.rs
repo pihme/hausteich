@@ -22,7 +22,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::TestHausteich;
 use hausteich_client::{
     ApprovedSource, FetchTask, PinnedClient, ProposedSource, RegistrationState,
 };
@@ -31,7 +30,8 @@ use hausteich_rinnsal::fetch::{
     answer_original, serve_source, AnswerFuture, FetchDeliverer, Original, PollFuture,
     ResolveFuture,
 };
-use hausteich_server::FetchConfig;
+use hausteich_test_pond::FetchConfig;
+use hausteich_test_pond::TestPond;
 use serde_json::Value;
 
 fn raw_message(subject: &str, message_id: &str, body: &str) -> Vec<u8> {
@@ -48,7 +48,7 @@ fn raw_message(subject: &str, message_id: &str, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-async fn approved_source(ts: &TestHausteich) -> ApprovedSource {
+async fn approved_source(ts: &TestPond) -> ApprovedSource {
     let registration = ts
         .client
         .register(
@@ -60,12 +60,8 @@ async fn approved_source(ts: &TestHausteich) -> ApprovedSource {
         )
         .await
         .expect("register");
-    ts.decide_registration(
-        &registration.registration_id,
-        "approve",
-        &[("Personal", "mail")],
-    )
-    .await;
+    ts.decide(&registration.registration_id, "approve", &["Personal"])
+        .await;
     match ts
         .client
         .poll_registration(&registration.registration_id, &registration.secret)
@@ -78,7 +74,7 @@ async fn approved_source(ts: &TestHausteich) -> ApprovedSource {
 }
 
 /// Syncs one mailbox into the source, so the tests have items to fetch.
-async fn sync_mailbox(ts: &TestHausteich, source: &ApprovedSource) {
+async fn sync_mailbox(ts: &TestPond, source: &ApprovedSource) {
     let mail = BTreeMap::from([(
         "INBOX".to_string(),
         MockMailbox::new(vec![
@@ -99,7 +95,7 @@ async fn sync_mailbox(ts: &TestHausteich, source: &ApprovedSource) {
         server_url: ts.base_url(),
         fingerprint: ts.fingerprint(),
         rinnsal_name: "imap-home".to_string(),
-        state_file: ts.dir.path().join("state.json"),
+        state_file: ts.data_dir.join("state.json"),
         poll_interval_ms: 10,
         sync_interval_secs: 300,
         mailboxes: vec![hausteich_rinnsal_imap::config::MailboxConfig {
@@ -127,7 +123,7 @@ async fn sync_mailbox(ts: &TestHausteich, source: &ApprovedSource) {
     rinnsal.sync_once(&state).await.expect("sync");
 }
 
-async fn item_ids(ts: &TestHausteich, source_id: &str) -> BTreeMap<String, String> {
+async fn item_ids(ts: &TestPond, source_id: &str) -> BTreeMap<String, String> {
     let list: Value = ts
         .client
         .get(&format!("/v1/sources/{source_id}/items"))
@@ -266,12 +262,7 @@ impl FetchDeliverer for Walk {
     }
 }
 
-fn walk(
-    ts: &TestHausteich,
-    source: &ApprovedSource,
-    polls: Arc<OpenPolls>,
-    hold_first: bool,
-) -> Walk {
+fn walk(ts: &TestPond, source: &ApprovedSource, polls: Arc<OpenPolls>, hold_first: bool) -> Walk {
     Walk {
         client: ts.client.clone(),
         source: source.clone(),
@@ -305,7 +296,7 @@ async fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
 /// the walk's bytes.
 #[tokio::test]
 async fn one_poll_is_open_and_a_queued_task_is_served_after_the_delivery() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let source = approved_source(&ts).await;
     sync_mailbox(&ts, &source).await;
     let ids = item_ids(&ts, &source.id).await;
@@ -418,7 +409,7 @@ async fn one_poll_is_open_and_a_queued_task_is_served_after_the_delivery() {
 /// `401` for `Personal` and says the token was revoked, without echoing it.
 #[tokio::test]
 async fn revoked_source_token_ends_the_fetch_loop_naming_the_source() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mail = BTreeMap::from([(
         "INBOX".to_string(),
         MockMailbox::new(vec![MockMessage::new(
@@ -434,7 +425,7 @@ async fn revoked_source_token_ends_the_fetch_loop_naming_the_source() {
         server_url: ts.base_url(),
         fingerprint: ts.fingerprint(),
         rinnsal_name: "imap-home".to_string(),
-        state_file: ts.dir.path().join("loop-revoked.json"),
+        state_file: ts.data_dir.join("loop-revoked.json"),
         poll_interval_ms: 10,
         sync_interval_secs: 300,
         mailboxes: vec![hausteich_rinnsal_imap::config::MailboxConfig {
@@ -491,7 +482,7 @@ impl Walk {
 /// instead.
 #[tokio::test]
 async fn no_waiter_is_an_empty_503() {
-    let ts = TestHausteich::start_with_fetch_config(FetchConfig {
+    let ts = TestPond::start_with_fetch_config(FetchConfig {
         timeout: Duration::from_millis(100),
         ..FetchConfig::default()
     })

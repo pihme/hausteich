@@ -21,5 +21,5 @@ webpki-roots.workspace = true
 
 [dev-dependencies]
 hausteich-acceptance = { path = "../hausteich-acceptance" }
-hausteich-server = { path = "../hausteich-server" }
+hausteich-test-pond = { path = "../hausteich-test-pond" }
 tempfile = "3"

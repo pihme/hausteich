@@ -6,15 +6,15 @@ mod common;
 
 use std::path::PathBuf;
 
-use common::TestHausteich;
 use hausteich_client::{ItemPayload, ItemSummary, ProposedSource};
 use hausteich_rinnsal_folder::config::{RinnsalConfig, RootConfig};
 use hausteich_rinnsal_folder::rinnsal::Rinnsal;
 use hausteich_rinnsal_folder::state::{RinnsalState, StoredSource};
+use hausteich_test_pond::TestPond;
 use serde_json::{json, Map, Value};
 
 fn config_for(
-    ts: &TestHausteich,
+    ts: &TestPond,
     state_file: PathBuf,
     roots: Vec<RootConfig>,
     blacklist: Vec<&str>,
@@ -55,7 +55,7 @@ fn home_root(fixture: &common::Fixture) -> RootConfig {
 
 /// Registers and approves one source per root, then stores the state the
 /// Rinnsal keeps for them.
-async fn approved_state(ts: &TestHausteich, roots: &[RootConfig]) -> RinnsalState {
+async fn approved_state(ts: &TestPond, roots: &[RootConfig]) -> RinnsalState {
     let proposed: Vec<ProposedSource> = roots
         .iter()
         .map(|root| ProposedSource {
@@ -68,15 +68,12 @@ async fn approved_state(ts: &TestHausteich, roots: &[RootConfig]) -> RinnsalStat
         .register("folder-laptop", &proposed)
         .await
         .expect("register");
-    let approved: Vec<(String, &str)> = roots
+    let approved: Vec<String> = roots
         .iter()
-        .map(|root| (format!("laptop {}", root.name), "file"))
+        .map(|root| format!("laptop {}", root.name))
         .collect();
-    let approved_refs: Vec<(&str, &str)> = approved
-        .iter()
-        .map(|(name, kind)| (name.as_str(), *kind))
-        .collect();
-    ts.decide_registration(&registration.registration_id, "approve", &approved_refs)
+    let approved_refs: Vec<&str> = approved.iter().map(String::as_str).collect();
+    ts.decide(&registration.registration_id, "approve", &approved_refs)
         .await;
     let sources = match ts
         .client
@@ -106,7 +103,7 @@ async fn approved_state(ts: &TestHausteich, roots: &[RootConfig]) -> RinnsalStat
     }
 }
 
-async fn pond_ids(ts: &TestHausteich, source_id: &str) -> Vec<String> {
+async fn pond_ids(ts: &TestPond, source_id: &str) -> Vec<String> {
     let mut ids: Vec<String> = ts
         .client
         .list_all_items(source_id)
@@ -132,7 +129,7 @@ fn encode(value: &str) -> String {
     out
 }
 
-async fn item(ts: &TestHausteich, source_id: &str, item_id: &str) -> Value {
+async fn item(ts: &TestPond, source_id: &str, item_id: &str) -> Value {
     let response = ts
         .client
         .get(&format!(
@@ -145,7 +142,7 @@ async fn item(ts: &TestHausteich, source_id: &str, item_id: &str) -> Value {
     response.json().expect("item JSON")
 }
 
-async fn put_item(ts: &TestHausteich, source: &StoredSource, item_id: &str, payload: &ItemPayload) {
+async fn put_item(ts: &TestPond, source: &StoredSource, item_id: &str, payload: &ItemPayload) {
     let put = ts
         .client
         .put_item(&source.id, item_id, &source.token, payload)
@@ -178,7 +175,7 @@ fn fields(size: u64, modified: i64) -> Map<String, Value> {
 // stays on disk. Taking the exclusions out again delivers the files once more.
 #[tokio::test]
 async fn tc_124_a_narrowed_config_deletes_the_items_it_no_longer_delivers() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let fixture = common::Fixture::new();
     let archived = fixture.write("archived/readme.txt", "an archived page");
     let secret = fixture.write("id_rsa", "a key");
@@ -190,7 +187,7 @@ async fn tc_124_a_narrowed_config_deletes_the_items_it_no_longer_delivers() {
     let roots = vec![docs_root(&fixture)];
     let state = approved_state(&ts, &roots).await;
     let source = state.sources[0].clone();
-    let state_file = ts.dir.path().join("s.json");
+    let state_file = ts.data_dir.join("s.json");
 
     // Everything is delivered under the wide config.
     let wide = Rinnsal::new(config_for(
@@ -268,7 +265,7 @@ async fn tc_124_a_narrowed_config_deletes_the_items_it_no_longer_delivers() {
 // The owner revokes the source, and its token is refused from then on.
 #[tokio::test]
 async fn tc_124_a_removed_root_leaves_its_source_and_its_deletions() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let fixture = common::Fixture::new();
     fixture.write("docs-note.txt", "under the docs root");
     let other = fixture.base().join("media");
@@ -284,7 +281,7 @@ async fn tc_124_a_removed_root_leaves_its_source_and_its_deletions() {
     let state = approved_state(&ts, &roots).await;
     let docs = state.sources[0].clone();
     let media = state.sources[1].clone();
-    let state_file = ts.dir.path().join("s.json");
+    let state_file = ts.data_dir.join("s.json");
     state.save(&state_file).expect("state saved");
 
     Rinnsal::new(config_for(
@@ -360,14 +357,14 @@ async fn tc_124_a_removed_root_leaves_its_source_and_its_deletions() {
 // its own, or the archive's item would fail to be stored the next sync.
 #[tokio::test]
 async fn tc_124_deleting_a_stored_archive_takes_its_members() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let fixture = common::Fixture::new();
     fixture.write("archived/bundle.tar", "a whole file claim");
     fixture.write("kept.txt", "kept all along");
     let roots = vec![home_root(&fixture)];
     let state = approved_state(&ts, &roots).await;
     let source = state.sources[0].clone();
-    let state_file = ts.dir.path().join("s.json");
+    let state_file = ts.data_dir.join("s.json");
 
     // The archive item, as the folder archive delivery (#95) leaves one: a
     // `.tar` is no item, so a sync deletes it; its stored size and time say

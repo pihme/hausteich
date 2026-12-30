@@ -3,11 +3,11 @@ mod common;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use common::TestHausteich;
 use hausteich_mock_imap::{MockImapServer, MockMailbox, MockMessage};
 use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
 use hausteich_rinnsal_imap::rinnsal::{RegistrationDecision, Rinnsal, RinnsalError};
 use hausteich_rinnsal_imap::state::StoredSource;
+use hausteich_test_pond::TestPond;
 use serde_json::{json, Value};
 
 fn raw_message(subject: &str, message_id: &str, body: &str) -> Vec<u8> {
@@ -40,7 +40,7 @@ fn mailbox(name: &str, port: u16, folders: &[&str]) -> MailboxConfig {
 }
 
 fn config(
-    ts: &TestHausteich,
+    ts: &TestPond,
     state_file: std::path::PathBuf,
     mailboxes: Vec<MailboxConfig>,
 ) -> RinnsalConfig {
@@ -61,7 +61,7 @@ fn config(
 // sync delivers each mailbox's messages to its own source with all fields.
 #[tokio::test]
 async fn tc_04_tc_33_tc_35_register_approve_and_initial_sync() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
 
     let mut personal_mail = BTreeMap::new();
     personal_mail.insert(
@@ -89,7 +89,7 @@ async fn tc_04_tc_33_tc_35_register_approve_and_initial_sync() {
     );
     let work_imap = MockImapServer::start(work_mail).await;
 
-    let state_file = ts.dir.path().join("state").join("imap.json");
+    let state_file = ts.data_dir.join("state").join("imap.json");
     let config = config(
         &ts,
         state_file.clone(),
@@ -108,10 +108,10 @@ async fn tc_04_tc_33_tc_35_register_approve_and_initial_sync() {
         }
     });
     let registration_id = ts.wait_for_pending_registration().await;
-    ts.decide_registration(
+    ts.decide(
         &registration_id,
         "approve",
-        &[("Personal mailbox", "mail"), ("Work mailbox", "mail")],
+        &["Personal mailbox", "Work mailbox"],
     )
     .await;
 
@@ -241,7 +241,7 @@ async fn tc_04_tc_33_tc_35_register_approve_and_initial_sync() {
 // TC-9, TC-87: a denied registration exits cleanly and leaves no state file.
 #[tokio::test]
 async fn tc_09_tc_87_denied_registration_returns_denied_without_state() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mut mail = BTreeMap::new();
     mail.insert(
         "INBOX".to_string(),
@@ -252,7 +252,7 @@ async fn tc_09_tc_87_denied_registration_returns_denied_without_state() {
         )]),
     );
     let imap = MockImapServer::start(mail).await;
-    let state_file = ts.dir.path().join("state").join("denied.json");
+    let state_file = ts.data_dir.join("state").join("denied.json");
     let config = config(
         &ts,
         state_file.clone(),
@@ -264,8 +264,7 @@ async fn tc_09_tc_87_denied_registration_returns_denied_without_state() {
         rinnsal.load_or_register(Duration::from_millis(10)).await
     });
     let registration_id = ts.wait_for_pending_registration().await;
-    ts.decide_registration(&registration_id, "deny", &[("Personal", "mail")])
-        .await;
+    ts.decide(&registration_id, "deny", &["Personal"]).await;
 
     let decision = tokio::time::timeout(Duration::from_secs(5), pending)
         .await
@@ -284,7 +283,7 @@ async fn tc_09_tc_87_denied_registration_returns_denied_without_state() {
 // TC-9, TC-87: the binary exits with success on denial and does not retry.
 #[tokio::test]
 async fn tc_09_tc_87_denied_binary_exits_cleanly() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mut mail = BTreeMap::new();
     mail.insert(
         "INBOX".to_string(),
@@ -299,13 +298,13 @@ async fn tc_09_tc_87_denied_binary_exits_cleanly() {
         )]),
     );
     let imap = MockImapServer::start(mail).await;
-    let state_file = ts.dir.path().join("state").join("binary-denied.json");
+    let state_file = ts.data_dir.join("state").join("binary-denied.json");
     let config = config(
         &ts,
         state_file.clone(),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     );
-    let config_path = ts.dir.path().join("rinnsal.json");
+    let config_path = ts.data_dir.join("rinnsal.json");
     std::fs::write(
         &config_path,
         serde_json::to_vec_pretty(&config).expect("config serializes"),
@@ -323,8 +322,7 @@ async fn tc_09_tc_87_denied_binary_exits_cleanly() {
         .spawn()
         .expect("spawn rinnsal binary");
     let registration_id = ts.wait_for_pending_registration().await;
-    ts.decide_registration(&registration_id, "deny", &[("Personal", "mail")])
-        .await;
+    ts.decide(&registration_id, "deny", &["Personal"]).await;
 
     let output =
         wait_for_output_within(child, Duration::from_secs(30), "binary exits after denial").await;
@@ -341,7 +339,7 @@ async fn tc_09_tc_87_denied_binary_exits_cleanly() {
 // not echoed in the error message.
 #[tokio::test]
 async fn tc_09_revoked_source_token_surfaces_clear_error_without_token_leak() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mut mail = BTreeMap::new();
     mail.insert(
         "INBOX".to_string(),
@@ -364,10 +362,10 @@ async fn tc_09_revoked_source_token_surfaces_clear_error_without_token_leak() {
         )
         .await
         .expect("register");
-    ts.decide_registration(
+    ts.decide(
         &registration.registration_id,
         "approve",
-        &[("Personal mailbox", "mail")],
+        &["Personal mailbox"],
     )
     .await;
     let sources = match ts
@@ -380,7 +378,7 @@ async fn tc_09_revoked_source_token_surfaces_clear_error_without_token_leak() {
         other => panic!("expected approved, got {other:?}"),
     };
 
-    let state_file = ts.dir.path().join("state").join("revoked.json");
+    let state_file = ts.data_dir.join("state").join("revoked.json");
     let config = config(
         &ts,
         state_file,
@@ -419,7 +417,7 @@ async fn tc_09_revoked_source_token_surfaces_clear_error_without_token_leak() {
 // says the token was revoked, without ever echoing the token.
 #[tokio::test]
 async fn tc_09_revoked_source_token_names_the_source_on_the_sync_path() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mut mail = BTreeMap::new();
     mail.insert(
         "INBOX".to_string(),
@@ -442,12 +440,8 @@ async fn tc_09_revoked_source_token_names_the_source_on_the_sync_path() {
         )
         .await
         .expect("register");
-    ts.decide_registration(
-        &registration.registration_id,
-        "approve",
-        &[("Personal", "mail")],
-    )
-    .await;
+    ts.decide(&registration.registration_id, "approve", &["Personal"])
+        .await;
     let sources = match ts
         .client
         .poll_registration(&registration.registration_id, &registration.secret)
@@ -458,7 +452,7 @@ async fn tc_09_revoked_source_token_names_the_source_on_the_sync_path() {
         other => panic!("expected approved, got {other:?}"),
     };
 
-    let state_file = ts.dir.path().join("state").join("sync-revoked.json");
+    let state_file = ts.data_dir.join("state").join("sync-revoked.json");
     let config = config(
         &ts,
         state_file,
@@ -499,7 +493,7 @@ async fn tc_09_revoked_source_token_names_the_source_on_the_sync_path() {
 // before any message is read or written.
 #[tokio::test]
 async fn tc_09_unknown_token_fails_the_sync_at_the_listing() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mut mail = BTreeMap::new();
     mail.insert(
         "INBOX".to_string(),
@@ -522,12 +516,8 @@ async fn tc_09_unknown_token_fails_the_sync_at_the_listing() {
         )
         .await
         .expect("register");
-    ts.decide_registration(
-        &registration.registration_id,
-        "approve",
-        &[("Personal", "mail")],
-    )
-    .await;
+    ts.decide(&registration.registration_id, "approve", &["Personal"])
+        .await;
     let sources = match ts
         .client
         .poll_registration(&registration.registration_id, &registration.secret)
@@ -538,7 +528,7 @@ async fn tc_09_unknown_token_fails_the_sync_at_the_listing() {
         other => panic!("expected approved, got {other:?}"),
     };
 
-    let state_file = ts.dir.path().join("state").join("unknown-listing.json");
+    let state_file = ts.data_dir.join("state").join("unknown-listing.json");
     let config = config(
         &ts,
         state_file,
@@ -670,7 +660,7 @@ async fn wait_for_output_within(
 // exits with success; it never prints IMAP passwords.
 #[tokio::test]
 async fn tc_04_tc_33_tc_87_binary_approve_and_sync_once() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mut mail = BTreeMap::new();
     mail.insert(
         "INBOX".to_string(),
@@ -681,13 +671,13 @@ async fn tc_04_tc_33_tc_87_binary_approve_and_sync_once() {
         )]),
     );
     let imap = MockImapServer::start(mail).await;
-    let state_file = ts.dir.path().join("state").join("binary.json");
+    let state_file = ts.data_dir.join("state").join("binary.json");
     let config = config(
         &ts,
         state_file.clone(),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     );
-    let config_path = ts.dir.path().join("rinnsal.json");
+    let config_path = ts.data_dir.join("rinnsal.json");
     std::fs::write(
         &config_path,
         serde_json::to_vec_pretty(&config).expect("config serializes"),
@@ -706,7 +696,7 @@ async fn tc_04_tc_33_tc_87_binary_approve_and_sync_once() {
         .spawn()
         .expect("spawn rinnsal binary");
     let registration_id = ts.wait_for_pending_registration().await;
-    ts.decide_registration(&registration_id, "approve", &[("Personal mailbox", "mail")])
+    ts.decide(&registration_id, "approve", &["Personal mailbox"])
         .await;
 
     let output =
@@ -748,7 +738,7 @@ async fn tc_04_tc_33_tc_87_binary_approve_and_sync_once() {
     assert_eq!(item["container"], "INBOX");
 }
 
-async fn approved_source(ts: &TestHausteich, mailbox_name: &str) -> StoredSource {
+async fn approved_source(ts: &TestPond, mailbox_name: &str) -> StoredSource {
     let registration = ts
         .client
         .register(
@@ -760,12 +750,8 @@ async fn approved_source(ts: &TestHausteich, mailbox_name: &str) -> StoredSource
         )
         .await
         .expect("register");
-    ts.decide_registration(
-        &registration.registration_id,
-        "approve",
-        &[(mailbox_name, "mail")],
-    )
-    .await;
+    ts.decide(&registration.registration_id, "approve", &[mailbox_name])
+        .await;
     let sources = match ts
         .client
         .poll_registration(&registration.registration_id, &registration.secret)
@@ -798,7 +784,7 @@ fn single_mailbox_state(source: StoredSource) -> hausteich_rinnsal_imap::state::
 // unchanged messages are skipped.
 #[tokio::test]
 async fn tc_89_second_run_delivers_only_changed_messages() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mut mail = BTreeMap::new();
     mail.insert(
         "INBOX".to_string(),
@@ -820,7 +806,7 @@ async fn tc_89_second_run_delivers_only_changed_messages() {
     let state = single_mailbox_state(source.clone());
     let config = config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     );
     let rinnsal = Rinnsal::new(config).expect("rinnsal");
@@ -914,7 +900,7 @@ async fn tc_89_second_run_delivers_only_changed_messages() {
 // move is the change that replaces the stored text.
 #[tokio::test]
 async fn tc_89_tc_90_tc_92_changed_message_replaces_text_and_search_finds_only_new_text() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mut mail = BTreeMap::new();
     mail.insert(
         "INBOX".to_string(),
@@ -934,7 +920,7 @@ async fn tc_89_tc_90_tc_92_changed_message_replaces_text_and_search_finds_only_n
     let state = single_mailbox_state(source.clone());
     let config = config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX", "Archive"])],
     );
     let rinnsal = Rinnsal::new(config).expect("rinnsal");
@@ -1067,7 +1053,7 @@ async fn tc_89_tc_90_tc_92_changed_message_replaces_text_and_search_finds_only_n
 // full sync reconciles across all configured folders.
 #[tokio::test]
 async fn tc_34_tc_90_moved_message_keeps_id_and_updates_container_and_version() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let raw = raw_message(
         "Moved message",
         "move-1@example.test",
@@ -1084,7 +1070,7 @@ async fn tc_34_tc_90_moved_message_keeps_id_and_updates_container_and_version() 
     let state = single_mailbox_state(source.clone());
     let config = config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX", "Archive"])],
     );
     let rinnsal = Rinnsal::new(config).expect("rinnsal");
@@ -1164,7 +1150,7 @@ async fn tc_34_tc_90_moved_message_keeps_id_and_updates_container_and_version() 
 // after the next run, while remaining messages stay.
 #[tokio::test]
 async fn tc_90_deleted_message_is_removed_from_pond_after_next_run() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let keep = MockMessage::new(
         20,
         &["\\Seen"],
@@ -1185,7 +1171,7 @@ async fn tc_90_deleted_message_is_removed_from_pond_after_next_run() {
     let state = single_mailbox_state(source.clone());
     let config = config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     );
     let rinnsal = Rinnsal::new(config).expect("rinnsal");
@@ -1298,7 +1284,7 @@ async fn tc_90_deleted_message_is_removed_from_pond_after_next_run() {
 // completion in id order, so incremental sync sees every stored item.
 #[tokio::test]
 async fn tc_24_client_pages_item_list_to_completion_in_id_order() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let source = approved_source(&ts, "Personal").await;
     for index in 0..101 {
         let id = format!("item-{index:03}");

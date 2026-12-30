@@ -1,125 +1,46 @@
 #![allow(dead_code)]
 
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use hausteich_client::{
-    ApprovedSource, ItemPayload, PinnedClient, ProposedSource, RegistrationState,
-};
-use hausteich_server::{
-    start_server, start_server_with_fetch_config, FetchConfig, RunningServer, ServerConfig,
-};
+use hausteich_client::{ApprovedSource, ItemPayload, ProposedSource};
+use hausteich_test_pond::TestPond;
 use serde_json::{json, Value};
-use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-pub struct TestServer {
-    pub dir: Option<TempDir>,
-    pub data_dir: PathBuf,
-    pub server: RunningServer,
-    pub client: PinnedClient,
-}
-
-impl TestServer {
-    pub async fn start() -> Self {
-        Self::start_with_fetch_config(FetchConfig::default()).await
-    }
-
-    pub async fn start_with_fetch_config(fetch_config: FetchConfig) -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let data_dir = dir.path().to_path_buf();
-        let server = start_on_with_fetch_config(&data_dir, fetch_config).await;
-        let client = PinnedClient::new(&server.base_url(), &server.fingerprint())
-            .expect("valid pinned client configuration");
-        Self {
-            dir: Some(dir),
-            data_dir,
-            server,
-            client,
-        }
-    }
-
-    pub async fn approve_source(&self, name: &str, kind: &str) -> ApprovedSource {
-        let registration = self
-            .client
-            .register(
-                "mcp-test",
-                &[ProposedSource {
-                    name: name.to_string(),
-                    kind: kind.to_string(),
-                }],
-            )
-            .await
-            .expect("registration succeeds");
-        let response = self
-            .client
-            .post_form(
-                &format!("/admin/registrations/{}", registration.registration_id),
-                &[
-                    ("action", "approve"),
-                    ("source_0_name", name),
-                    ("source_0_kind", kind),
-                ],
-            )
-            .await
-            .expect("approval request completes");
-        assert_eq!(response.status, 303);
-        match self
-            .client
-            .poll_registration(&registration.registration_id, &registration.secret)
-            .await
-            .expect("poll succeeds")
-        {
-            RegistrationState::Approved { sources } => sources.into_iter().next().unwrap(),
-            other => panic!("expected approved, got {other:?}"),
-        }
-    }
-
-    pub async fn deliver_item(&self, source: &ApprovedSource, id: &str, item: &ItemPayload) {
-        let response = self
-            .client
-            .put_item(&source.id, id, &source.token, item)
-            .await
-            .expect("put item request completes");
-        assert_eq!(response.status, 201, "body: {}", response.text());
-    }
-
-    pub fn source_online(&self, source_id: &str) -> bool {
-        let conn = rusqlite::Connection::open(self.data_dir.join("hausteich.sqlite3"))
-            .expect("open database");
-        let online: i64 = conn
-            .query_row(
-                "SELECT online FROM sources WHERE id = ?1",
-                [source_id],
-                |row| row.get(0),
-            )
-            .expect("source status row");
-        online != 0
-    }
-}
-
-async fn start_on_with_fetch_config(data_dir: &Path, fetch_config: FetchConfig) -> RunningServer {
-    let config = ServerConfig {
-        data_dir: data_dir.to_path_buf(),
-        listen_addr: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
-    };
-    start_server_with_fetch_config(config, fetch_config)
+/// Registers one source and approves it through the test pond.
+/// The kind is the kind on the registration proposal.
+pub async fn approved_source(ts: &TestPond, name: &str, kind: &str) -> ApprovedSource {
+    let registration = ts
+        .client
+        .register(
+            "mcp-test",
+            &[ProposedSource {
+                name: name.to_string(),
+                kind: kind.to_string(),
+            }],
+        )
         .await
-        .expect("server starts")
+        .expect("registration succeeds");
+    ts.approve(&registration.registration_id, &registration.secret, &[name])
+        .await
+        .into_iter()
+        .next()
+        .expect("one approved source")
 }
 
-#[allow(dead_code)]
-pub async fn start_server_default(data_dir: &Path) -> RunningServer {
-    let config = ServerConfig {
-        data_dir: data_dir.to_path_buf(),
-        listen_addr: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
-    };
-    start_server(config).await.expect("server starts")
+pub async fn deliver_item(ts: &TestPond, source: &ApprovedSource, id: &str, item: &ItemPayload) {
+    let response = ts
+        .client
+        .put_item(&source.id, id, &source.token, item)
+        .await
+        .expect("put item request completes");
+    assert_eq!(response.status, 201, "body: {}", response.text());
 }
 
+/// The stdio stand-in for the MCP adapter: a child process, its stdin and stdout,
+/// and the tool calls the tests send.
 pub struct McpProcess {
     child: Child,
     stdin: ChildStdin,
@@ -153,9 +74,9 @@ impl McpProcess {
         }
     }
 
-    pub async fn spawn_for_server(ts: &TestServer) -> Self {
-        let url = ts.server.base_url();
-        let fingerprint = ts.server.fingerprint();
+    pub async fn spawn_for_server(ts: &TestPond) -> Self {
+        let url = ts.base_url();
+        let fingerprint = ts.fingerprint();
         Self::spawn(&["--server-url", &url, "--fingerprint", &fingerprint], &[]).await
     }
 
@@ -236,15 +157,4 @@ impl McpProcess {
             .expect("wait adapter");
         assert!(status.success(), "adapter exits cleanly: {status}");
     }
-}
-
-pub async fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
-        if condition() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("condition was not met within {timeout:?}");
 }

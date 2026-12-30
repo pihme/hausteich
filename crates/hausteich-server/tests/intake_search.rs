@@ -1,10 +1,8 @@
-mod common;
-
-use common::TestServer;
-use hausteich_client::{ApprovedSource, ClientResponse, ProposedSource, RegistrationState};
+use hausteich_client::{ApprovedSource, ClientResponse, ProposedSource};
+use hausteich_test_pond::TestPond;
 use serde_json::{json, Value};
 
-async fn approve_source(ts: &TestServer, name: &str, kind: &str) -> ApprovedSource {
+async fn approve_source(ts: &TestPond, name: &str, kind: &str) -> ApprovedSource {
     let registration = ts
         .client
         .register(
@@ -16,32 +14,15 @@ async fn approve_source(ts: &TestServer, name: &str, kind: &str) -> ApprovedSour
         )
         .await
         .expect("registration succeeds");
-    let response = ts
-        .client
-        .post_form(
-            &format!("/admin/registrations/{}", registration.registration_id),
-            &[
-                ("action", "approve"),
-                ("source_0_name", name),
-                ("source_0_kind", kind),
-            ],
-        )
+    ts.approve(&registration.registration_id, &registration.secret, &[name])
         .await
-        .expect("approval request completes");
-    assert_eq!(response.status, 303);
-    match ts
-        .client
-        .poll_registration(&registration.registration_id, &registration.secret)
-        .await
-        .expect("poll succeeds")
-    {
-        RegistrationState::Approved { sources } => sources.into_iter().next().unwrap(),
-        other => panic!("expected approved, got {other:?}"),
-    }
+        .into_iter()
+        .next()
+        .expect("one approved source")
 }
 
 async fn put_item(
-    ts: &TestServer,
+    ts: &TestPond,
     source: &ApprovedSource,
     id: &str,
     body: &Value,
@@ -61,7 +42,7 @@ async fn put_item(
 }
 
 async fn patch_item(
-    ts: &TestServer,
+    ts: &TestPond,
     source: &ApprovedSource,
     id: &str,
     body: &Value,
@@ -80,12 +61,12 @@ async fn patch_item(
         .expect("PATCH request completes")
 }
 
-async fn get_item(ts: &TestServer, source: &ApprovedSource, id: &str) -> ClientResponse {
+async fn get_item(ts: &TestPond, source: &ApprovedSource, id: &str) -> ClientResponse {
     let path = format!("/v1/sources/{}/items/{id}", source.id);
     ts.client.get(&path).await.expect("GET request completes")
 }
 
-async fn delete_item(ts: &TestServer, source: &ApprovedSource, id: &str) -> ClientResponse {
+async fn delete_item(ts: &TestPond, source: &ApprovedSource, id: &str) -> ClientResponse {
     let path = format!("/v1/sources/{}/items/{id}", source.id);
     ts.client
         .send("DELETE", &path, Some(&source.token), None, None)
@@ -93,7 +74,7 @@ async fn delete_item(ts: &TestServer, source: &ApprovedSource, id: &str) -> Clie
         .expect("DELETE request completes")
 }
 
-async fn list_items(ts: &TestServer, source_id: &str, query: &str) -> ClientResponse {
+async fn list_items(ts: &TestPond, source_id: &str, query: &str) -> ClientResponse {
     let suffix = if query.is_empty() {
         String::new()
     } else {
@@ -135,7 +116,7 @@ fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
-async fn search(ts: &TestServer, body: &Value) -> ClientResponse {
+async fn search(ts: &TestPond, body: &Value) -> ClientResponse {
     ts.client
         .post_json("/v1/search", body)
         .await
@@ -147,7 +128,7 @@ async fn search(ts: &TestServer, body: &Value) -> ClientResponse {
 // empty IN lists match nothing and invalid dates are refused.
 #[tokio::test]
 async fn tc_64_six_filters_narrow_candidates_before_ranking() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let mail = approve_source(&ts, "Personal", "mail").await;
     let docs = approve_source(&ts, "Docs", "document").await;
 
@@ -209,7 +190,7 @@ async fn tc_64_six_filters_narrow_candidates_before_ranking() {
         assert_eq!(put_item(&ts, source, id, &body).await.status, 201);
     }
 
-    async fn hit_ids(ts: &TestServer, body: Value) -> Vec<String> {
+    async fn hit_ids(ts: &TestPond, body: Value) -> Vec<String> {
         let response = search(ts, &body).await;
         assert_eq!(response.status, 200, "body: {}", response.text());
         let result: Value = response.json().expect("search JSON");
@@ -361,7 +342,7 @@ async fn tc_64_six_filters_narrow_candidates_before_ranking() {
 // grouping, and all common and custom metadata fields on the hit.
 #[tokio::test]
 async fn tc_65_grouped_hits_passages_scores_and_metadata() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
 
     let parent = json!({
@@ -480,7 +461,7 @@ async fn tc_65_grouped_hits_passages_scores_and_metadata() {
 // ranking relies on the real model's semantic embeddings, not folded tokens.
 #[tokio::test]
 async fn tc_66_tc_67_tc_93_multilingual_search_without_auth_or_llm() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "Languages", "mail").await;
 
     let items = [
@@ -528,7 +509,7 @@ async fn tc_66_tc_67_tc_93_multilingual_search_without_auth_or_llm() {
         );
     }
 
-    async fn first_id_without_token(ts: &TestServer, query: &str) -> Option<String> {
+    async fn first_id_without_token(ts: &TestPond, query: &str) -> Option<String> {
         let response = search(ts, &json!({"query": query, "limit": 10})).await;
         assert_eq!(response.status, 200, "query {query} failed");
         let result: Value = response.json().expect("search JSON");
@@ -598,7 +579,7 @@ async fn tc_66_tc_67_tc_93_multilingual_search_without_auth_or_llm() {
 // of the returned passage text. A word only in the title finds a body chunk.
 #[tokio::test]
 async fn tc_16_tc_59_tc_60_all_formats_and_title_context() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "Documents", "file").await;
 
     let plain = json!({
@@ -787,7 +768,7 @@ async fn tc_16_tc_59_tc_60_all_formats_and_title_context() {
 // in Hausteich's own SQLite database; search persists across a server restart.
 #[tokio::test]
 async fn tc_61_model_descriptor_and_sqlite_persistence() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
     let body = json!({
         "version": "v1",
@@ -891,7 +872,7 @@ async fn tc_61_model_descriptor_and_sqlite_persistence() {
 // common and custom fields and chunks; an external id stays stable.
 #[tokio::test]
 async fn tc_12_tc_17_same_version_noop_and_new_version_replaces_item() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
 
     let v1 = json!({
@@ -1002,7 +983,7 @@ async fn tc_12_tc_17_same_version_noop_and_new_version_replaces_item() {
 // change is no longer in any passage.
 #[tokio::test]
 async fn tc_18_tc_119_patch_title_format_and_text_rebuild_chunks() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "Archive", "document").await;
 
     let delivered = json!({
@@ -1140,7 +1121,7 @@ async fn tc_18_tc_119_patch_title_format_and_text_rebuild_chunks() {
 // `null` is not a second way to say "absent" and never clears a value.
 #[tokio::test]
 async fn tc_119_a_null_attribute_is_refused_and_the_item_keeps_its_values() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
 
     let body = json!({
@@ -1230,7 +1211,7 @@ async fn tc_119_a_null_attribute_is_refused_and_the_item_keeps_its_values() {
 
 #[tokio::test]
 async fn tc_119_patch_refusals_leave_the_item_unchanged() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
     let other_source = approve_source(&ts, "Archive", "document").await;
 
@@ -1393,7 +1374,7 @@ async fn tc_119_patch_refusals_leave_the_item_unchanged() {
 // values.
 #[tokio::test]
 async fn tc_18_tc_119_patch_flags_and_version_leave_text_and_chunks() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
 
     let delivered = json!({
@@ -1490,7 +1471,7 @@ async fn tc_18_tc_119_patch_flags_and_version_leave_text_and_chunks() {
 // searchable.
 #[tokio::test]
 async fn tc_17_tc_92_replacement_drops_old_only_token_from_search() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
 
     let v1 = json!({
@@ -1588,7 +1569,7 @@ async fn tc_17_tc_92_replacement_drops_old_only_token_from_search() {
 // path on its own.
 #[tokio::test]
 async fn tc_92_a_new_version_replaces_the_searchable_text_and_title() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
 
     let first = json!({
@@ -1665,7 +1646,7 @@ async fn tc_92_a_new_version_replaces_the_searchable_text_and_title() {
 // item intact.
 #[tokio::test]
 async fn tc_12_tc_14_tc_17_tc_90_tc_92_replacement_replaces_all_fields_and_chunks() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
 
     for (id, text) in [
@@ -1869,7 +1850,7 @@ async fn tc_12_tc_14_tc_17_tc_90_tc_92_replacement_replaces_all_fields_and_chunk
 // removes items that name it as parent (descendants too).
 #[tokio::test]
 async fn tc_14_tc_23_tc_90_delete_item_descendants_and_unknown_id() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
     let other_source = approve_source(&ts, "Archive", "document").await;
 
@@ -2044,7 +2025,7 @@ async fn tc_14_tc_23_tc_90_delete_item_descendants_and_unknown_id() {
 // both.
 #[tokio::test]
 async fn tc_23_failed_delete_keeps_item_and_chunks() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
     let body = json!({
         "version": "v1",
@@ -2121,7 +2102,7 @@ async fn tc_23_failed_delete_keeps_item_and_chunks() {
 // a search hit is unchanged.
 #[tokio::test]
 async fn tc_24_item_list_pages_metadata_without_text() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
     let other_source = approve_source(&ts, "Archive", "document").await;
 
@@ -2346,7 +2327,7 @@ async fn tc_24_item_list_pages_metadata_without_text() {
 // token lists its items.
 #[tokio::test]
 async fn tc_24_item_list_verifies_a_presented_token() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
     let other_source = approve_source(&ts, "Archive", "document").await;
     let body = json!({
@@ -2407,7 +2388,7 @@ async fn tc_24_item_list_verifies_a_presented_token() {
 // no children field is stored or returned.
 #[tokio::test]
 async fn tc_13_tc_14_tc_16_tc_19_intake_validation_parent_and_privacy() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
     let other_source = approve_source(&ts, "Archive", "document").await;
 
@@ -2565,7 +2546,7 @@ async fn tc_13_tc_14_tc_16_tc_19_intake_validation_parent_and_privacy() {
 // text and all common and custom fields.
 #[tokio::test]
 async fn tc_02_tc_11_tc_15_tc_68_deliver_and_get_item_with_all_fields() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
 
     let fields = json!({
@@ -2642,7 +2623,7 @@ async fn tc_02_tc_11_tc_15_tc_68_deliver_and_get_item_with_all_fields() {
 // stored without being interpreted.
 #[tokio::test]
 async fn tc_120_content_hash_is_returned_listed_patched_and_leaves_chunks_alone() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let source = approve_source(&ts, "INBOX", "mail").await;
     let hash = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 

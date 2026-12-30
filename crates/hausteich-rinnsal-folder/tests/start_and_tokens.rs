@@ -7,11 +7,11 @@ mod common;
 
 use std::time::Duration;
 
-use common::TestHausteich;
 use hausteich_client::ItemPayload;
 use hausteich_rinnsal_folder::cli::{load_config, parse_args};
 use hausteich_rinnsal_folder::rinnsal::Rinnsal;
 use hausteich_rinnsal_folder::state::{RinnsalState, StoredSource};
+use hausteich_test_pond::TestPond;
 
 const REVOKED_TOKEN: &str = "tok_folder_revoked_synthetic_value";
 
@@ -114,7 +114,7 @@ fn common_example(dir: &std::path::Path) -> String {
 }
 
 async fn stored_source(
-    ts: &TestHausteich,
+    ts: &TestPond,
     token: &str,
 ) -> (
     StoredSource,
@@ -134,12 +134,8 @@ async fn stored_source(
         )
         .await
         .expect("register");
-    ts.decide_registration(
-        &registration.registration_id,
-        "approve",
-        &[("laptop docs", "file")],
-    )
-    .await;
+    ts.decide(&registration.registration_id, "approve", &["laptop docs"])
+        .await;
     let sources = match ts
         .client
         .poll_registration(&registration.registration_id, &registration.secret)
@@ -154,7 +150,7 @@ async fn stored_source(
         computer_name: "laptop".to_string(),
         server_url: ts.base_url(),
         fingerprint: ts.fingerprint(),
-        state_file: ts.dir.path().join("state.json"),
+        state_file: ts.data_dir.join("state.json"),
         poll_interval_ms: 10,
         sync_interval_secs: 300,
         roots: vec![hausteich_rinnsal_folder::config::RootConfig {
@@ -186,7 +182,7 @@ async fn stored_source(
 // the list answers 401.
 #[tokio::test]
 async fn tc_9_a_revoked_token_names_the_source_on_the_listing_path() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let (source, config, _fixture) = stored_source(&ts, REVOKED_TOKEN).await;
     let state = RinnsalState {
         rinnsal_name: "folder-laptop".to_string(),
@@ -225,7 +221,7 @@ async fn tc_9_a_revoked_token_names_the_source_on_the_listing_path() {
 // patch path runs for a folder file.
 #[tokio::test]
 async fn tc_9_a_revoked_token_names_the_source_on_the_patch_path() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let (source, config, fixture) = stored_source(&ts, REVOKED_TOKEN).await;
     let state = RinnsalState {
         rinnsal_name: "folder-laptop".to_string(),
@@ -283,7 +279,7 @@ async fn tc_9_a_revoked_token_names_the_source_on_the_patch_path() {
 // and the refusal names the source without echoing the token.
 #[tokio::test]
 async fn tc_9_a_revoked_token_is_refused_on_the_fetch_path() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let (source, config, _fixture) = stored_source(&ts, REVOKED_TOKEN).await;
     let state = RinnsalState {
         rinnsal_name: "folder-laptop".to_string(),

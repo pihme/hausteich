@@ -1,9 +1,7 @@
-mod common;
-
 use std::time::Duration;
 
-use common::TestServer;
 use hausteich_client::{ApprovedSource, ProposedSource, RegistrationState};
+use hausteich_test_pond::TestPond;
 
 fn proposed(name: &str, kind: &str) -> ProposedSource {
     ProposedSource {
@@ -16,7 +14,7 @@ fn proposed(name: &str, kind: &str) -> ProposedSource {
 // and returns a registration id and secret; polling with the secret answers pending.
 #[tokio::test]
 async fn tc_05_tc_06_register_returns_pending_registration_and_polls_pending() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
 
     let registration = ts
         .client
@@ -39,7 +37,7 @@ async fn tc_05_tc_06_register_returns_pending_registration_and_polls_pending() {
 // and invalid proposals (no sources, unknown kind, empty names) are refused.
 #[tokio::test]
 async fn tc_04_registration_proposes_multiple_sources_and_validates_them() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
 
     let registration = ts
         .client
@@ -104,7 +102,7 @@ async fn tc_04_registration_proposes_multiple_sources_and_validates_them() {
 // Polling answers approved with sources+tokens or denied.
 #[tokio::test]
 async fn tc_06_tc_07_admin_edits_approves_and_denies_registrations() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
 
     let approved_registration = ts
         .client
@@ -212,7 +210,7 @@ async fn tc_06_tc_07_admin_edits_approves_and_denies_registrations() {
 // rejected before intake validation runs.
 #[tokio::test]
 async fn tc_08_token_isolation_between_sources() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let registration = ts
         .client
         .register(
@@ -313,7 +311,7 @@ async fn tc_08_token_isolation_between_sources() {
 // Rinnsal.
 #[tokio::test]
 async fn tc_08_token_from_another_rinnsal_is_rejected() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let first = ts
         .client
         .register("imap-a", &[proposed("A", "mail")])
@@ -353,7 +351,7 @@ async fn tc_08_token_from_another_rinnsal_is_rejected() {
 }
 
 async fn approved_sources(
-    ts: &TestServer,
+    ts: &TestPond,
     registration: &hausteich_client::RegistrationResponse,
 ) -> Vec<ApprovedSource> {
     match ts
@@ -371,7 +369,7 @@ async fn approved_sources(
 // a denied registration cannot later be approved.
 #[tokio::test]
 async fn tc_09_tc_87_denied_rinnsal_exits_and_cannot_be_approved_later() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let registration = ts
         .client
         .register("imap-home", &[proposed("INBOX", "mail")])
@@ -433,7 +431,7 @@ async fn tc_09_tc_87_denied_rinnsal_exits_and_cannot_be_approved_later() {
 // TC-6: polling requires the registration secret; wrong or missing secrets get 401.
 #[tokio::test]
 async fn tc_06_poll_requires_the_registration_secret() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let registration = ts
         .client
         .register("imap-home", &[proposed("INBOX", "mail")])

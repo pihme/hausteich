@@ -3,12 +3,12 @@ mod common;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use common::TestHausteich;
 use hausteich_mock_imap::{MockImapServer, MockMailbox, MockMessage};
 use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
 use hausteich_rinnsal_imap::rinnsal::Rinnsal;
 use hausteich_rinnsal_imap::state::{RinnsalState, StoredSource};
-use hausteich_server::FetchConfig;
+use hausteich_test_pond::FetchConfig;
+use hausteich_test_pond::TestPond;
 use serde_json::Value;
 
 fn raw_message(subject: &str, message_id: &str, body: &str) -> Vec<u8> {
@@ -38,7 +38,7 @@ fn mailbox(name: &str, port: u16, folders: &[&str]) -> MailboxConfig {
 }
 
 fn config(
-    ts: &TestHausteich,
+    ts: &TestPond,
     state_file: std::path::PathBuf,
     mailboxes: Vec<MailboxConfig>,
 ) -> RinnsalConfig {
@@ -54,19 +54,6 @@ fn config(
     }
 }
 
-fn source_online(ts: &TestHausteich, source_id: &str) -> bool {
-    let conn =
-        rusqlite::Connection::open(ts.dir.path().join("hausteich.sqlite3")).expect("open database");
-    let online: i64 = conn
-        .query_row(
-            "SELECT online FROM sources WHERE id = ?1",
-            [source_id],
-            |row| row.get(0),
-        )
-        .expect("source status row");
-    online != 0
-}
-
 async fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
     let deadline = tokio::time::Instant::now() + timeout;
     while tokio::time::Instant::now() < deadline {
@@ -78,7 +65,7 @@ async fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
     panic!("condition was not met within {timeout:?}");
 }
 
-async fn approved_source(ts: &TestHausteich, mailbox_name: &str) -> StoredSource {
+async fn approved_source(ts: &TestPond, mailbox_name: &str) -> StoredSource {
     let registration = ts
         .client
         .register(
@@ -90,12 +77,8 @@ async fn approved_source(ts: &TestHausteich, mailbox_name: &str) -> StoredSource
         )
         .await
         .expect("register");
-    ts.decide_registration(
-        &registration.registration_id,
-        "approve",
-        &[(mailbox_name, "mail")],
-    )
-    .await;
+    ts.decide(&registration.registration_id, "approve", &[mailbox_name])
+        .await;
     let sources = match ts
         .client
         .poll_registration(&registration.registration_id, &registration.secret)
@@ -122,7 +105,7 @@ fn state_for(source: StoredSource) -> RinnsalState {
     }
 }
 
-async fn list_item_id(ts: &TestHausteich, source_id: &str) -> String {
+async fn list_item_id(ts: &TestPond, source_id: &str) -> String {
     let list: Value = ts
         .client
         .get(&format!("/v1/sources/{source_id}/items"))
@@ -142,7 +125,7 @@ async fn list_item_id(ts: &TestHausteich, source_id: &str) -> String {
 // the source offline and returns 503 while stored text stays available.
 #[tokio::test]
 async fn tc_26_tc_27_tc_69_tc_94_imap_rinnsal_fetches_original_and_goes_offline() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let raw = raw_message(
         "Heat pump offer",
         "offer-1@example.test",
@@ -158,7 +141,7 @@ async fn tc_26_tc_27_tc_69_tc_94_imap_rinnsal_fetches_original_and_goes_offline(
     let state = state_for(source.clone());
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     ))
     .expect("rinnsal");
@@ -171,7 +154,8 @@ async fn tc_26_tc_27_tc_69_tc_94_imap_rinnsal_fetches_original_and_goes_offline(
         let state = state.clone();
         async move { rinnsal.serve_fetches(&state).await }
     });
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
 
     let response = ts
         .client
@@ -200,7 +184,8 @@ async fn tc_26_tc_27_tc_69_tc_94_imap_rinnsal_fetches_original_and_goes_offline(
 
     // Stopping the Rinnsal ends its connection and makes the source offline.
     service.abort();
-    wait_until(Duration::from_secs(2), || !source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, false, Duration::from_secs(2))
+        .await;
     let offline = ts
         .client
         .get_original(&source.id, &item_id)
@@ -235,7 +220,7 @@ async fn tc_26_tc_27_tc_69_tc_94_imap_rinnsal_fetches_original_and_goes_offline(
 // reported gone, and a forged locator on a different item id is not trusted.
 #[tokio::test]
 async fn tc_27_tc_28_tc_70_imap_rinnsal_reports_gone_and_does_not_trust_locator() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let raw = raw_message(
         "Present message",
         "present-1@example.test",
@@ -251,7 +236,7 @@ async fn tc_27_tc_28_tc_70_imap_rinnsal_reports_gone_and_does_not_trust_locator(
     let state = state_for(source.clone());
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     ))
     .expect("rinnsal");
@@ -281,7 +266,8 @@ async fn tc_27_tc_28_tc_70_imap_rinnsal_reports_gone_and_does_not_trust_locator(
         let state = state.clone();
         async move { rinnsal.serve_fetches(&state).await }
     });
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
 
     let real = ts
         .client
@@ -293,7 +279,8 @@ async fn tc_27_tc_28_tc_70_imap_rinnsal_reports_gone_and_does_not_trust_locator(
 
     // Serving one fetch ends that long-poll round trip; wait until the
     // Rinnsal has reopened it before issuing the next fetch.
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
 
     let forged_response = ts
         .client
@@ -328,7 +315,7 @@ async fn tc_27_tc_28_tc_70_imap_rinnsal_reports_gone_and_does_not_trust_locator(
 // fetch loop.
 #[tokio::test]
 async fn tc_69_imap_rinnsal_large_original_returns_clear_413_and_keeps_serving() {
-    let ts = TestHausteich::start_with_fetch_config(FetchConfig {
+    let ts = TestPond::start_with_fetch_config(FetchConfig {
         timeout: Duration::from_secs(2),
         max_original_bytes: 512,
     })
@@ -348,7 +335,7 @@ async fn tc_69_imap_rinnsal_large_original_returns_clear_413_and_keeps_serving()
     let state = state_for(source.clone());
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     ))
     .expect("rinnsal");
@@ -395,7 +382,8 @@ async fn tc_69_imap_rinnsal_large_original_returns_clear_413_and_keeps_serving()
         let state = state.clone();
         async move { rinnsal.serve_fetches(&state).await }
     });
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
 
     let too_large = ts
         .client
@@ -407,7 +395,8 @@ async fn tc_69_imap_rinnsal_large_original_returns_clear_413_and_keeps_serving()
 
     // The fetch loop reconnects after the rejected original and still serves
     // the next item.
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
     let small_response = ts
         .client
         .get_original(&source.id, &small_id)
@@ -428,7 +417,7 @@ async fn tc_69_imap_rinnsal_large_original_returns_clear_413_and_keeps_serving()
 // stored text remains available.
 #[tokio::test]
 async fn tc_94_running_binary_serves_original_and_killed_process_goes_offline() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let raw = raw_message(
         "Binary original",
         "binary-original-1@example.test",
@@ -440,13 +429,13 @@ async fn tc_94_running_binary_serves_original_and_killed_process_goes_offline() 
         MockMailbox::new(vec![MockMessage::new(1, &["\\Seen"], raw.clone())]),
     );
     let imap = MockImapServer::start(mail).await;
-    let state_path = ts.dir.path().join("binary-state.json");
+    let state_path = ts.data_dir.join("binary-state.json");
     let config = config(
         &ts,
         state_path.clone(),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     );
-    let config_path = ts.dir.path().join("binary-config.json");
+    let config_path = ts.data_dir.join("binary-config.json");
     std::fs::write(
         &config_path,
         serde_json::to_vec_pretty(&config).expect("config serializes"),
@@ -466,7 +455,7 @@ async fn tc_94_running_binary_serves_original_and_killed_process_goes_offline() 
         .spawn()
         .expect("spawn rinnsal binary");
     let registration_id = ts.wait_for_pending_registration().await;
-    ts.decide_registration(&registration_id, "approve", &[("Personal mailbox", "mail")])
+    ts.decide(&registration_id, "approve", &["Personal mailbox"])
         .await;
 
     let mut state = None;
@@ -484,10 +473,8 @@ async fn tc_94_running_binary_serves_original_and_killed_process_goes_offline() 
     }
     let state = state.expect("state written after approval");
     let source = &state.sources[0];
-    wait_until(Duration::from_secs(5), || {
-        source_online(&ts, source.id.as_str())
-    })
-    .await;
+    ts.wait_for_online(source.id.as_str(), true, Duration::from_secs(5))
+        .await;
 
     let mut item_id = String::new();
     let sync_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -507,10 +494,8 @@ async fn tc_94_running_binary_serves_original_and_killed_process_goes_offline() 
     }
     assert!(!item_id.is_empty(), "binary synced the message");
 
-    wait_until(Duration::from_secs(2), || {
-        source_online(&ts, source.id.as_str())
-    })
-    .await;
+    ts.wait_for_online(source.id.as_str(), true, Duration::from_secs(2))
+        .await;
     let response = ts
         .client
         .get_original(&source.id, &item_id)
@@ -522,10 +507,8 @@ async fn tc_94_running_binary_serves_original_and_killed_process_goes_offline() 
 
     child.kill().await.expect("kill rinnsal binary");
     let _ = child.wait().await;
-    wait_until(Duration::from_secs(2), || {
-        !source_online(&ts, source.id.as_str())
-    })
-    .await;
+    ts.wait_for_online(source.id.as_str(), false, Duration::from_secs(2))
+        .await;
     let offline = ts
         .client
         .get_original(&source.id, &item_id)
@@ -547,7 +530,7 @@ async fn tc_94_running_binary_serves_original_and_killed_process_goes_offline() 
 // empty 503 that means the source is offline.
 #[tokio::test]
 async fn original_fetch_during_delivery_waits_for_the_next_long_poll() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let alpha = raw_message("Alpha", "alpha@example.test", "alpha body");
     let beta = raw_message("Beta", "beta@example.test", "beta body");
     let mut mail = BTreeMap::new();
@@ -563,7 +546,7 @@ async fn original_fetch_during_delivery_waits_for_the_next_long_poll() {
     let state = state_for(source.clone());
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     ))
     .expect("rinnsal");
@@ -596,7 +579,8 @@ async fn original_fetch_during_delivery_waits_for_the_next_long_poll() {
         let state = state.clone();
         async move { rinnsal.serve_fetches(&state).await }
     });
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
 
     let first = tokio::spawn({
         let client = ts.client.clone();
@@ -607,7 +591,8 @@ async fn original_fetch_during_delivery_waits_for_the_next_long_poll() {
     // The first long-poll has handed out its task and dropped. The source is
     // online again only once the next long-poll is registered, which has to
     // happen before this held body read finishes.
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
 
     let second = tokio::spawn({
         let client = ts.client.clone();
@@ -635,7 +620,7 @@ async fn original_fetch_during_delivery_waits_for_the_next_long_poll() {
 // not be the empty 503 that means the source is offline.
 #[tokio::test]
 async fn a_third_original_during_one_delivery_waits_for_a_new_long_poll() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let alpha = raw_message("Alpha", "alpha@example.test", "alpha body");
     let beta = raw_message("Beta", "beta@example.test", "beta body");
     let gamma = raw_message("Gamma", "gamma@example.test", "gamma body");
@@ -653,7 +638,7 @@ async fn a_third_original_during_one_delivery_waits_for_a_new_long_poll() {
     let state = state_for(source.clone());
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         vec![mailbox("Personal", imap.port(), &["INBOX"])],
     ))
     .expect("rinnsal");
@@ -687,7 +672,8 @@ async fn a_third_original_during_one_delivery_waits_for_a_new_long_poll() {
         let state = state.clone();
         async move { rinnsal.serve_fetches(&state).await }
     });
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
 
     let first = tokio::spawn({
         let client = ts.client.clone();
@@ -695,7 +681,8 @@ async fn a_third_original_during_one_delivery_waits_for_a_new_long_poll() {
         async move { client.get_original(&source_id, &alpha_id).await }
     });
     wait_until(Duration::from_secs(2), || imap.body_fetches_waiting() >= 1).await;
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
 
     let second = tokio::spawn({
         let client = ts.client.clone();
@@ -710,7 +697,8 @@ async fn a_third_original_during_one_delivery_waits_for_a_new_long_poll() {
     // The second request took the long-poll that was open during delivery.
     // The source is online again only once another long-poll is registered,
     // which has to happen before this held body read finishes.
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
 
     let third = tokio::spawn({
         let client = ts.client.clone();

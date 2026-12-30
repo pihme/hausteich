@@ -137,6 +137,77 @@ fn the_test_pond_is_only_a_test_dependency() {
     assert!(saw_acceptance, "acceptance manifest was not checked");
 }
 
+/// The folder, paperless, IMAP, acceptance, MCP and server tests start the
+/// pond through this crate. None of them still starts Hausteich itself, and
+/// none of them opens the database to decide whether a source is online.
+/// The MCP stdio stand-in stays in the MCP tests.
+#[test]
+fn the_moved_suites_start_the_pond_through_the_test_pond() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let suites = [
+        "hausteich-rinnsal-folder",
+        "hausteich-rinnsal-paperless",
+        "hausteich-rinnsal-imap",
+        "hausteich-acceptance",
+        "hausteich-mcp",
+        "hausteich-server",
+    ];
+    let mut problems = Vec::new();
+    for name in suites {
+        let crate_dir = crates.join(name);
+        let manifest = std::fs::read_to_string(crate_dir.join("Cargo.toml")).expect("manifest");
+        let dev = section(&manifest, "[dev-dependencies]");
+        if !dev.contains("hausteich-test-pond") {
+            problems.push(format!("{name} tests do not depend on hausteich-test-pond"));
+        }
+        let tests = crate_dir.join("tests");
+        for path in rust_files(&tests) {
+            let text = std::fs::read_to_string(&path).expect("read test");
+            let relative = path
+                .strip_prefix(&crates)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            if text.contains("SELECT online") {
+                problems.push(format!(
+                    "{relative} opens the database to decide whether a source is online"
+                ));
+            }
+            if text.contains("start_server(") || text.contains("start_server_with_fetch_config(") {
+                problems.push(format!(
+                    "{relative} starts the pond itself instead of through the test pond"
+                ));
+            }
+        }
+    }
+    let mcp_common = crates.join("hausteich-mcp/tests/common/mod.rs");
+    let mcp_text = std::fs::read_to_string(&mcp_common).unwrap_or_default();
+    if !mcp_text.contains("struct McpProcess") {
+        problems.push("the MCP stdio stand-in is no longer in the MCP tests".to_string());
+    }
+    assert!(
+        problems.is_empty(),
+        "the moved suites still carry their own pond start or an sqlite online check:\n{}",
+        problems.join("\n")
+    );
+}
+
+fn rust_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return files;
+    };
+    for entry in entries {
+        let path = entry.expect("test entry").path();
+        if path.is_dir() {
+            files.extend(rust_files(&path));
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            files.push(path);
+        }
+    }
+    files
+}
+
 fn section(manifest: &str, header: &str) -> String {
     let mut body = String::new();
     let mut inside = false;

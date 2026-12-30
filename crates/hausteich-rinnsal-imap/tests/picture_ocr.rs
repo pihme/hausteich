@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
-use common::{DoclingBehavior, MockDocling, TestHausteich};
+use common::{DoclingBehavior, MockDocling};
 use hausteich_client::ItemSummary;
 use hausteich_mock_imap::{MockImapServer, MockMailbox, MockMessage};
 use hausteich_rinnsal::conversion::{ConversionKind, ConversionRequest, ConvertedPart, Converter};
@@ -22,6 +22,7 @@ use hausteich_rinnsal_imap::attachment::attachment_id;
 use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
 use hausteich_rinnsal_imap::rinnsal::Rinnsal;
 use hausteich_rinnsal_imap::state::{RinnsalState, StoredSource};
+use hausteich_test_pond::TestPond;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -277,7 +278,7 @@ fn mailbox(port: u16) -> MailboxConfig {
 }
 
 fn config(
-    ts: &TestHausteich,
+    ts: &TestPond,
     state_file: std::path::PathBuf,
     port: u16,
     docling: Option<DoclingConfig>,
@@ -309,7 +310,7 @@ fn reading(reading: &str) -> DoclingBehavior {
     }
 }
 
-async fn approved_source(ts: &TestHausteich) -> StoredSource {
+async fn approved_source(ts: &TestPond) -> StoredSource {
     let registration = ts
         .client
         .register(
@@ -321,12 +322,8 @@ async fn approved_source(ts: &TestHausteich) -> StoredSource {
         )
         .await
         .expect("register");
-    ts.decide_registration(
-        &registration.registration_id,
-        "approve",
-        &[("Personal", "mail")],
-    )
-    .await;
+    ts.decide(&registration.registration_id, "approve", &["Personal"])
+        .await;
     let sources = match ts
         .client
         .poll_registration(&registration.registration_id, &registration.secret)
@@ -346,34 +343,10 @@ async fn approved_source(ts: &TestHausteich) -> StoredSource {
     }
 }
 
-fn source_online(ts: &TestHausteich, source_id: &str) -> bool {
-    let conn =
-        rusqlite::Connection::open(ts.dir.path().join("hausteich.sqlite3")).expect("open database");
-    let online: i64 = conn
-        .query_row(
-            "SELECT online FROM sources WHERE id = ?1",
-            [source_id],
-            |row| row.get(0),
-        )
-        .expect("source status row");
-    online != 0
-}
-
-async fn wait_until_online(ts: &TestHausteich, source_id: &str) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline {
-        if source_online(ts, source_id) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("source did not come online");
-}
-
 /// One running IMAP Rinnsal against a synthetic mailbox holding one message,
 /// with the real Hausteich server and a synthetic docling-serve behind it.
 struct Harness {
-    ts: TestHausteich,
+    ts: TestPond,
     imap: MockImapServer,
     rinnsal: Rinnsal,
     source: StoredSource,
@@ -383,7 +356,7 @@ struct Harness {
 }
 
 async fn harness(raw: Vec<u8>, message_id: &str, docling_config: Option<DoclingConfig>) -> Harness {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mut mail = BTreeMap::new();
     mail.insert(
         "INBOX".to_string(),
@@ -398,7 +371,7 @@ async fn harness(raw: Vec<u8>, message_id: &str, docling_config: Option<DoclingC
     };
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         imap.port(),
         docling_config,
     ))
@@ -640,7 +613,8 @@ async fn the_picture_is_found_by_its_words_and_comes_back_as_the_original() {
         let state = h.state.clone();
         async move { rinnsal.serve_fetches(&state).await }
     });
-    wait_until_online(&h.ts, &h.source.id).await;
+    h.ts.wait_for_online(&h.source.id, true, std::time::Duration::from_secs(2))
+        .await;
     let original = h.original(&id).await;
     assert_eq!(original.status, 200, "{}", original.text());
     assert_eq!(original.content_type.as_deref(), Some("image/png"));

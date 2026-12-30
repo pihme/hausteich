@@ -29,4 +29,5 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 
 [dev-dependencies]
+hausteich-test-pond = { path = "../hausteich-test-pond" }
 tempfile = "3"

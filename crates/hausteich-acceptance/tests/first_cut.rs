@@ -5,13 +5,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use base64::Engine as _;
-use common::{
-    attr, pending_section, source_row, tool_result, tool_structured, McpHarness, TestHausteich,
-};
+use common::{attr, pending_section, source_row, tool_result, tool_structured, McpHarness};
 use hausteich_client::{ItemPayload, ProposedSource, RegistrationState};
 use hausteich_mock_imap::{MockImapServer, MockMailbox, MockMessage};
 use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
 use hausteich_rinnsal_imap::rinnsal::{RegistrationDecision, Rinnsal};
+use hausteich_test_pond::TestPond;
 use serde_json::{json, Value};
 
 const DATE: &str = "Sat, 14 Mar 2026 10:26:53 +0100";
@@ -52,7 +51,7 @@ fn mailbox_cfg(name: &str, port: u16, folders: &[&str]) -> MailboxConfig {
 }
 
 fn rinnsal_config_named(
-    ts: &TestHausteich,
+    ts: &TestPond,
     name: &str,
     state_file: PathBuf,
     mailboxes: Vec<MailboxConfig>,
@@ -70,7 +69,7 @@ fn rinnsal_config_named(
 }
 
 fn rinnsal_config(
-    ts: &TestHausteich,
+    ts: &TestPond,
     state_file: PathBuf,
     mailboxes: Vec<MailboxConfig>,
 ) -> RinnsalConfig {
@@ -111,7 +110,7 @@ fn search_hit_in_first_ten(response: &Value, locator: &str) -> (usize, Value) {
 }
 
 async fn put_payload(
-    ts: &TestHausteich,
+    ts: &TestPond,
     source_id: &str,
     token: &str,
     id: &str,
@@ -139,7 +138,7 @@ async fn put_payload(
 #[tokio::test]
 async fn tc_01_tc_03_tc_72_tc_73_tc_74_tc_75_tc_79_tc_91_tc_92_tc_93_tc_94_tc_96_tc_97_first_cut_end_to_end(
 ) {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
 
     let heat_raw = raw_message(
         "Heat pump offer",
@@ -267,7 +266,7 @@ async fn tc_01_tc_03_tc_72_tc_73_tc_74_tc_75_tc_79_tc_91_tc_92_tc_93_tc_94_tc_96
     mail.insert("Archive".to_string(), MockMailbox::new(Vec::new()));
     let imap = MockImapServer::start(mail).await;
 
-    let state_file = ts.dir.path().join("state").join("first-cut.json");
+    let state_file = ts.data_dir.join("state").join("first-cut.json");
     let config = rinnsal_config(
         &ts,
         state_file.clone(),
@@ -287,7 +286,7 @@ async fn tc_01_tc_03_tc_72_tc_73_tc_74_tc_75_tc_79_tc_91_tc_92_tc_93_tc_94_tc_96
     assert!(html.contains("source_0_name"), "owner can edit sources");
 
     // Owner approves with an edited source name.
-    ts.decide_registration(&registration_id, "approve", &["Personal mailbox"])
+    ts.decide(&registration_id, "approve", &["Personal mailbox"])
         .await;
     let decision = tokio::time::timeout(Duration::from_secs(5), registration_task)
         .await
@@ -310,7 +309,7 @@ async fn tc_01_tc_03_tc_72_tc_73_tc_74_tc_75_tc_79_tc_91_tc_92_tc_93_tc_94_tc_96
     assert!(pending_section(&html).contains("No pending registrations"));
     let row = source_row(&html, &source.id);
     assert!(row.contains("Personal mailbox"));
-    assert_eq!(attr(row, "data-online=\""), "false");
+    assert_eq!(ts.online_marker(&source.id).await, "false");
 
     // Initial sync delivers everything; an immediate second run is a no-op.
     let first_sync = rinnsal.sync_once(&state).await.expect("initial sync");
@@ -346,10 +345,11 @@ async fn tc_01_tc_03_tc_72_tc_73_tc_74_tc_75_tc_79_tc_91_tc_92_tc_93_tc_94_tc_96
         let state = state.clone();
         async move { rinnsal.serve_fetches(&state).await }
     });
-    ts.wait_for_source_online(&source.id, true).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(5))
+        .await;
     let html = ts.dashboard().await;
     let row = source_row(&html, &source.id);
-    assert_eq!(attr(row, "data-online=\""), "true");
+    assert_eq!(ts.online_marker(&source.id).await, "true");
     let last_seen: i64 = attr(row, "data-last-seen=\"")
         .parse()
         .expect("last seen timestamp");
@@ -536,7 +536,8 @@ async fn tc_01_tc_03_tc_72_tc_73_tc_74_tc_75_tc_79_tc_91_tc_92_tc_93_tc_94_tc_96
     let mut after_delete_messages = updated_messages;
     after_delete_messages.pop();
     imap.set_messages("INBOX", after_delete_messages);
-    ts.wait_for_source_online(&source.id, true).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(5))
+        .await;
     let gone_original = mcp
         .call_tool(
             "get_original",
@@ -588,7 +589,8 @@ async fn tc_01_tc_03_tc_72_tc_73_tc_74_tc_75_tc_79_tc_91_tc_92_tc_93_tc_94_tc_96
 
     // TC-75, TC-94: with the Rinnsal running, get_original returns the exact
     // raw message base64-encoded with metadata.
-    ts.wait_for_source_online(&source.id, true).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(5))
+        .await;
     let online_original = mcp
         .call_tool(
             "get_original",
@@ -617,7 +619,8 @@ async fn tc_01_tc_03_tc_72_tc_73_tc_74_tc_75_tc_79_tc_91_tc_92_tc_93_tc_94_tc_96
     // Retry-After while stored text and searches remain available.
     fetch_service.abort();
     let _ = fetch_service.await;
-    ts.wait_for_source_online(&source.id, false).await;
+    ts.wait_for_online(&source.id, false, Duration::from_secs(5))
+        .await;
     let offline_original = mcp
         .call_tool(
             "get_original",
@@ -651,7 +654,7 @@ async fn tc_01_tc_03_tc_72_tc_73_tc_74_tc_75_tc_79_tc_91_tc_92_tc_93_tc_94_tc_96
     // database size and search traffic without query text.
     let html = ts.dashboard().await;
     let row = source_row(&html, &source.id);
-    assert_eq!(attr(row, "data-online=\""), "false");
+    assert_eq!(ts.online_marker(&source.id).await, "false");
     assert!(row.contains("Personal mailbox"));
     assert_eq!(attr(row, "data-item-count=\""), "15");
     let remaining_chunks: u64 = attr(row, "data-chunk-count=\"")
@@ -739,7 +742,7 @@ fn direct_search_hits(response: &Value) -> Vec<Value> {
     response["hits"].as_array().expect("hits array").clone()
 }
 
-async fn search_direct(ts: &TestHausteich, query: &str) -> Vec<Value> {
+async fn search_direct(ts: &TestPond, query: &str) -> Vec<Value> {
     let response = ts
         .client
         .post_json("/v1/search", &json!({"query": query, "limit": 10}))
@@ -756,7 +759,7 @@ async fn search_direct(ts: &TestHausteich, query: &str) -> Vec<Value> {
 // register again afterwards.
 #[tokio::test]
 async fn tc_09_tc_79_tc_96_denial_single_source_revocation_and_reregistration() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
 
     // Denied registration exits cleanly and leaves no state.
     let mut denied_mail = BTreeMap::new();
@@ -774,7 +777,7 @@ async fn tc_09_tc_79_tc_96_denial_single_source_revocation_and_reregistration() 
         )]),
     );
     let denied_imap = MockImapServer::start(denied_mail).await;
-    let denied_state = ts.dir.path().join("state").join("denied.json");
+    let denied_state = ts.data_dir.join("state").join("denied.json");
     let denied_config = rinnsal_config_named(
         &ts,
         "imap-denied",
@@ -788,7 +791,7 @@ async fn tc_09_tc_79_tc_96_denial_single_source_revocation_and_reregistration() 
     let denied_registration_id = ts.wait_for_pending_registration().await;
     let html = ts.dashboard().await;
     assert!(pending_section(&html).contains("imap-denied"));
-    ts.decide_registration(&denied_registration_id, "deny", &["Denied mailbox"])
+    ts.decide(&denied_registration_id, "deny", &["Denied mailbox"])
         .await;
     let denied_decision = tokio::time::timeout(Duration::from_secs(5), denied_task)
         .await
@@ -830,7 +833,7 @@ async fn tc_09_tc_79_tc_96_denial_single_source_revocation_and_reregistration() 
     );
     let b_imap = MockImapServer::start(b_mail).await;
 
-    let multi_state_file = ts.dir.path().join("state").join("multi.json");
+    let multi_state_file = ts.data_dir.join("state").join("multi.json");
     let multi_config = rinnsal_config_named(
         &ts,
         "imap-multi",
@@ -846,7 +849,7 @@ async fn tc_09_tc_79_tc_96_denial_single_source_revocation_and_reregistration() 
         async move { rinnsal.load_or_register(Duration::from_millis(10)).await }
     });
     let registration_id = ts.wait_for_pending_registration().await;
-    ts.decide_registration(
+    ts.decide(
         &registration_id,
         "approve",
         &["Personal mailbox", "Work mailbox"],

@@ -1,9 +1,7 @@
-mod common;
-
 use std::path::Path;
 
-use common::TestServer;
 use hausteich_client::{ItemPayload, ProposedSource, RegistrationState};
+use hausteich_test_pond::TestPond;
 
 fn proposed(name: &str, kind: &str) -> ProposedSource {
     ProposedSource {
@@ -109,7 +107,7 @@ fn assert_formatted_visible(what: &str, raw_decimal: &str, visible: &str, format
 // the stored source name must leave the stored kind as `mail`.
 #[tokio::test]
 async fn admin_post_ignores_attempt_to_change_source_kind() {
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let registration = ts
         .client
         .register("imap-home", &[proposed("INBOX", "mail")])
@@ -197,30 +195,22 @@ async fn dashboard_visible_text_matches_formatted_data_attributes() {
         "2026-12-26 03:19"
     );
 
-    let ts = TestServer::start().await;
+    let ts = TestPond::start().await;
     let registration = ts
         .client
         .register("imap-home", &[proposed("INBOX", "mail")])
         .await
         .expect("registration succeeds");
-    let approved = ts
-        .client
-        .post_form(
-            &format!("/admin/registrations/{}", registration.registration_id),
-            &[("action", "approve"), ("source_0_name", "INBOX")],
+    let source = ts
+        .approve(
+            &registration.registration_id,
+            &registration.secret,
+            &["INBOX"],
         )
         .await
-        .expect("approval request completes");
-    assert_eq!(approved.status, 303, "body: {}", approved.text());
-    let source = match ts
-        .client
-        .poll_registration(&registration.registration_id, &registration.secret)
-        .await
-        .expect("poll succeeds")
-    {
-        RegistrationState::Approved { sources } => sources.into_iter().next().expect("one source"),
-        other => panic!("expected approved, got {other:?}"),
-    };
+        .into_iter()
+        .next()
+        .expect("one source");
 
     let stored = ts
         .client

@@ -21,11 +21,10 @@ webpki-roots.workspace = true
 
 [dev-dependencies]
 hausteich-mock-imap = { path = "../hausteich-mock-imap" }
-hausteich-server = { path = "../hausteich-server" }
+hausteich-test-pond = { path = "../hausteich-test-pond" }
 bzip2.workspace = true
 flate2.workspace = true
 lzma-rust2.workspace = true
-rusqlite.workspace = true
 tar.workspace = true
 tempfile = "3"
 zip.workspace = true

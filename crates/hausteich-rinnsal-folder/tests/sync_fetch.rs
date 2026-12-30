@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::TestHausteich;
 use hausteich_client::{ItemPayload, ItemSummary, ProposedSource};
 use hausteich_rinnsal::conversion::{
     ConversionFuture, ConversionKind, ConversionRequest, ConvertedPart, Converter,
@@ -18,6 +17,7 @@ use hausteich_rinnsal::docling::DOCLING_FORMAT;
 use hausteich_rinnsal_folder::config::{RinnsalConfig, RootConfig};
 use hausteich_rinnsal_folder::rinnsal::{RegistrationDecision, Rinnsal};
 use hausteich_rinnsal_folder::state::{RinnsalState, StoredSource};
+use hausteich_test_pond::TestPond;
 use serde_json::{json, Value};
 
 /// A Docling process that answers every document with one document text and
@@ -86,7 +86,7 @@ fn roots(fixture: &common::Fixture) -> Vec<RootConfig> {
     }]
 }
 
-fn config(ts: &TestHausteich, state_file: PathBuf, fixture: &common::Fixture) -> RinnsalConfig {
+fn config(ts: &TestPond, state_file: PathBuf, fixture: &common::Fixture) -> RinnsalConfig {
     RinnsalConfig {
         computer_name: "laptop".to_string(),
         server_url: ts.base_url(),
@@ -103,7 +103,7 @@ fn config(ts: &TestHausteich, state_file: PathBuf, fixture: &common::Fixture) ->
     }
 }
 
-async fn approved_source(ts: &TestHausteich) -> StoredSource {
+async fn approved_source(ts: &TestPond) -> StoredSource {
     let registration = ts
         .client
         .register(
@@ -115,12 +115,8 @@ async fn approved_source(ts: &TestHausteich) -> StoredSource {
         )
         .await
         .expect("register");
-    ts.decide_registration(
-        &registration.registration_id,
-        "approve",
-        &[("laptop docs", "file")],
-    )
-    .await;
+    ts.decide(&registration.registration_id, "approve", &["laptop docs"])
+        .await;
     let sources = match ts
         .client
         .poll_registration(&registration.registration_id, &registration.secret)
@@ -148,14 +144,14 @@ fn state_for(source: StoredSource) -> RinnsalState {
     }
 }
 
-async fn pond(ts: &TestHausteich, source_id: &str) -> Vec<ItemSummary> {
+async fn pond(ts: &TestPond, source_id: &str) -> Vec<ItemSummary> {
     ts.client
         .list_all_items(source_id)
         .await
         .expect("list items")
 }
 
-async fn item(ts: &TestHausteich, source_id: &str, item_id: &str) -> Value {
+async fn item(ts: &TestPond, source_id: &str, item_id: &str) -> Value {
     let response = ts
         .client
         .get(&format!(
@@ -185,30 +181,6 @@ fn sha256(bytes: &[u8]) -> String {
     hausteich_rinnsal::hash::sha256_hex(bytes)
 }
 
-async fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
-        if condition() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("condition was not met within {timeout:?}");
-}
-
-fn source_online(ts: &TestHausteich, source_id: &str) -> bool {
-    let conn =
-        rusqlite::Connection::open(ts.dir.path().join("hausteich.sqlite3")).expect("open database");
-    let online: i64 = conn
-        .query_row(
-            "SELECT online FROM sources WHERE id = ?1",
-            [source_id],
-            |row| row.get(0),
-        )
-        .expect("source status row");
-    online != 0
-}
-
 // TC-41, TC-43: one process proposes one source per root of kind `file` with
 // the source name; the initial sync delivers each qualifying file with the
 // path below the root as its id, the SHA-256 of its bytes as version and
@@ -217,15 +189,14 @@ fn source_online(ts: &TestHausteich, source_id: &str) -> bool {
 // tags, and `laptop://docs/<path>` as locator.
 #[tokio::test]
 async fn tc_41_tc_43_a_root_is_a_source_and_a_file_is_an_item() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let fixture = common::Fixture::new();
     let bytes = b"the offer for the heat pump\n";
     let path = fixture.write("reports/offer.txt", bytes);
     fixture.set_modified(&path, 1_600_000_000);
     fixture.write("root-note.md", "# note");
 
-    let rinnsal =
-        Rinnsal::new(config(&ts, ts.dir.path().join("s.json"), &fixture)).expect("rinnsal");
+    let rinnsal = Rinnsal::new(config(&ts, ts.data_dir.join("s.json"), &fixture)).expect("rinnsal");
     let pending = tokio::spawn({
         let rinnsal = rinnsal.clone();
         async move { rinnsal.load_or_register(Duration::from_millis(10)).await }
@@ -236,7 +207,7 @@ async fn tc_41_tc_43_a_root_is_a_source_and_a_file_is_an_item() {
         page.contains("laptop docs") && page.contains("file"),
         "the admin UI proposes the source name and the kind file"
     );
-    ts.decide_registration(&registration_id, "approve", &[("laptop docs", "file")])
+    ts.decide(&registration_id, "approve", &["laptop docs"])
         .await;
     let decided = tokio::time::timeout(Duration::from_secs(5), pending)
         .await
@@ -370,7 +341,7 @@ fn tc_41_a_refused_root_keeps_the_process_from_starting() {
 // do not stop the process; the sync deletes what the rules no longer deliver.
 #[tokio::test]
 async fn tc_124_a_removed_root_is_still_served() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let fixture = common::Fixture::new();
     fixture.write("note.txt", "of the removed root");
     let source = approved_source(&ts).await;
@@ -379,7 +350,7 @@ async fn tc_124_a_removed_root_is_still_served() {
     let state = state_for(source.clone());
     let other = common::Fixture::new();
     other.write("kept.txt", "of the root still configured");
-    let mut narrowed = config(&ts, ts.dir.path().join("s.json"), &other);
+    let mut narrowed = config(&ts, ts.data_dir.join("s.json"), &other);
     narrowed.blacklist = Vec::new();
     narrowed.skip_names = Vec::new();
     let rinnsal = Rinnsal::new(narrowed).expect("rinnsal");
@@ -391,7 +362,8 @@ async fn tc_124_a_removed_root_is_still_served() {
         let state = state.clone();
         async move { rinnsal.serve_fetches(&state).await }
     });
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
     service.abort();
     let _ = service.await;
 }
@@ -400,7 +372,7 @@ async fn tc_124_a_removed_root_is_still_served() {
 // time differs from the stored fields, or when the pond has no item for it.
 #[tokio::test]
 async fn tc_43_an_unchanged_file_is_not_read_again() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let fixture = common::Fixture::new();
     let path = fixture.write("a.txt", "first contents");
     fixture.set_modified(&path, 1_600_000_000);
@@ -408,7 +380,7 @@ async fn tc_43_an_unchanged_file_is_not_read_again() {
     let state = state_for(source.clone());
     let docling = CountingDocling::new();
     let rinnsal = Rinnsal::with_converter(
-        config(&ts, ts.dir.path().join("s.json"), &fixture),
+        config(&ts, ts.data_dir.join("s.json"), &fixture),
         docling.clone(),
     )
     .expect("rinnsal");
@@ -448,7 +420,7 @@ async fn tc_43_an_unchanged_file_is_not_read_again() {
 // and the patch leaves the text and the version as they are.
 #[tokio::test]
 async fn tc_43_tc_120_a_missing_hash_is_patched_without_reading_the_file() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let fixture = common::Fixture::new();
     let bytes = b"hash me";
     let mut metadata_fields = serde_json::Map::new();
@@ -483,7 +455,7 @@ async fn tc_43_tc_120_a_missing_hash_is_patched_without_reading_the_file() {
     assert!(matches!(response.status, 200 | 201));
     let docling = CountingDocling::new();
     let rinnsal = Rinnsal::with_converter(
-        config(&ts, ts.dir.path().join("s.json"), &fixture),
+        config(&ts, ts.data_dir.join("s.json"), &fixture),
         docling.clone(),
     )
     .expect("rinnsal");
@@ -512,13 +484,12 @@ async fn tc_43_tc_120_a_missing_hash_is_patched_without_reading_the_file() {
 // TC-43: a move is a new id; the old id is deleted.
 #[tokio::test]
 async fn tc_43_a_move_deletes_the_old_id_and_delivers_the_new_one() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let fixture = common::Fixture::new();
     let from = fixture.write("old/report.txt", "the report");
     let source = approved_source(&ts).await;
     let state = state_for(source.clone());
-    let rinnsal =
-        Rinnsal::new(config(&ts, ts.dir.path().join("s.json"), &fixture)).expect("rinnsal");
+    let rinnsal = Rinnsal::new(config(&ts, ts.data_dir.join("s.json"), &fixture)).expect("rinnsal");
     rinnsal.sync_once(&state).await.expect("first sync");
     assert_eq!(pond(&ts, &source.id).await.len(), 1);
 
@@ -538,7 +509,7 @@ async fn tc_43_a_move_deletes_the_old_id_and_delivers_the_new_one() {
 // file are not delivered.
 #[tokio::test]
 async fn tc_44_tc_46_the_file_types_and_the_exclusions() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let fixture = common::Fixture::new();
     fixture.write("notes.txt", "plain text");
     fixture.write("README", "no extension, no NUL");
@@ -559,7 +530,7 @@ async fn tc_44_tc_46_the_file_types_and_the_exclusions() {
     let state = state_for(source.clone());
     let docling = CountingDocling::new();
     let rinnsal = Rinnsal::with_converter(
-        config(&ts, ts.dir.path().join("s.json"), &fixture),
+        config(&ts, ts.data_dir.join("s.json"), &fixture),
         docling.clone(),
     )
     .expect("rinnsal");
@@ -591,7 +562,7 @@ async fn tc_44_tc_46_the_file_types_and_the_exclusions() {
 // cannot be read, so this holds for a run as root too.
 #[tokio::test]
 async fn tc_45_a_file_that_cannot_be_read_or_converted_leaves_no_item() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let fixture = common::Fixture::new();
     let unreadable = fixture.root().join("locked.txt");
     std::os::unix::fs::symlink(fixture.home().join("missing-target.txt"), &unreadable)
@@ -605,7 +576,7 @@ async fn tc_45_a_file_that_cannot_be_read_or_converted_leaves_no_item() {
         calls: AtomicUsize::new(0),
     });
     let rinnsal = Rinnsal::with_converter(
-        config(&ts, ts.dir.path().join("s.json"), &fixture),
+        config(&ts, ts.data_dir.join("s.json"), &fixture),
         refusing.clone(),
     )
     .expect("rinnsal");
@@ -629,7 +600,7 @@ async fn tc_45_a_file_that_cannot_be_read_or_converted_leaves_no_item() {
     // items: neither was given up on.
     let docling = CountingDocling::new();
     let rinnsal = Rinnsal::with_converter(
-        config(&ts, ts.dir.path().join("s.json"), &fixture),
+        config(&ts, ts.data_dir.join("s.json"), &fixture),
         docling.clone(),
     )
     .expect("rinnsal");
@@ -651,7 +622,7 @@ async fn tc_45_a_file_that_cannot_be_read_or_converted_leaves_no_item() {
 // delivered under its walked id.
 #[tokio::test]
 async fn tc_42_the_sync_skips_and_follows_by_the_walk_rules() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let fixture = common::Fixture::new();
     fixture.write("kept.txt", "kept");
     fixture.write(".hidden.txt", "hidden");
@@ -665,8 +636,7 @@ async fn tc_42_the_sync_skips_and_follows_by_the_walk_rules() {
 
     let source = approved_source(&ts).await;
     let state = state_for(source.clone());
-    let rinnsal =
-        Rinnsal::new(config(&ts, ts.dir.path().join("s.json"), &fixture)).expect("rinnsal");
+    let rinnsal = Rinnsal::new(config(&ts, ts.data_dir.join("s.json"), &fixture)).expect("rinnsal");
     rinnsal.sync_once(&state).await.expect("sync");
     let mut ids: Vec<String> = pond(&ts, &source.id)
         .await
@@ -685,7 +655,7 @@ async fn tc_42_the_sync_skips_and_follows_by_the_walk_rules() {
 // path.
 #[tokio::test]
 async fn tc_43_the_original_fetch_walks_the_id_from_the_root() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let fixture = common::Fixture::new();
     let bytes = b"original bytes of the offer\n";
     fixture.write("reports/offer.txt", bytes);
@@ -695,8 +665,7 @@ async fn tc_43_the_original_fetch_walks_the_id_from_the_root() {
     let big = fixture.write("grows.txt", "small at delivery");
     let source = approved_source(&ts).await;
     let state = state_for(source.clone());
-    let rinnsal =
-        Rinnsal::new(config(&ts, ts.dir.path().join("s.json"), &fixture)).expect("rinnsal");
+    let rinnsal = Rinnsal::new(config(&ts, ts.data_dir.join("s.json"), &fixture)).expect("rinnsal");
     rinnsal.sync_once(&state).await.expect("sync");
     let mut stored: Vec<String> = pond(&ts, &source.id)
         .await
@@ -717,14 +686,15 @@ async fn tc_43_the_original_fetch_walks_the_id_from_the_root() {
 
     // A process whose rules exclude `archived` on top of the delivered ones:
     // the same source, the current rules.
-    let mut narrowed = config(&ts, ts.dir.path().join("s.json"), &fixture);
+    let mut narrowed = config(&ts, ts.data_dir.join("s.json"), &fixture);
     narrowed.blacklist.push("archived".to_string());
     let service = tokio::spawn({
         let narrowed = Rinnsal::new(narrowed).expect("rinnsal with a narrowed rule");
         let state = state.clone();
         async move { narrowed.serve_fetches(&state).await }
     });
-    wait_until(Duration::from_secs(2), || source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
 
     let response = ts
         .client
@@ -799,7 +769,8 @@ async fn tc_43_the_original_fetch_walks_the_id_from_the_root() {
     assert_eq!(gone.status, 410, "the locator is not opened as a path");
 
     service.abort();
-    wait_until(Duration::from_secs(2), || !source_online(&ts, &source.id)).await;
+    ts.wait_for_online(&source.id, false, Duration::from_secs(2))
+        .await;
     let offline = ts
         .client
         .get_original(&source.id, "reports/offer.txt")
@@ -812,13 +783,12 @@ async fn tc_43_the_original_fetch_walks_the_id_from_the_root() {
 // space and a slash below the root round-trips through the id.
 #[tokio::test]
 async fn tc_43_a_path_below_the_root_is_one_encoded_segment() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let fixture = common::Fixture::new();
     fixture.write("my folder/my report.txt", "space in the names");
     let source = approved_source(&ts).await;
     let state = state_for(source.clone());
-    let rinnsal =
-        Rinnsal::new(config(&ts, ts.dir.path().join("s.json"), &fixture)).expect("rinnsal");
+    let rinnsal = Rinnsal::new(config(&ts, ts.data_dir.join("s.json"), &fixture)).expect("rinnsal");
     rinnsal.sync_once(&state).await.expect("sync");
     let items = pond(&ts, &source.id).await;
     assert_eq!(items.len(), 1);
@@ -835,15 +805,14 @@ async fn tc_43_a_path_below_the_root_is_one_encoded_segment() {
 // another source, so the copies read returns both together.
 #[tokio::test]
 async fn tc_120_a_folder_file_matches_the_same_bytes_in_another_source() {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let fixture = common::Fixture::new();
     let bytes = b"one report, two places";
     fixture.write("report.txt", bytes);
     let source = approved_source(&ts).await;
     let other = approved_source(&ts).await;
     let state = state_for(source.clone());
-    let rinnsal =
-        Rinnsal::new(config(&ts, ts.dir.path().join("s.json"), &fixture)).expect("rinnsal");
+    let rinnsal = Rinnsal::new(config(&ts, ts.data_dir.join("s.json"), &fixture)).expect("rinnsal");
     rinnsal.sync_once(&state).await.expect("sync");
     let hash = sha256(bytes);
 

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
 use std::time::{Duration, Instant};
 
-use common::{DoclingBehavior, MockDocling, TestHausteich};
+use common::{DoclingBehavior, MockDocling};
 use hausteich_client::ItemSummary;
 use hausteich_mock_imap::{MockImapServer, MockMailbox, MockMessage};
 use hausteich_rinnsal::conversion::{ConversionKind, ConversionRequest, Converter};
@@ -14,6 +14,7 @@ use hausteich_rinnsal_imap::attachment::attachment_id;
 use hausteich_rinnsal_imap::config::{MailboxConfig, RinnsalConfig};
 use hausteich_rinnsal_imap::rinnsal::Rinnsal;
 use hausteich_rinnsal_imap::state::{RinnsalState, StoredSource};
+use hausteich_test_pond::TestPond;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -339,7 +340,7 @@ fn mailbox(port: u16) -> MailboxConfig {
 }
 
 fn config(
-    ts: &TestHausteich,
+    ts: &TestPond,
     state_file: std::path::PathBuf,
     port: u16,
     docling: Option<DoclingConfig>,
@@ -363,7 +364,7 @@ fn docling(mock: &MockDocling) -> DoclingConfig {
     }
 }
 
-async fn approved_source(ts: &TestHausteich) -> StoredSource {
+async fn approved_source(ts: &TestPond) -> StoredSource {
     let registration = ts
         .client
         .register(
@@ -375,12 +376,8 @@ async fn approved_source(ts: &TestHausteich) -> StoredSource {
         )
         .await
         .expect("register");
-    ts.decide_registration(
-        &registration.registration_id,
-        "approve",
-        &[("Personal", "mail")],
-    )
-    .await;
+    ts.decide(&registration.registration_id, "approve", &["Personal"])
+        .await;
     let sources = match ts
         .client
         .poll_registration(&registration.registration_id, &registration.secret)
@@ -403,7 +400,7 @@ async fn approved_source(ts: &TestHausteich) -> StoredSource {
 /// One running IMAP Rinnsal against a synthetic mailbox holding one message,
 /// with the real Hausteich server and a synthetic docling-serve behind it.
 struct Harness {
-    ts: TestHausteich,
+    ts: TestPond,
     imap: MockImapServer,
     rinnsal: Rinnsal,
     source: StoredSource,
@@ -413,7 +410,7 @@ struct Harness {
 }
 
 async fn harness(raw: Vec<u8>, message_id: &str, docling_config: Option<DoclingConfig>) -> Harness {
-    let ts = TestHausteich::start().await;
+    let ts = TestPond::start().await;
     let mut mail = BTreeMap::new();
     mail.insert(
         "INBOX".to_string(),
@@ -428,7 +425,7 @@ async fn harness(raw: Vec<u8>, message_id: &str, docling_config: Option<DoclingC
     };
     let rinnsal = Rinnsal::new(config(
         &ts,
-        ts.dir.path().join("state.json"),
+        ts.data_dir.join("state.json"),
         imap.port(),
         docling_config,
     ))

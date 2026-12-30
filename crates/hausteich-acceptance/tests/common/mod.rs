@@ -1,126 +1,14 @@
-//! The acceptance suite's harness.
+//! HTML readers and the in-process MCP stand-in for the acceptance suite.
 //!
-//! The server harness here is a copy of
-//! `crates/hausteich-rinnsal-folder/tests/common/mod.rs` and
-//! `crates/hausteich-rinnsal-paperless/tests/common/mod.rs`. It stays a test
-//! file here because a library copy would put `hausteich-server` into
-//! `hausteich-acceptance`'s dependencies, which this crate's own library build
-//! keeps out.
+//! The pond is `hausteich_test_pond::TestPond`. This file does not start
+//! Hausteich: a copy here would put the server into the acceptance library
+//! only if it moved out of the tests, and the suite starts the pond through
+//! the test pond instead.
 
 #![allow(dead_code)]
 
-use std::time::Duration;
-
 use hausteich_client::PinnedClient;
-use hausteich_server::{start_server_with_fetch_config, FetchConfig, RunningServer, ServerConfig};
 use serde_json::{json, Value};
-use tempfile::TempDir;
-
-pub struct TestHausteich {
-    pub dir: TempDir,
-    pub server: RunningServer,
-    pub client: PinnedClient,
-}
-
-impl TestHausteich {
-    pub async fn start() -> Self {
-        Self::start_with_fetch_config(FetchConfig::default()).await
-    }
-
-    pub async fn start_with_fetch_config(fetch_config: FetchConfig) -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = ServerConfig {
-            data_dir: dir.path().to_path_buf(),
-            listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
-        };
-        let server = start_server_with_fetch_config(config, fetch_config)
-            .await
-            .expect("Hausteich server starts");
-        let client =
-            PinnedClient::new(&server.base_url(), &server.fingerprint()).expect("pinned client");
-        Self {
-            dir,
-            server,
-            client,
-        }
-    }
-
-    pub fn base_url(&self) -> String {
-        self.server.base_url()
-    }
-
-    pub fn fingerprint(&self) -> String {
-        self.server.fingerprint()
-    }
-
-    pub async fn dashboard(&self) -> String {
-        let response = self.client.get("/").await.expect("admin UI loads");
-        assert_eq!(response.status, 200);
-        response.text()
-    }
-
-    /// Waits for a pending registration to appear in the admin UI and returns
-    /// its id.
-    pub async fn wait_for_pending_registration(&self) -> String {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let html = self.dashboard().await;
-            let pending = pending_section(&html);
-            if let Some(start) = pending.find("data-registration-id=\"") {
-                let rest = &pending[start + "data-registration-id=\"".len()..];
-                if let Some(end) = rest.find('"') {
-                    return rest[..end].to_string();
-                }
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "no pending registration appeared in admin UI:\n{html}"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-
-    pub async fn decide_registration(&self, registration_id: &str, action: &str, names: &[&str]) {
-        let fields = registration_form(action, names);
-        let field_refs: Vec<(&str, &str)> = fields
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
-            .collect();
-        let response = self
-            .client
-            .post_form(
-                &format!("/admin/registrations/{registration_id}"),
-                &field_refs,
-            )
-            .await
-            .expect("admin form request completes");
-        assert_eq!(response.status, 303, "admin form redirects");
-    }
-
-    pub async fn wait_for_source_online(&self, source_id: &str, expected: bool) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let html = self.dashboard().await;
-            let row = source_row(&html, source_id);
-            if attr(row, "data-online=\"") == if expected { "true" } else { "false" } {
-                return;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "source {source_id} did not become online={expected} in dashboard:\n{html}"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-}
-
-pub fn registration_form(action: &str, names: &[&str]) -> Vec<(String, String)> {
-    let mut fields: Vec<(String, String)> = vec![("action".to_string(), action.to_string())];
-    for (index, name) in names.iter().enumerate() {
-        fields.push((format!("source_{index}_name"), (*name).to_string()));
-    }
-    fields
-}
 
 pub fn pending_section(html: &str) -> &str {
     html.split("<section id=\"pending-registrations\">")

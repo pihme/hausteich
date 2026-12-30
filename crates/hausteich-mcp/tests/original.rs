@@ -3,9 +3,10 @@ mod common;
 use std::time::Duration;
 
 use base64::Engine as _;
-use common::{wait_until, McpProcess, TestServer};
+use common::{approved_source, deliver_item, McpProcess};
 use hausteich_client::ItemPayload;
-use hausteich_server::FetchConfig;
+use hausteich_test_pond::FetchConfig;
+use hausteich_test_pond::TestPond;
 use serde_json::{json, Value};
 
 // TC-75: get_original returns the exact original bytes base64-encoded together
@@ -13,13 +14,14 @@ use serde_json::{json, Value};
 // the original out.
 #[tokio::test]
 async fn tc_75_get_original_returns_exact_base64_bytes_and_metadata() {
-    let ts = TestServer::start_with_fetch_config(FetchConfig {
+    let ts = TestPond::start_with_fetch_config(FetchConfig {
         timeout: Duration::from_secs(2),
         max_original_bytes: 1024,
     })
     .await;
-    let source = ts.approve_source("Personal", "mail").await;
-    ts.deliver_item(
+    let source = approved_source(&ts, "Personal", "mail").await;
+    deliver_item(
+        &ts,
         &source,
         "msg-1",
         &ItemPayload {
@@ -42,7 +44,8 @@ async fn tc_75_get_original_returns_exact_base64_bytes_and_metadata() {
         let token = source.token.clone();
         async move { client.long_poll_fetch(&source_id, &token).await }
     });
-    wait_until(Duration::from_secs(2), || ts.source_online(&source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
 
     let mut mcp = McpProcess::spawn_for_server(&ts).await;
     mcp.initialize().await;
@@ -120,13 +123,14 @@ async fn tc_75_get_original_returns_exact_base64_bytes_and_metadata() {
 // and never falls back to stored text.
 #[tokio::test]
 async fn tc_70_tc_75_get_original_reports_503_and_410_without_stored_text_fallback() {
-    let ts = TestServer::start_with_fetch_config(FetchConfig {
+    let ts = TestPond::start_with_fetch_config(FetchConfig {
         timeout: Duration::from_millis(150),
         max_original_bytes: 1024,
     })
     .await;
-    let source = ts.approve_source("Personal", "mail").await;
-    ts.deliver_item(
+    let source = approved_source(&ts, "Personal", "mail").await;
+    deliver_item(
+        &ts,
         &source,
         "msg-1",
         &ItemPayload {
@@ -175,7 +179,8 @@ async fn tc_70_tc_75_get_original_reports_503_and_410_without_stored_text_fallba
         let token = source.token.clone();
         async move { client.long_poll_fetch(&source_id, &token).await }
     });
-    wait_until(Duration::from_secs(2), || ts.source_online(&source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
     mcp.send(&json!({
         "jsonrpc": "2.0",
         "id": 21,
@@ -214,7 +219,8 @@ async fn tc_70_tc_75_get_original_reports_503_and_410_without_stored_text_fallba
         let token = source.token.clone();
         async move { client.long_poll_fetch(&source_id, &token).await }
     });
-    wait_until(Duration::from_secs(2), || ts.source_online(&source.id)).await;
+    ts.wait_for_online(&source.id, true, Duration::from_secs(2))
+        .await;
     mcp.send(&json!({
         "jsonrpc": "2.0",
         "id": 22,
