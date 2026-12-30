@@ -395,10 +395,11 @@ async fn copies_match_64_hex_characters_ignoring_letter_case() {
         stored["content_hash"], upper,
         "the stored hash keeps its letter case"
     );
-    let expected = vec![
+    let mut expected = vec![
         (documents.id.clone(), "4217".to_string()),
         (files.id.clone(), "offer.txt".to_string()),
     ];
+    expected.sort();
     assert_eq!(
         entries(&copies(&ts, &files.id, "offer.txt").await),
         expected
