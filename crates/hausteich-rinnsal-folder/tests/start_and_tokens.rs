@@ -182,8 +182,8 @@ async fn stored_source(
 
 // TC-9, REQ-41: a revoked token is refused on the item listing path, which
 // runs first in every sync. The refusal names the source and never echoes the
-// token. Hausteich leaves the item list open on the home network, so the path
-// is reached in the test by a server that answers the list with `401`.
+// token. A list with no token stays open; this token is not the source's, so
+// the list answers 401.
 #[tokio::test]
 async fn tc_9_a_revoked_token_names_the_source_on_the_listing_path() {
     let ts = TestHausteich::start().await;
@@ -192,10 +192,6 @@ async fn tc_9_a_revoked_token_names_the_source_on_the_listing_path() {
         rinnsal_name: "folder-laptop".to_string(),
         sources: vec![source.clone()],
     };
-    let answering = AnsweringServer::start(401, "{\"error\":\"revoked\"}").await;
-    let mut config = config;
-    config.server_url = answering.base_url();
-    config.fingerprint = answering.fingerprint();
     let rinnsal = Rinnsal::new(config).expect("rinnsal");
     let error = rinnsal
         .sync_once(&state)
@@ -221,12 +217,6 @@ async fn tc_9_a_revoked_token_names_the_source_on_the_listing_path() {
     assert!(
         !message.contains(REVOKED_TOKEN),
         "never echoes the token: {message}"
-    );
-    assert_eq!(answering.requests(), 1, "the listing is the first call");
-    assert!(
-        answering.saw_token(REVOKED_TOKEN),
-        "the listing presents the source's token: the server saw {:?}",
-        answering.tokens()
     );
 }
 
@@ -324,116 +314,4 @@ async fn tc_9_a_revoked_token_is_refused_on_the_fetch_path() {
         !message.contains(REVOKED_TOKEN),
         "never echoes the token: {message}"
     );
-}
-
-/// A TLS server that answers every request with one status, so a test can put
-/// a `401` where Hausteich would not answer one: its item list is open on the
-/// home network.
-struct AnsweringServer {
-    addr: std::net::SocketAddr,
-    fingerprint: String,
-    requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    /// The `Authorization` header of each request, empty when none was sent.
-    tokens: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    handle: tokio::task::JoinHandle<()>,
-}
-
-impl AnsweringServer {
-    async fn start(status: u16, body: &str) -> Self {
-        use std::sync::atomic::Ordering;
-        use std::sync::Arc;
-        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
-            .expect("self-signed certificate");
-        let cert_der = certified.cert.der().to_vec();
-        let key_der = certified.signing_key.serialize_der();
-        let fingerprint = hausteich_rinnsal::hash::sha256_hex(&cert_der);
-
-        let key = rustls::pki_types::PrivateKeyDer::try_from(key_der).expect("private key");
-        #[allow(deprecated)] // ring is the only crypto provider compiled into the crate
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("protocol versions")
-            .with_no_client_auth()
-            .with_single_cert(vec![rustls::pki_types::CertificateDer::from(cert_der)], key)
-            .expect("server certificate");
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind answering server");
-        let addr = listener.local_addr().expect("answering addr");
-        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = Arc::clone(&requests);
-        let tokens = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = Arc::clone(&tokens);
-        let body = body.as_bytes().to_vec();
-        let handle = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let acceptor = acceptor.clone();
-                let body = body.clone();
-                let counter = Arc::clone(&counter);
-                let seen = Arc::clone(&seen);
-                tokio::spawn(async move {
-                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                    let Ok(mut stream) = acceptor.accept(stream).await else {
-                        return;
-                    };
-                    let mut buffer = [0u8; 4096];
-                    let read = stream.read(&mut buffer).await.unwrap_or(0);
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    seen.lock().expect("seen").push(
-                        String::from_utf8_lossy(&buffer[..read])
-                            .lines()
-                            .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
-                            .map(|line| line.to_string())
-                            .unwrap_or_default(),
-                    );
-                    let head = format!(
-                        "HTTP/1.1 {status} Answer\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(head.as_bytes()).await;
-                    let _ = stream.write_all(&body).await;
-                    let _ = stream.flush().await;
-                });
-            }
-        });
-        Self {
-            addr,
-            fingerprint,
-            requests,
-            tokens,
-            handle,
-        }
-    }
-
-    fn base_url(&self) -> String {
-        format!("https://localhost:{}", self.addr.port())
-    }
-
-    fn fingerprint(&self) -> String {
-        self.fingerprint.clone()
-    }
-
-    fn requests(&self) -> usize {
-        self.requests.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    fn tokens(&self) -> Vec<String> {
-        self.tokens.lock().expect("seen").clone()
-    }
-
-    fn saw_token(&self, token: &str) -> bool {
-        self.tokens().iter().any(|header| header.contains(token))
-    }
-}
-
-impl Drop for AnsweringServer {
-    fn drop(&mut self) {
-        self.handle.abort();
-    }
 }

@@ -70,11 +70,11 @@ pub fn item(
 
 /// The `content_hash` of one document (REQ-120): the archive's
 /// `original_checksum` when that value is 64 hex characters, and otherwise the
-/// SHA-256 of the uploaded file. The value is stored in Hausteich and is not
-/// written back into the archive (REQ-49).
+/// SHA-256 of the uploaded file. Either value is stored as lowercase hex. The
+/// hash is not written back into the archive (REQ-49).
 pub fn content_hash(document: &ArchiveDocument, file: &ArchiveFile) -> String {
     match document.original_checksum.as_deref() {
-        Some(checksum) if is_sha256_hex(checksum) => checksum.to_string(),
+        Some(checksum) if is_sha256_hex(checksum) => checksum.to_ascii_lowercase(),
         _ => sha256_hex(&file.bytes),
     }
 }
@@ -155,7 +155,11 @@ mod tests {
         let upload_hash = sha256_hex(b"%PDF-1.4");
 
         document.original_checksum = Some("A1".repeat(32));
-        assert_eq!(content_hash(&document, &file), "A1".repeat(32));
+        assert_eq!(
+            content_hash(&document, &file),
+            "a1".repeat(32),
+            "a 64-hex checksum is stored as lowercase hex"
+        );
 
         document.original_checksum = Some("not-a-checksum".to_string());
         assert_eq!(content_hash(&document, &file), upload_hash);

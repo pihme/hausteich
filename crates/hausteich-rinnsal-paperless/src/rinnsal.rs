@@ -527,7 +527,8 @@ fn stored_item_is_current(item: &ItemSummary, listed: &ArchiveDocument) -> bool 
     }
     match listed.original_checksum.as_deref() {
         Some(checksum) if document::is_sha256_hex(checksum) => {
-            item.content_hash.as_deref() == Some(checksum)
+            let checksum = checksum.to_ascii_lowercase();
+            item.content_hash.as_deref() == Some(checksum.as_str())
         }
         _ => true,
     }

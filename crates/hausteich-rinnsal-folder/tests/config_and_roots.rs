@@ -49,10 +49,8 @@ fn tc_41_the_example_config_holds_the_named_values() {
     config.validate().expect("the example is valid");
 }
 
-// TC-41: no module of the crate holds one of the example names or the size cap
-// as a value. The check reads the source's identifiers — names, string
-// literals, extensions, numbers — not its prose, so a doc comment may still say
-// what the config holds.
+// TC-41: no module of the crate holds one of the example names or the size cap.
+// Comments may still name them; the check reads the code with comments removed.
 #[test]
 fn tc_41_the_code_contains_none_of_the_example_values() {
     let sources: [(&str, &str); 7] = [
@@ -68,99 +66,41 @@ fn tc_41_the_code_contains_none_of_the_example_values() {
         .skip_names
         .iter()
         .chain(example().blacklist.iter())
-        .map(|entry| match entry.strip_prefix('.') {
-            // A suffix is held as the suffix, dot and all.
-            Some(_) => entry.to_lowercase(),
-            None => entry.to_lowercase(),
-        })
+        .map(|entry| entry.to_lowercase())
         .chain(["25000000".to_string(), "25_000_000".to_string()])
         .collect();
     for (module, text) in sources {
-        let values = value_tokens(text);
-        let literals = literal_contents(text);
+        let code = strip_comments(text).to_lowercase();
         for needle in &needles {
             assert!(
-                !values.contains(needle),
-                "module {module} holds the example value {needle:?} as code; it is config"
-            );
-            assert!(
-                !literals.iter().any(|literal| literal == needle),
-                "module {module} holds the example value {needle:?} in a literal; it is config"
+                !holds_value(&code, needle),
+                "module {module} holds the example value {needle:?}; it is config"
             );
         }
     }
 }
 
-/// The contents of every string literal, with comments removed.
-fn literal_contents(text: &str) -> Vec<String> {
-    let code = strip_comments(text);
-    let mut literals = Vec::new();
-    let mut current = String::new();
-    let mut in_literal = false;
-    let mut chars = code.chars();
-    while let Some(ch) = chars.next() {
-        if in_literal {
-            match ch {
-                '\\' => {
-                    if let Some(next) = chars.next() {
-                        current.push(next);
-                    }
-                }
-                '"' => {
-                    literals.push(current.to_lowercase());
-                    current = String::new();
-                    in_literal = false;
-                }
-                other => current.push(other),
-            }
-        } else if ch == '"' {
-            in_literal = true;
+/// Whether `needle` occurs in `code` as its own value. A following identifier
+/// character does not count, so `.keys()` is not the skip-name `.key`.
+fn holds_value(code: &str, needle: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = code[start..].find(needle) {
+        let at = start + rel;
+        let after = at + needle.len();
+        let preceded = at > 0 && is_ident_byte(bytes[at - 1]);
+        let followed = after < code.len() && is_ident_byte(bytes[after]);
+        let boundary_before = needle.starts_with('.') || !preceded;
+        if boundary_before && !followed {
+            return true;
         }
+        start = at + 1;
     }
-    literals
+    false
 }
 
-/// The lowercase values a Rust source holds: whole identifiers, names inside
-/// string literals, extensions after a `.` inside a literal, and numbers. A
-/// hashed name (`sha256_hex`) and a file with an extension (`report.pdf`) is
-/// values; a sentence is not.
-fn value_tokens(text: &str) -> std::collections::BTreeSet<String> {
-    let mut values = std::collections::BTreeSet::new();
-    let code: String = strip_comments(text);
-    for word in code.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')) {
-        if !word.is_empty() {
-            let word = word.trim_matches('_').to_lowercase();
-            if !word.is_empty() {
-                values.insert(word);
-            }
-        }
-    }
-    // Inside a string literal, the name after a `.` is an extension value.
-    let mut in_literal = false;
-    let mut current = String::new();
-    for ch in code.chars() {
-        match ch {
-            '"' => {
-                if in_literal {
-                    values.extend(extensions_in(&current));
-                    current.clear();
-                }
-                in_literal = !in_literal;
-            }
-            _ if in_literal => current.push(ch),
-            _ => {}
-        }
-    }
-    values
-}
-
-fn extensions_in(literal: &str) -> Vec<String> {
-    literal
-        .split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '.'))
-        .filter_map(|segment| segment.rsplit_once('.').map(|(_, extension)| extension))
-        .filter(|extension| !extension.is_empty())
-        .map(str::to_lowercase)
-        .collect()
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
 /// Removes `//` and `/* */` comments, leaving the literal text alone.

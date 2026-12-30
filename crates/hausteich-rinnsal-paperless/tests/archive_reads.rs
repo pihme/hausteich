@@ -138,8 +138,8 @@ async fn tc_49_a_document_maps_onto_one_pond_item() {
     );
     assert_eq!(
         payload.content_hash.as_deref(),
-        Some("A".repeat(64).as_str()),
-        "64 hex characters of original_checksum are the hash"
+        Some("a".repeat(64).as_str()),
+        "64 hex characters of original_checksum are the hash, stored lowercase"
     );
 
     // The empty content is still delivered, and a checksum that is not 64 hex

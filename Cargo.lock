@@ -900,16 +900,13 @@ dependencies = [
  "hausteich-server",
  "http-body-util",
  "hyper",
- "rcgen",
  "rusqlite",
- "rustls",
  "serde",
  "serde_json",
  "tar",
  "tempfile",
  "thiserror",
  "tokio",
- "tokio-rustls",
  "zip",
 ]
 
