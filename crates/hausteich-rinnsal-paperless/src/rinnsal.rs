@@ -11,7 +11,7 @@ use hausteich_client::{
 use hausteich_rinnsal::fetch::SourceTokenRejected as SharedTokenRejected;
 
 use crate::client::{
-    tag_names, Archive, ArchiveDocument, ArchiveError, ArchiveFile, HttpArchive,
+    locator, tag_names, Archive, ArchiveDocument, ArchiveError, ArchiveFile, HttpArchive,
     DOCUMENT_TYPE_FIELD,
 };
 use crate::config::{ConfigError, RinnsalConfig};
@@ -36,7 +36,7 @@ pub struct SyncReport {
     pub delivered: usize,
     /// Number of items removed from Hausteich in this pass.
     pub deleted: usize,
-    /// Number of items already present with the same version, hash and names.
+    /// Number of items already present with the same version, hash, names and locator.
     pub unchanged: usize,
 }
 
@@ -333,7 +333,7 @@ impl Rinnsal {
             // second listing entry for the same id is delivered once: the last
             // one wins.
             if let Some(stored_item) = pond_items.get(&id) {
-                if stored_item_is_current(stored_item, listed) {
+                if stored_item_is_current(stored_item, listed, &self.config.paperless.url) {
                     unchanged += 1;
                     continue;
                 }
@@ -350,11 +350,14 @@ impl Rinnsal {
             };
             // A PUT of the version the pond already stores changes nothing.
             // A correspondent, tag, storage path or document type can be
-            // renamed or removed without `modified` changing, so the item is
-            // removed and the delivery below stores the current names.
+            // renamed or removed without `modified` changing, and so can the
+            // locator when `paperless.url` changes. The item is removed and
+            // the delivery below stores the current names and locator.
             if let Some(stored_item) = pond_items.get(&id) {
+                let locator_matches = stored_item.locator.as_deref()
+                    == Some(locator(&self.config.paperless.url, listed.id).as_str());
                 if stored_item.version == listed.modified
-                    && !stored_names_match(stored_item, listed)
+                    && (!stored_names_match(stored_item, listed) || !locator_matches)
                 {
                     self.delete_item(&stored, &id).await?;
                 }
@@ -531,12 +534,12 @@ fn listing_failure(stored: &StoredSource, source: ClientError) -> RinnsalError {
 
 /// Whether the pond's item for one document still matches the archive's list
 /// entry: the same version, the hash the archive's checksum already gives
-/// when that checksum is usable (REQ-120), and the author, tags, container and
-/// document type [`document::item`] would store. A hash the archive cannot
-/// supply without the file does not make the item stale here; the file is read
-/// only for a document that needs delivering, so an unchanged one is recognised
-/// without it.
-fn stored_item_is_current(item: &ItemSummary, listed: &ArchiveDocument) -> bool {
+/// when that checksum is usable (REQ-120), the author, tags, container and
+/// document type [`document::item`] would store, and the locator for the
+/// configured archive URL. A hash the archive cannot supply without the file
+/// does not make the item stale here; the file is read only for a document
+/// that needs delivering, so an unchanged one is recognised without it.
+fn stored_item_is_current(item: &ItemSummary, listed: &ArchiveDocument, archive_url: &str) -> bool {
     if item.version != listed.modified {
         return false;
     }
@@ -547,12 +550,14 @@ fn stored_item_is_current(item: &ItemSummary, listed: &ArchiveDocument) -> bool 
         }
         _ => true,
     };
-    checksum_matches && stored_names_match(item, listed)
+    checksum_matches
+        && stored_names_match(item, listed)
+        && item.locator.as_deref() == Some(locator(archive_url, listed.id).as_str())
 }
 
 /// Whether the stored author, tags, container and document type are the names
 /// [`document::item`] would store from this list entry. The list already
-/// carries those names. The locator is not compared.
+/// carries those names.
 fn stored_names_match(item: &ItemSummary, listed: &ArchiveDocument) -> bool {
     let author = listed
         .correspondent

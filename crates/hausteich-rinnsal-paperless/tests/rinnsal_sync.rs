@@ -570,6 +570,123 @@ async fn tc_49_a_renamed_or_deleted_name_is_delivered_again() {
     );
 }
 
+// TC-49: after `paperless.url` changes, every stored document uses the new
+// base, including one whose `modified` did not change. A changed document and
+// a new document already receive the new URL. The next sync with the same URL
+// leaves that unchanged document alone. The archive sees no writes.
+#[tokio::test]
+async fn tc_49_a_changed_archive_url_replaces_every_stored_locator() {
+    let ts = TestHausteich::start().await;
+    let mut kept = MockDocument::new(1, "Kept notice", b"%PDF-1.4 kept".to_vec());
+    kept.modified = "2026-03-01T10:26:53Z".to_string();
+    let changed = MockDocument::new(2, "Old title", b"%PDF-1.4 old".to_vec());
+    let paperless = MockPaperless::start(vec![kept, changed]).await;
+    let port = paperless
+        .base_url()
+        .rsplit_once(':')
+        .expect("host and port")
+        .1
+        .to_string();
+    let mut subpath_config = config(&ts, &paperless);
+    subpath_config.paperless.url = format!("http://127.0.0.1:{port}/subpath");
+    let state = registered(&ts, &subpath_config).await;
+    let source_id = state.sources[0].id.clone();
+    let rinnsal = Rinnsal::new(subpath_config.clone()).expect("rinnsal");
+
+    let report = rinnsal.sync_once(&state).await.expect("first sync");
+    assert_eq!(
+        report,
+        SyncReport {
+            documents: 2,
+            delivered: 2,
+            deleted: 0,
+            unchanged: 0,
+        }
+    );
+    let kept_item = stored_item(&ts, &source_id, "1").await;
+    let changed_item = stored_item(&ts, &source_id, "2").await;
+    assert_eq!(
+        kept_item["locator"],
+        json!(format!("http://127.0.0.1:{port}/subpath/documents/1/"))
+    );
+    assert_eq!(
+        changed_item["locator"],
+        json!(format!("http://127.0.0.1:{port}/subpath/documents/2/"))
+    );
+    assert_eq!(kept_item["version"], json!("2026-03-01T10:26:53Z"));
+
+    paperless.update(2, |document| {
+        document.title = "New title".to_string();
+        document.modified = "2026-04-02T11:00:00Z".to_string();
+    });
+    paperless.add(MockDocument::new(
+        3,
+        "New meter reading",
+        b"%PDF-1.4 new".to_vec(),
+    ));
+    let mut root_config = subpath_config;
+    root_config.paperless.url = format!("http://127.0.0.1:{port}");
+    let rinnsal = Rinnsal::new(root_config).expect("rinnsal for the root url");
+    rinnsal
+        .sync_once(&state)
+        .await
+        .expect("sync after the archive url changes");
+
+    let kept_item = stored_item(&ts, &source_id, "1").await;
+    let changed_item = stored_item(&ts, &source_id, "2").await;
+    let new_item = stored_item(&ts, &source_id, "3").await;
+    assert_eq!(
+        changed_item["locator"],
+        json!(format!("http://127.0.0.1:{port}/documents/2/")),
+        "a changed document stores the new base"
+    );
+    assert_eq!(changed_item["title"], json!("New title"));
+    assert_eq!(changed_item["version"], json!("2026-04-02T11:00:00Z"));
+    assert_eq!(
+        new_item["locator"],
+        json!(format!("http://127.0.0.1:{port}/documents/3/")),
+        "a new document stores the new base"
+    );
+    assert_eq!(new_item["title"], json!("New meter reading"));
+    assert_eq!(
+        kept_item["locator"],
+        json!(format!("http://127.0.0.1:{port}/documents/1/")),
+        "an unchanged document stores the new base"
+    );
+    assert_eq!(
+        kept_item["version"],
+        json!("2026-03-01T10:26:53Z"),
+        "modified stays the version"
+    );
+
+    let report = rinnsal
+        .sync_once(&state)
+        .await
+        .expect("sync with the same root url");
+    assert_eq!(
+        report,
+        SyncReport {
+            documents: 3,
+            delivered: 0,
+            deleted: 0,
+            unchanged: 3,
+        },
+        "the document whose modified did not change is unchanged"
+    );
+    let kept_item = stored_item(&ts, &source_id, "1").await;
+    assert_eq!(kept_item["version"], json!("2026-03-01T10:26:53Z"));
+    assert_eq!(
+        kept_item["locator"],
+        json!(format!("http://127.0.0.1:{port}/documents/1/"))
+    );
+    assert!(paperless.writes().is_empty(), "the archive sees no writes");
+    assert!(
+        paperless.unexpected().is_empty(),
+        "a subpath read is a path the Rinnsal uses: {:?}",
+        paperless.unexpected()
+    );
+}
+
 // TC-47: a listing refused with 401 or 403 is the source's own token refusal,
 // naming the source, not a bare client error. The listing is the first call the
 // sync makes, with the source's token, and nobody but this Rinnsal knows which

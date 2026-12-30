@@ -262,6 +262,16 @@ impl MockPaperless {
         update(document);
     }
 
+    /// Adds one document the archive did not list before.
+    pub fn add(&self, document: MockDocument) {
+        let mut documents = self.state.documents.lock().expect("documents lock");
+        let id = document.id;
+        assert!(
+            documents.insert(id, document).is_none(),
+            "document {id} is new"
+        );
+    }
+
     /// One document as the archive holds it now.
     pub fn document(&self, id: u64) -> MockDocument {
         self.state
@@ -354,7 +364,11 @@ async fn serve(stream: TcpStream, state: Arc<MockState>) -> std::io::Result<()> 
         .await;
     }
 
-    let path = request.path().to_string();
+    // One `/subpath` in front of `/api` is the same archive. The configured
+    // URL is both the connection address and the locator base, so a test can
+    // sync under `http://127.0.0.1:{port}/subpath` and again under the root.
+    // A request under that prefix is a read the Rinnsal makes on purpose.
+    let path = without_subpath_prefix(request.path()).to_string();
     let query = target
         .split_once('?')
         .map(|(_, query)| query.to_string())
@@ -454,6 +468,15 @@ async fn serve(stream: TcpStream, state: Arc<MockState>) -> std::io::Result<()> 
         .expect("unexpected lock")
         .push(request);
     answer_json(&mut write_half, 404, &json!({"detail": "Not found."})).await
+}
+
+/// Drops a single `/subpath` prefix. A second `/subpath` stays, and a dangling
+/// reference under the prefix is still the archive's own `404`.
+fn without_subpath_prefix(path: &str) -> &str {
+    match path.strip_prefix("/subpath") {
+        Some(rest) if rest.starts_with('/') => rest,
+        _ => path,
+    }
 }
 
 /// `GET /api/<collection>/<id>/` for a correspondent, document type, storage
