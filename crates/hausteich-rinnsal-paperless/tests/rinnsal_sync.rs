@@ -750,6 +750,65 @@ async fn tc_120_letter_case_does_not_make_a_stored_checksum_stale() {
     );
 }
 
+// TC-49: a sync that must refresh a stored document's names at an unchanged
+// `modified` replaces the item in place. The item is never removed to replace
+// it, so its stored hash survives a delivery that only changes the names.
+#[tokio::test]
+async fn tc_49_a_renamed_document_is_replaced_in_place_and_keeps_its_hash() {
+    let ts = TestPond::start().await;
+    let mut document = MockDocument::new(1, "Jahresabrechnung", b"%PDF-1.4 abrechnung".to_vec());
+    document.original_checksum = Some("ab".repeat(32));
+    document.correspondent = Some((2, "Stadtwerke Leipzig".to_string()));
+    document.tags = vec![(5, "energie".to_string())];
+    let paperless = MockPaperless::start(vec![document]).await;
+    let config = config(&ts, &paperless);
+    let state = registered(&ts, &config).await;
+    let source_id = state.sources[0].id.clone();
+    let rinnsal = Rinnsal::new(config).expect("rinnsal");
+
+    let report = rinnsal.sync_once(&state).await.expect("first sync");
+    assert_eq!(report.delivered, 1);
+    let stored = stored_item(&ts, &source_id, "1").await;
+    assert_eq!(stored["author"], json!("Stadtwerke Leipzig"));
+
+    // The archive renames the correspondent and leaves `modified` as it is.
+    paperless.update(1, |document| {
+        document.correspondent = Some((2, "Stadtwerke neu".to_string()));
+        document.tags = vec![(5, "Energie neu".to_string())];
+    });
+    assert_eq!(
+        paperless.document(1).modified,
+        "2026-03-01T10:26:53Z",
+        "a renamed name does not change modified"
+    );
+
+    // The sync puts the stored version again: the names move and the item is
+    // replaced in place, so it is never absent and its stored hash stays
+    // (REQ-17). The sync sends no removal.
+    let report = rinnsal
+        .sync_once(&state)
+        .await
+        .expect("sync after the rename");
+    assert_eq!(report.delivered, 1, "the names are delivered: {report:?}");
+    let renamed = stored_item(&ts, &source_id, "1").await;
+    assert_eq!(renamed["author"], json!("Stadtwerke neu"));
+    assert_eq!(renamed["tags"], json!(["Energie neu"]));
+    assert_eq!(
+        renamed["version"],
+        json!("2026-03-01T10:26:53Z"),
+        "the version did not move"
+    );
+    assert_eq!(
+        renamed["content_hash"],
+        json!("ab".repeat(32)),
+        "the stored hash stays"
+    );
+    let listed = pond_items(&ts, &source_id).await;
+    assert_eq!(listed.len(), 1, "one item, never absent: {listed:?}");
+    assert_eq!(listed[0].id, "1");
+    assert!(paperless.writes().is_empty(), "the archive is only read");
+}
+
 // TC-47: a listing refused with 401 or 403 is the source's own token refusal,
 // naming the source, not a bare client error. The listing is the first call the
 // sync makes, with the source's token, and nobody but this Rinnsal knows which

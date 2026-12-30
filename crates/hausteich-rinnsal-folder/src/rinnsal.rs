@@ -34,10 +34,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hausteich_client::{
-    ClientError, ClientResponse, FetchTask, ItemPayload, ItemSummary, PinnedClient, ProposedSource,
+    ClientError, ClientResponse, FetchTask, ItemPayload, PinnedClient, ProposedSource,
     RegistrationState,
 };
-use hausteich_rinnsal::pond::{Outcome, Verb};
+use hausteich_rinnsal::pond::{self, ListedPart, Match, Outcome, Pond, Verb};
 use serde_json::{json, Map, Value};
 
 use hausteich_rinnsal::conversion::{ConversionKind, ConversionRequest, Converter, NotConfigured};
@@ -520,11 +520,12 @@ impl Rinnsal {
             // The same size and modification time, and a stored hash to compare
             // against: the file is not read (REQ-43). A stored item without a
             // hash is patched with it, and that needs the bytes (REQ-120).
+            // The comparison is the shared one (TC-126).
             if let Some(item) = stored_item {
                 // The file's type is checked too: the same size and time cannot
                 // say a file that no longer qualifies is the stored item
                 // (REQ-44, REQ-124).
-                if same_metadata(item, &file)
+                if pond.fields_match(&metadata_part(&file)) == Match::Current
                     && item.content_hash.is_some()
                     && !self.is_no_item(&file)
                 {
@@ -533,7 +534,7 @@ impl Rinnsal {
                     continue;
                 }
             }
-            let Some(qualifying) = self.read_qualifying(&file, stored_item) else {
+            let Some(qualifying) = self.read_qualifying(&file, &pond) else {
                 // Not a file this Rinnsal delivers, empty, over the cap, or
                 // unreadable: no item. A stored item for a file the read could
                 // not hand over is kept, because REQ-45 reads it again on the
@@ -545,10 +546,7 @@ impl Rinnsal {
             };
             present.insert(file.id.clone(), Seen::Delivered);
             let outcome = match qualifying {
-                Qualifying::Loose(bytes) => {
-                    self.deliver_file(stored, &file, &bytes, stored_item)
-                        .await?
-                }
+                Qualifying::Loose(bytes) => self.deliver_file(stored, &file, &bytes, &pond).await?,
                 Qualifying::Archive(bytes, members) => {
                     self.deliver_archive(stored, &file, &bytes, &members, &pond)
                         .await?
@@ -575,26 +573,35 @@ impl Rinnsal {
         // id, so every id below a walked file's id and `/` belongs to that file
         // and stays (REQ-123): deleting the archive item takes them with it
         // (REQ-23).
-        let mut gone: Vec<&String> = pond
+        let seen: BTreeMap<String, bool> = pond
+            .items()
             .keys()
-            .filter(|item_id| match present.get(*item_id) {
-                // A file the walk saw: gone when the rules keep it out.
-                Some(Seen::Delivered | Seen::Unreadable) => false,
-                Some(Seen::Excluded) => true,
-                // A file the walk did not see is still there, but the rules keep
-                // it out, or it is not there at all.
-                None => {
-                    !is_under_rules(&root.physical, item_id, &self.rules, &self.config)
-                        || file_is_gone(&root.physical, item_id)
-                }
+            .map(|item_id| {
+                let kept = match present.get(item_id) {
+                    // A file the walk saw: gone when the rules keep it out.
+                    Some(Seen::Delivered | Seen::Unreadable) => true,
+                    Some(Seen::Excluded) => false,
+                    // A file the walk did not see is still there, but the rules
+                    // keep it out, or it is not there at all.
+                    None => {
+                        is_under_rules(&root.physical, item_id, &self.rules, &self.config)
+                            && !file_is_gone(&root.physical, item_id)
+                    }
+                };
+                // A member of a walked file belongs to it and is kept with it
+                // (REQ-123): no walk sees the member's id, so its `/`-prefix says
+                // it belongs to a file the walk saw (TC-124).
+                (
+                    item_id.clone(),
+                    kept || has_walked_prefix(item_id, &present),
+                )
             })
-            .filter(|item_id| !has_present_ancestor(item_id, &present))
             .collect();
-        gone.sort();
-        // An item that was delivered or patched in this pass is not deleted:
-        // its id is present, and a delivery replaces the stored item.
-        for item_id in gone {
-            self.delete_item(stored, item_id).await?;
+        // The gone list is the shared one (TC-126). An item that was delivered
+        // or patched in this pass is not deleted: its id is present, and a
+        // delivery replaces the stored item.
+        for item_id in pond::gone(&pond, &seen) {
+            self.delete_item(stored, &item_id).await?;
             report.deleted += 1;
         }
 
@@ -618,21 +625,18 @@ impl Rinnsal {
     /// passes through as an original (REQ-69): the members are then taken from
     /// what was read and the item is delivered. Opening uses the shared opener
     /// with this file's member limit (REQ-125).
-    fn read_qualifying(
-        &self,
-        file: &WalkedFile,
-        stored_item: Option<&ItemSummary>,
-    ) -> Option<Qualifying> {
+    fn read_qualifying(&self, file: &WalkedFile, pond: &Pond) -> Option<Qualifying> {
         if let Some(kind) = archive::kind_of_name(&file.title) {
             // A stored archive whose size and modification time are unchanged
             // is not read again (REQ-43); there is nothing for a hash patch to
             // do, because an archive item's bytes are the file itself.
             // An unchanged archive is not opened again, and its members are
             // left as they are.
-            if let Some(item) = stored_item {
-                if same_metadata(item, file) {
-                    return Some(Qualifying::Unchanged);
-                }
+            // The comparison is the shared one (TC-126).
+            if pond.get(&file.id).is_some()
+                && pond.fields_match(&metadata_part(file)) == Match::Current
+            {
+                return Some(Qualifying::Unchanged);
             }
             // Unreadable archive bytes open as an empty listing, so the file
             // itself is still delivered (REQ-110, REQ-123).
@@ -669,7 +673,7 @@ impl Rinnsal {
         file: &WalkedFile,
         bytes: &[u8],
         members: &[archive::OpenedMember],
-        pond: &BTreeMap<String, ItemSummary>,
+        pond: &Pond,
     ) -> Result<Delivered, RinnsalError> {
         let hash = sha256_hex(bytes);
         let payload = ItemPayload {
@@ -726,11 +730,21 @@ impl Rinnsal {
             .iter()
             .map(|member| archive::member_id(&file.id, &member.name))
             .collect();
-        for item_id in pond
+        // The members are compared by the shared rule (TC-126).
+        let members_only = Pond::from_listing(
+            pond.items()
+                .values()
+                .filter(|item| item.id.starts_with(&prefix))
+                .cloned()
+                .collect(),
+        );
+        let kept: BTreeMap<String, bool> = members_only
+            .items()
             .keys()
-            .filter(|item_id| item_id.starts_with(&prefix) && !listed.contains(item_id))
-        {
-            self.delete_item(stored, item_id).await?;
+            .map(|item_id| (item_id.clone(), listed.contains(item_id)))
+            .collect();
+        for item_id in pond::gone(&members_only, &kept) {
+            self.delete_item(stored, &item_id).await?;
         }
         Ok(Delivered::Item)
     }
@@ -746,9 +760,10 @@ impl Rinnsal {
         stored: &StoredSource,
         file: &WalkedFile,
         bytes: &[u8],
-        stored_item: Option<&ItemSummary>,
+        seen: &Pond,
     ) -> Result<Delivered, RinnsalError> {
         let hash = sha256_hex(bytes);
+        let part = bytes_part(file, bytes);
         let (format, text) = match classify(&file.title, bytes) {
             FileKind::Text(format) => (
                 format.to_string(),
@@ -757,15 +772,13 @@ impl Rinnsal {
             FileKind::Document(media_type) => {
                 // The same bytes keep the same version, so a stored document is
                 // not sent to Docling again (REQ-43, REQ-45).
-                match stored_item {
-                    Some(item) if item.version == hash => {
-                        if item.content_hash.is_some() {
-                            return Ok(Delivered::Unchanged);
-                        }
+                match seen.bytes_match(&part) {
+                    Match::Current => return Ok(Delivered::Unchanged),
+                    Match::HashToPatch => {
                         self.patch_hash(stored, &file.id, &hash).await?;
                         return Ok(Delivered::HashPatched);
                     }
-                    _ => {}
+                    Match::Absent | Match::Changed => {}
                 }
                 let request = ConversionRequest {
                     kind: ConversionKind::Document,
@@ -781,16 +794,15 @@ impl Rinnsal {
             }
             FileKind::Image | FileKind::Other => return Ok(Delivered::Skipped),
         };
-        if let Some(item) = stored_item {
-            if item.version == hash {
-                // The bytes are stored and only the hash is missing: the item
-                // already exists, so the hash arrives by patch (REQ-120).
-                if item.content_hash.is_none() {
-                    self.patch_hash(stored, &file.id, &hash).await?;
-                    return Ok(Delivered::HashPatched);
-                }
-                return Ok(Delivered::Unchanged);
+        // The bytes are stored and only the hash is missing: the item already
+        // exists, so the hash arrives by patch (REQ-120).
+        match seen.bytes_match(&part) {
+            Match::Current => return Ok(Delivered::Unchanged),
+            Match::HashToPatch => {
+                self.patch_hash(stored, &file.id, &hash).await?;
+                return Ok(Delivered::HashPatched);
             }
+            Match::Absent | Match::Changed => {}
         }
         let payload = ItemPayload {
             version: hash.clone(),
@@ -868,19 +880,13 @@ impl Rinnsal {
     ///
     /// A refused token is raised here first on every sync, so it names the
     /// source rather than surfacing as a bare client error.
-    async fn pond_items(
-        &self,
-        stored: &StoredSource,
-    ) -> Result<BTreeMap<String, ItemSummary>, RinnsalError> {
+    async fn pond_items(&self, stored: &StoredSource) -> Result<Pond, RinnsalError> {
         let items = self
             .client
             .list_items_with_token(&stored.id, &stored.token)
             .await
             .map_err(|source| list_failure(stored, source))?;
-        Ok(items
-            .into_iter()
-            .map(|item| (item.id.clone(), item))
-            .collect())
+        Ok(Pond::from_listing(items))
     }
 
     /// Resolves one fetch to the original of the file its id names under this
@@ -1078,6 +1084,22 @@ fn seen_without_bytes(file: &WalkedFile) -> Seen {
 
 /// Whether no file is there at a stored id: only an id whose components are a
 /// plain path is looked up, and only a regular file answers.
+/// Whether an id has a `/`-separated prefix the walk saw, in this root's own
+/// `present` map: an archive's member under its archive file (REQ-123).
+fn has_walked_prefix(item_id: &str, present: &HashMap<String, Seen>) -> bool {
+    item_id
+        .split('/')
+        .scan(String::new(), |prefix, component| {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(component);
+            Some(prefix.clone())
+        })
+        .take_while(|prefix| prefix != item_id)
+        .any(|prefix| present.contains_key(&prefix))
+}
+
 fn file_is_gone(root: &Path, item_id: &str) -> bool {
     let Some(components) = components_of(item_id) else {
         return false;
@@ -1113,23 +1135,6 @@ fn is_under_rules(root: &Path, item_id: &str, rules: &WalkRules, config: &Rinnsa
     }
 }
 
-/// Whether any strict ancestor of a stored id was seen by the walk. A member
-/// no walk sees, such as an archive member under its archive (#95), is left to
-/// the item its deletion takes it along (REQ-23).
-fn has_present_ancestor(item_id: &str, present: &HashMap<String, Seen>) -> bool {
-    item_id
-        .split('/')
-        .scan(String::new(), |prefix, component| {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(component);
-            Some(prefix.clone())
-        })
-        .take_while(|prefix| prefix != item_id)
-        .any(|prefix| present.contains_key(&prefix))
-}
-
 /// What one delivery did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Delivered {
@@ -1146,11 +1151,27 @@ enum Delivered {
     Skipped,
 }
 
-/// The stored `size` and `modified` a walked file is compared with.
-fn same_metadata(item: &ItemSummary, file: &WalkedFile) -> bool {
-    let size = item.fields.get("size").and_then(Value::as_u64);
-    let modified = item.fields.get("modified").and_then(Value::as_i64);
-    size == Some(file.size) && modified == Some(file.modified)
+/// The part a walked file's `size` and `modified` are compared as, before its
+/// bytes are read (REQ-43, TC-126).
+fn metadata_part(file: &WalkedFile) -> ListedPart {
+    ListedPart {
+        id: file.id.clone(),
+        version: String::new(),
+        content_hash: None,
+        fields: metadata_fields(file),
+    }
+}
+
+/// The part a walked file's bytes are stored as: its version is the SHA-256 of
+/// its bytes and its `content_hash` is that same value (REQ-43, REQ-120).
+fn bytes_part(file: &WalkedFile, bytes: &[u8]) -> ListedPart {
+    let hash = sha256_hex(bytes);
+    ListedPart {
+        id: file.id.clone(),
+        content_hash: Some(hash.clone()),
+        version: hash,
+        fields: Map::new(),
+    }
 }
 
 /// The custom fields of one folder item: `size` and `modified` (REQ-43).

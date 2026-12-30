@@ -9,7 +9,7 @@ use hausteich_client::{
     ClientError, ClientResponse, FetchTask, ItemPayload, ItemSummary, PinnedClient, ProposedSource,
     RegistrationState,
 };
-use hausteich_rinnsal::pond::{Outcome, Verb};
+use hausteich_rinnsal::pond::{self, ListedPart, Match, Outcome, Pond, Verb};
 use serde_json::json;
 
 use hausteich_rinnsal::conversion::{Converter, NotConfigured};
@@ -974,28 +974,24 @@ impl Rinnsal {
                         }
                     };
 
-                // The version is the folder, so a message that stayed in its
-                // folder is recognised without reading its body. Its flags are
-                // compared with the stored `fields.flags`, ignoring order: an
-                // equal set writes nothing, a different set is patched. Only a
-                // changed version reads the body, and only then are the
-                // attachment children compared.
-                if let Some(stored_item) = pond_items
-                    .get(&item_id)
-                    .filter(|item| item.version == folder_version)
-                {
+                // Only a changed version reads the body, and only then are the
+                // attachment children compared. The version is the folder, so a
+                // stored item that predates `content_hash` is recognised without
+                // reading its body; its hash is the SHA-256 of the raw message, so
+                // setting it is the body read: the hash is patched once, and a
+                // later flag change on a hashed item never reads one (REQ-120).
+                // The comparison itself is the shared one (TC-126).
+                let listed = ListedPart::new(&item_id, &folder_version);
+                let same_version = pond_items.bytes_match(&listed);
+                if same_version != Match::Changed && same_version != Match::Absent {
+                    let stored_item = pond_items
+                        .get(&item_id)
+                        .expect("a part of the same version is a stored item");
                     // An item that carries no `fields.flags` yet is patched even
                     // when the mailbox has no flags: "not written yet" and "no
                     // flags" must not look the same on the next sync.
                     let flags_changed = !matches!(stored_flags(stored_item), Some(stored) if same_flags(&flags, &stored));
-                    // The version is the folder, so a stored item that predates
-                    // `content_hash` is recognised without reading its body. Its
-                    // hash is the SHA-256 of the raw message, so this is the body
-                    // read: the hash is patched once, and a later flag change on a
-                    // hashed item never reads one (REQ-120).
-                    let content_hash = if stored_item.content_hash.is_some() {
-                        None
-                    } else {
+                    let content_hash = if same_version == Match::HashToPatch {
                         let raw = session.uid_fetch_body(uid).await.map_err(|source| {
                             RinnsalError::Imap {
                                 mailbox: mailbox.name.clone(),
@@ -1003,6 +999,8 @@ impl Rinnsal {
                             }
                         })?;
                         raw.map(|raw| sha256_hex(&raw))
+                    } else {
+                        None
                     };
                     if content_hash.is_none() && !flags_changed {
                         unchanged += 1;
@@ -1182,14 +1180,11 @@ impl Rinnsal {
         &self,
         stored: &StoredSource,
         item: &PlannedItem,
-        pond: &BTreeMap<String, ItemSummary>,
+        pond: &Pond,
     ) -> Result<bool, RinnsalError> {
-        if pond
-            .get(&item.id)
-            .map(|known| known.version == item.version)
-            .unwrap_or(false)
-        {
-            // The same bytes are stored already: no delivery and no conversion.
+        // The same bytes are stored already: no delivery and no conversion
+        // (TC-126).
+        if pond.bytes_match(&ListedPart::new(&item.id, &item.version)) == Match::Current {
             return Ok(false);
         }
         let Some(payload) = attachment::pond_item(item, self.converter.as_ref()).await else {
@@ -1204,51 +1199,50 @@ impl Rinnsal {
     /// body was not read are untouched.
     fn disappeared_items(
         &self,
-        pond: &BTreeMap<String, ItemSummary>,
+        pond: &Pond,
         present: &HashMap<String, ItemAddress>,
         listed_children: &HashMap<String, HashSet<String>>,
     ) -> Vec<String> {
-        let mut doomed = Vec::new();
-        for (id, stored) in pond {
-            let Some(_) = stored.parent else {
-                if !present.contains_key(id) {
-                    doomed.push(id.clone());
-                }
-                continue;
-            };
-            let root = root_of(id, pond);
-            let kept = match listed_children.get(&root) {
-                Some(listed) => listed.contains(id),
-                None => present.contains_key(&root),
-            };
-            if !kept {
-                doomed.push(id.clone());
-            }
-        }
-
-        // Removing an item already removes every descendant to any depth, so a
-        // descendant of a doomed item is not deleted again.
-        let ancestors: HashSet<String> = doomed.iter().cloned().collect();
-        doomed.retain(|id| !has_stored_ancestor_in(id, pond, &ancestors));
+        // For an attachment item, whether its current parent list names it. A
+        // message whose body was not read keeps its attachments as they are.
+        let seen: BTreeMap<String, bool> = pond
+            .items()
+            .keys()
+            .map(|id| {
+                let kept = pond
+                    .get(id)
+                    .and_then(|stored| stored.parent.as_deref())
+                    .map(|_| {
+                        let root = root_of(id, pond);
+                        match listed_children.get(&root) {
+                            Some(listed) => listed.contains(id),
+                            None => present.contains_key(&root),
+                        }
+                    })
+                    .unwrap_or_else(|| present.contains_key(id));
+                (id.clone(), kept)
+            })
+            .collect();
+        // Removing an item removes every descendant to any depth, so a
+        // descendant of a doomed item is not deleted again (REQ-23).
+        let doomed = pond::gone(pond, &seen);
+        let doomed_ids: HashSet<String> = doomed.iter().cloned().collect();
         doomed
+            .into_iter()
+            .filter(|id| !has_stored_ancestor_in(id, pond, &doomed_ids))
+            .collect()
     }
 
-    /// Lists a source's items from the pond and returns them by id. Each entry
-    /// carries the stored version, the stored custom fields and the parent, so
-    /// the reconcile can compare a message and find its attachment children.
-    async fn pond_items(
-        &self,
-        stored: &StoredSource,
-    ) -> Result<BTreeMap<String, ItemSummary>, RinnsalError> {
+    /// Lists a source's items from the pond. Each entry carries the stored
+    /// version, the stored custom fields and the parent, so the reconcile can
+    /// compare a message and find its attachment children (REQ-126).
+    async fn pond_items(&self, stored: &StoredSource) -> Result<Pond, RinnsalError> {
         let pond_items = self
             .client
             .list_items_with_token(&stored.id, &stored.token)
             .await
             .map_err(|source| list_failure(stored, source))?;
-        Ok(pond_items
-            .into_iter()
-            .map(|item| (item.id.clone(), item))
-            .collect())
+        Ok(Pond::from_listing(pond_items))
     }
 }
 
@@ -1395,9 +1389,9 @@ fn same_flags(mailbox: &[String], stored: &[String]) -> bool {
 
 /// The message an item hangs from, following `parent` up to the item that has
 /// none.
-fn root_of(item_id: &str, pond: &BTreeMap<String, ItemSummary>) -> String {
+fn root_of(item_id: &str, pond: &Pond) -> String {
     let mut current = item_id;
-    for _ in 0..=pond.len() {
+    for _ in 0..=pond.items().len() {
         match pond.get(current).and_then(|item| item.parent.as_deref()) {
             Some(parent) => current = parent,
             None => break,
@@ -1407,13 +1401,9 @@ fn root_of(item_id: &str, pond: &BTreeMap<String, ItemSummary>) -> String {
 }
 
 /// Whether one of the item's ancestors is in `ancestors`.
-fn has_stored_ancestor_in(
-    item_id: &str,
-    pond: &BTreeMap<String, ItemSummary>,
-    ancestors: &HashSet<String>,
-) -> bool {
+fn has_stored_ancestor_in(item_id: &str, pond: &Pond, ancestors: &HashSet<String>) -> bool {
     let mut current = item_id;
-    for _ in 0..=pond.len() {
+    for _ in 0..=pond.items().len() {
         let Some(parent) = pond.get(current).and_then(|item| item.parent.as_deref()) else {
             return false;
         };
@@ -1440,7 +1430,6 @@ async fn configured_folders(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -1567,8 +1556,7 @@ mod tests {
             kind: "mail".to_string(),
             token: "synthetic-token".to_string(),
         };
-        let mut pond = BTreeMap::new();
-        pond.insert(item.id.clone(), summary(&item.id, &item.version));
+        let pond = Pond::from_listing(vec![summary(&item.id, &item.version)]);
 
         let delivered = rinnsal
             .deliver_attachment(&stored, &item, &pond)
@@ -1582,7 +1570,7 @@ mod tests {
         );
 
         let delivered = rinnsal
-            .deliver_attachment(&stored, &item, &BTreeMap::new())
+            .deliver_attachment(&stored, &item, &Pond::default())
             .await
             .expect("a refusal is not a delivery error");
         assert!(!delivered);

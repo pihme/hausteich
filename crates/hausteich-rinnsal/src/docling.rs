@@ -527,6 +527,8 @@ fn strip_picture_data(value: &mut Value) {
 mod response_tests {
     use super::*;
 
+    use serde_json::json;
+
     #[tokio::test]
     async fn a_conversion_answer_is_read_only_up_to_the_limit() {
         let body = || {
@@ -547,6 +549,93 @@ mod response_tests {
             .await
             .expect("empty answer"),
             b""
+        );
+    }
+
+    #[test]
+    fn picture_data_is_stripped_wherever_it_sits() {
+        let mut document = json!({
+            "schema_name": "DoclingDocument",
+            "image": {"uri": "data:image/png;base64,iVBORw0KGgo="},
+            "page_image": {"uri": "data:image/png;base64,iVBORw0KGgo="},
+            "body": {
+                "self_ref": "#/body",
+                "children": [{"$ref": "#/texts/0"}, {"$ref": "#/pictures/0"}]
+            },
+            "texts": [{
+                "self_ref": "#/texts/0",
+                "label": "text",
+                "text": "The offer for the heat pump is cheaper than last year.",
+                "prov": [{"page_no": 1}]
+            }],
+            "pictures": [{
+                "self_ref": "#/pictures/0",
+                "label": "picture",
+                "image": {"uri": "data:image/png;base64,iVBORw0KGgo="},
+                "page_image": {"uri": "data:image/png;base64,iVBORw0KGgo="}
+            }],
+            "pages": [{
+                "page_no": 1,
+                "image": {"size": {"width": 1, "height": 1}, "uri": "data:image/png;base64,iVBORw0KGgo="}
+            }],
+            "array_of_pictures": [
+                {"image": {"uri": "data:image/png;base64,AAAA"}, "label": "kept"},
+                [{"page_image": {"uri": "data:image/png;base64,BBBB"}}]
+            ]
+        });
+
+        strip_picture_data(&mut document);
+
+        assert_eq!(
+            document,
+            json!({
+                "schema_name": "DoclingDocument",
+                "body": {
+                    "self_ref": "#/body",
+                    "children": [{"$ref": "#/texts/0"}, {"$ref": "#/pictures/0"}]
+                },
+                "texts": [{
+                    "self_ref": "#/texts/0",
+                    "label": "text",
+                    "text": "The offer for the heat pump is cheaper than last year.",
+                    "prov": [{"page_no": 1}]
+                }],
+                "pictures": [{
+                    "self_ref": "#/pictures/0",
+                    "label": "picture"
+                }],
+                "pages": [{
+                    "page_no": 1
+                }],
+                "array_of_pictures": [
+                    {"label": "kept"},
+                    [{}]
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn stripping_keeps_keys_that_only_contain_image_or_page_image() {
+        let mut document = json!({
+            "image_uri": "data:image/png;base64,iVBORw0KGgo=",
+            "page_image_uri": "data:image/png;base64,iVBORw0KGgo=",
+            "images": [{"image": {"uri": "data:image/png;base64,AAAA"}, "caption": "kept"}],
+            "picture": {"caption": "a kept caption", "imaged": true},
+            "texts": ["plain", "strings", "survive", null, 42, 1.5, true, [["deep"]]]
+        });
+
+        strip_picture_data(&mut document);
+
+        assert_eq!(
+            document,
+            json!({
+                "image_uri": "data:image/png;base64,iVBORw0KGgo=",
+                "page_image_uri": "data:image/png;base64,iVBORw0KGgo=",
+                "images": [{"caption": "kept"}],
+                "picture": {"caption": "a kept caption", "imaged": true},
+                "texts": ["plain", "strings", "survive", null, 42, 1.5, true, [["deep"]]]
+            })
         );
     }
 }
