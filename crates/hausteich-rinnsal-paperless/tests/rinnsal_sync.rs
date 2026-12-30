@@ -334,6 +334,94 @@ async fn tc_120_the_hash_falls_back_to_the_upload_and_is_not_written_back() {
     );
 }
 
+// TC-49: a 404 for one referenced id (correspondent, document type, storage
+// path or tag) does not fail the sync. That reference has no name. The
+// document that carried it is still delivered, and so are the others.
+#[tokio::test]
+async fn tc_49_a_dangling_reference_is_empty_and_does_not_fail_the_sync() {
+    let ts = TestHausteich::start().await;
+    let mut kept = MockDocument::new(1, "Kept", b"%PDF-1.4 kept".to_vec());
+    kept.correspondent = Some((2, "Alice".to_string()));
+    kept.document_type = Some((3, "Invoice".to_string()));
+    kept.storage_path = Some((4, "Heating".to_string()));
+    kept.tags = vec![(5, "house".to_string())];
+
+    let mut dangling = MockDocument::new(2, "Dangling", b"%PDF-1.4 dangling".to_vec());
+    dangling.dangling_correspondent = Some(20);
+    dangling.dangling_document_type = Some(30);
+    dangling.dangling_storage_path = Some(40);
+    dangling.tags = vec![(5, "house".to_string())];
+    dangling.dangling_tags = vec![99];
+
+    let paperless = MockPaperless::start(vec![kept, dangling]).await;
+    let config = config(&ts, &paperless);
+    let state = registered(&ts, &config).await;
+    let rinnsal = Rinnsal::new(config).expect("rinnsal");
+    let source_id = state.sources[0].id.clone();
+
+    let report = rinnsal
+        .sync_once(&state)
+        .await
+        .expect("a 404 for one referenced id does not fail the sync");
+    assert_eq!(
+        report,
+        SyncReport {
+            documents: 2,
+            delivered: 2,
+            deleted: 0,
+            unchanged: 0,
+        }
+    );
+
+    let mut ids: Vec<String> = pond_items(&ts, &source_id)
+        .await
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, vec!["1".to_string(), "2".to_string()]);
+
+    let kept_item = stored_item(&ts, &source_id, "1").await;
+    assert_eq!(kept_item["author"], json!("Alice"));
+    assert_eq!(kept_item["container"], json!("Heating"));
+    assert_eq!(kept_item["tags"], json!(["house"]));
+    assert_eq!(kept_item["fields"]["document_type"], json!("Invoice"));
+
+    let delivered = stored_item(&ts, &source_id, "2").await;
+    assert_eq!(delivered["title"], json!("Dangling"));
+    assert_eq!(
+        delivered["text"],
+        json!("Extracted text of Dangling."),
+        "the document that carried the dangling ids is still delivered"
+    );
+    assert_eq!(
+        delivered["author"],
+        json!(""),
+        "a missing correspondent has no name"
+    );
+    assert_eq!(
+        delivered["container"],
+        json!(""),
+        "a missing storage path has no name"
+    );
+    assert_eq!(
+        delivered["tags"],
+        json!(["house"]),
+        "a missing tag has no name and the tag that resolved stays"
+    );
+    assert!(
+        delivered["fields"].get("document_type").is_none(),
+        "a missing document type has no name: {}",
+        delivered["fields"]
+    );
+    assert!(paperless.writes().is_empty(), "the archive is only read");
+    assert!(
+        paperless.unexpected().is_empty(),
+        "a dangling reference is a path the Rinnsal reads: {:?}",
+        paperless.unexpected()
+    );
+}
+
 // TC-47: a listing refused with 401 or 403 is the source's own token refusal,
 // naming the source, not a bare client error. The listing is the first call the
 // sync makes, with the source's token, and nobody but this Rinnsal knows which

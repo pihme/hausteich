@@ -40,6 +40,14 @@ pub struct MockDocument {
     pub document_type: Option<(u64, String)>,
     pub storage_path: Option<(u64, String)>,
     pub tags: Vec<(u64, String)>,
+    /// Ids this document lists that the archive answers `404` for. A real
+    /// paperless-ngx drops a deleted reference; these stand in for one that
+    /// still dangles. A `GET` for one of them is a read the Rinnsal makes on
+    /// purpose, not an unexpected path.
+    pub dangling_correspondent: Option<u64>,
+    pub dangling_document_type: Option<u64>,
+    pub dangling_storage_path: Option<u64>,
+    pub dangling_tags: Vec<u64>,
     /// The archive's own custom fields. They must stay in the archive.
     pub custom_fields: Option<Value>,
     /// The uploaded file and its media type.
@@ -61,6 +69,10 @@ impl MockDocument {
             document_type: None,
             storage_path: None,
             tags: Vec::new(),
+            dangling_correspondent: None,
+            dangling_document_type: None,
+            dangling_storage_path: None,
+            dangling_tags: Vec::new(),
             custom_fields: None,
             original: original.into(),
             original_media_type: "application/pdf".to_string(),
@@ -84,12 +96,24 @@ impl MockDocument {
             "created": self.created,
             "modified": self.modified,
             "original_checksum": self.original_checksum,
-            "correspondent": self.correspondent.as_ref().map(|(id, _)| *id),
-            "document_type": self.document_type.as_ref().map(|(id, _)| *id),
-            "storage_path": self.storage_path.as_ref().map(|(id, _)| *id),
-            "tags": self.tags.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            "correspondent": self.listed_id(self.dangling_correspondent, &self.correspondent),
+            "document_type": self.listed_id(self.dangling_document_type, &self.document_type),
+            "storage_path": self.listed_id(self.dangling_storage_path, &self.storage_path),
+            "tags": self.tag_ids(),
             "custom_fields": self.custom_fields,
         })
+    }
+
+    /// The id the document list carries. A dangling id replaces the named one:
+    /// the archive still cites it, and the object itself is gone.
+    fn listed_id(&self, dangling: Option<u64>, named: &Option<(u64, String)>) -> Option<u64> {
+        dangling.or_else(|| named.as_ref().map(|(id, _)| *id))
+    }
+
+    fn tag_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.tags.iter().map(|(id, _)| *id).collect();
+        ids.extend(self.dangling_tags.iter().copied());
+        ids
     }
 }
 
@@ -347,6 +371,9 @@ async fn serve(stream: TcpStream, state: Arc<MockState>) -> std::io::Result<()> 
     if let Some(body) = named_reference(&state, &path) {
         return answer_json(&mut write_half, 200, &body).await;
     }
+    if dangling_reference(&state, &path) {
+        return answer_json(&mut write_half, 404, &json!({"detail": "Not found."})).await;
+    }
 
     if path == "/api/documents/" {
         let truncate = query.split('&').any(|pair| pair == "truncate_content=true");
@@ -464,6 +491,32 @@ fn named_reference(state: &MockState, path: &str) -> Option<Value> {
         _ => None,
     })?;
     Some(json!({"id": id, "name": name}))
+}
+
+/// `GET /api/<collection>/<id>/` for an id a document still cites and the
+/// archive no longer has. The answer is the archive's own `404`.
+fn dangling_reference(state: &MockState, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/") else {
+        return false;
+    };
+    let mut parts = rest.trim_end_matches('/').split('/');
+    let Some(collection) = parts.next() else {
+        return false;
+    };
+    let Ok(id) = parts.next().unwrap_or_default().parse::<u64>() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    let documents = state.documents.lock().expect("documents lock");
+    documents.values().any(|document| match collection {
+        "correspondents" => document.dangling_correspondent == Some(id),
+        "document_types" => document.dangling_document_type == Some(id),
+        "storage_paths" => document.dangling_storage_path == Some(id),
+        "tags" => document.dangling_tags.contains(&id),
+        _ => false,
+    })
 }
 
 async fn answer_json(

@@ -214,7 +214,7 @@ Unless a case says otherwise:
 
 ## REQ-49
 
-- **TC-49** A paperless-ngx item carries the extracted content as `text/plain`, including empty content, the title, the correspondent or an empty author, the created date, the tag names, the storage path or an empty container, the document address, and the document type. The original is the upload. `content_hash` is `original_checksum` when that value is 64 hex characters, and otherwise the SHA-256 of the upload. The hash is not written back. Custom fields stay in the archive.
+- **TC-49** A paperless-ngx item carries the extracted content as `text/plain`, including empty content, the title, the correspondent or an empty author, the created date, the tag names, the storage path or an empty container, the document address, and the document type. A correspondent, tag, storage path or document type the archive answers `404` for is empty, not a failed sync: that reference has no name, the document is still delivered, and the other documents still sync. The original is the upload. `content_hash` is `original_checksum` when that value is 64 hex characters, and otherwise the SHA-256 of the upload. The hash is not written back. Custom fields stay in the archive.
 
 ## REQ-50
 

@@ -414,6 +414,13 @@ impl HttpArchive {
             return Ok(cached.clone());
         }
         let answer = self.get(&format!("/api/{collection}/{id}/")).await?;
+        if answer.status == 404 {
+            // The archive no longer has this correspondent, tag, storage path
+            // or document type. The id stays and has no name, so the field is
+            // empty and the sync continues (REQ-49).
+            names.insert((collection, id), value.clone());
+            return Ok(value);
+        }
         if answer.status != 200 {
             return Err(ArchiveError::Status {
                 status: answer.status,
