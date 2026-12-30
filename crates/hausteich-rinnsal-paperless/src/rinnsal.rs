@@ -351,20 +351,11 @@ impl Rinnsal {
                 // The uploaded file is gone; the item cannot carry its hash.
                 continue;
             };
-            // A PUT of the version the pond already stores changes nothing.
             // A correspondent, tag, storage path or document type can be
             // renamed or removed without `modified` changing, and so can the
-            // locator when `paperless.url` changes. The item is removed and
-            // the delivery below stores the current names and locator.
-            if let Some(stored_item) = pond_items.get(&id) {
-                let locator_matches = stored_item.locator.as_deref()
-                    == Some(locator(&self.config.paperless.url, listed.id).as_str());
-                if stored_item.version == listed.modified
-                    && (!stored_names_match(stored_item, listed) || !locator_matches)
-                {
-                    self.delete_item(&stored, &id).await?;
-                }
-            }
+            // locator when `paperless.url` changes. A PUT of the version the
+            // pond already stores refreshes the names and the locator in place,
+            // so the item is replaced without ever leaving the pond (REQ-17).
             let payload = document::item(&self.config.paperless.url, &document, Some(&file));
             self.put_item(&stored, &id, &payload).await?;
             delivered += 1;

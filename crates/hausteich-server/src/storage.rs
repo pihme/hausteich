@@ -375,7 +375,17 @@ pub struct StoredItem {
 pub enum PutItemOutcome {
     Created(StoredItem),
     Updated(StoredItem),
+    /// The version was unchanged and the PUT's names, custom fields and
+    /// locator were written.
+    Refreshed(Box<StoredItem>),
+    /// The version was unchanged and the PUT changed nothing.
     Unchanged(StoredItem),
+}
+
+/// What a PUT of the stored version did to the item in its transaction.
+enum Refresh {
+    Refreshed(Box<StoredItem>),
+    Unchanged,
 }
 
 /// One entry in the paged item list: every stored attribute except `text` and
@@ -929,8 +939,11 @@ impl Storage {
         })
     }
 
-    /// Delivers an item for one source: creates a new item, replaces it on a
-    /// new version, or does nothing when the stored version is unchanged.
+    /// Delivers an item for one source in one transaction: creates a new item
+    /// or rewrites the stored one. A PUT of the version the pond already stores
+    /// is a refresh in place, never a removal first: the item's names, custom
+    /// fields and locator are written and its text, format, title and stored
+    /// `content_hash` stay as they are (REQ-17, REQ-120).
     pub fn put_item(
         &self,
         source_id: &str,
@@ -941,6 +954,7 @@ impl Storage {
 
         enum Attempt {
             Unchanged(Box<StoredItem>),
+            Refreshed(Box<StoredItem>),
             Created,
             Updated,
         }
@@ -953,13 +967,6 @@ impl Storage {
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
-            if let Some((version, _)) = &existing {
-                if version == &input.version {
-                    let item = load_item(conn, source_id, external_id)?
-                        .ok_or(StorageError::ItemNotFound)?;
-                    return Ok(Attempt::Unchanged(Box::new(item)));
-                }
-            }
 
             validate_parent(conn, source_id, external_id, &input)?;
             let replace_doc_id = existing
@@ -985,9 +992,18 @@ impl Storage {
                 .optional()?;
             if let Some((version, _)) = &current {
                 if version == &input.version {
-                    let item = load_item(&tx, source_id, external_id)?
+                    // The version is repeated: the names and the locator are
+                    // refreshed in this transaction, and the item is committed
+                    // as it is when the PUT changed nothing, so neither the
+                    // item nor its chunks are ever absent.
+                    let stored = load_item(&tx, source_id, external_id)?
                         .ok_or(StorageError::ItemNotFound)?;
-                    return Ok(Attempt::Unchanged(Box::new(item)));
+                    let refreshed = self.refresh_same_version(&tx, &stored, &input)?;
+                    tx.commit()?;
+                    return Ok(match refreshed {
+                        Refresh::Refreshed(item) => Attempt::Refreshed(item),
+                        Refresh::Unchanged => Attempt::Unchanged(Box::new(stored)),
+                    });
                 }
             }
             validate_parent(&tx, source_id, external_id, &input)?;
@@ -1089,6 +1105,9 @@ impl Storage {
         if let Attempt::Unchanged(item) = attempt {
             return Ok(PutItemOutcome::Unchanged(*item));
         }
+        if let Attempt::Refreshed(item) = attempt {
+            return Ok(PutItemOutcome::Refreshed(item));
+        }
         let is_new = matches!(attempt, Attempt::Created);
         let item = stored_item(source_id, external_id, input);
         Ok(if is_new {
@@ -1096,6 +1115,67 @@ impl Storage {
         } else {
             PutItemOutcome::Updated(item)
         })
+    }
+
+    /// Refreshes a stored item whose version the PUT repeats, in the PUT's own
+    /// transaction, so the item is never absent.
+    ///
+    /// The names and the locator are mutable at an unchanged version: a
+    /// correspondent, tag, storage path or document type can be renamed or
+    /// removed without the archive's `modified` moving, and the locator moves
+    /// when the Rinnsal's base URL changes. A document type is a custom field
+    /// (REQ-49), so the custom fields are names too. So `author`, `container`,
+    /// `tags`, `locator` and `fields` take the PUT's values. `text`, `format`,
+    /// `title`, `date`, `privacy`, `role` and `parent` keep their stored values,
+    /// and so does a stored `content_hash`: a Rinnsal that re-delivers a whole
+    /// item at an unchanged version must not undo the hash a patch stored
+    /// (REQ-120). A PUT that changes none of these writes nothing, so
+    /// `updated_at` and the source's change stamp do not move either.
+    fn refresh_same_version(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        stored: &StoredItem,
+        input: &ItemInput,
+    ) -> Result<Refresh, StorageError> {
+        let tags_json = serde_json::to_string(&input.tags)
+            .map_err(|err| StorageError::Validation(err.to_string()))?;
+        let fields_json = serde_json::to_string(&input.fields)
+            .map_err(|err| StorageError::Validation(err.to_string()))?;
+        let stored_tags_json = serde_json::to_string(&stored.tags)
+            .map_err(|err| StorageError::Validation(err.to_string()))?;
+        let stored_fields_json = serde_json::to_string(&stored.fields)
+            .map_err(|err| StorageError::Validation(err.to_string()))?;
+        let names_unchanged = stored.author == input.author
+            && stored.container == input.container
+            && stored_tags_json == tags_json
+            && stored.locator == input.locator
+            && stored_fields_json == fields_json;
+        if names_unchanged {
+            return Ok(Refresh::Unchanged);
+        }
+        tx.execute(
+            "UPDATE items SET
+                author = ?3, container = ?4, tags_json = ?5, locator = ?6,
+                fields_json = ?7, updated_at = ?8
+             WHERE source_id = ?1 AND external_id = ?2",
+            params![
+                stored.source_id,
+                stored.external_id,
+                input.author,
+                input.container,
+                tags_json,
+                input.locator,
+                fields_json,
+                unix_now()
+            ],
+        )?;
+        tx.execute(
+            "UPDATE sources SET last_item_change = ?2 WHERE id = ?1",
+            params![stored.source_id, unix_now_ms()],
+        )?;
+        let refreshed = load_item(tx, &stored.source_id, &stored.external_id)?
+            .ok_or(StorageError::ItemNotFound)?;
+        Ok(Refresh::Refreshed(Box::new(refreshed)))
     }
 
     /// Applies a partial update to one stored item. Absent attributes keep
