@@ -179,7 +179,10 @@ pub fn open(kind: ArchiveKind, bytes: &[u8], limits: &ArchiveLimits) -> Vec<Memb
 /// cap. Members before the chosen one are not read. Members after it are not
 /// visited. An archive that cannot be opened, or that has no chosen member,
 /// yields `None`.
-pub(crate) fn read_named_member<F>(
+///
+/// This is how a Rinnsal serves one member's original without opening the
+/// whole archive, and it uses the same bounded read as [`open`] (REQ-125).
+pub fn read_named_member<F>(
     kind: ArchiveKind,
     bytes: &[u8],
     limits: &ArchiveLimits,

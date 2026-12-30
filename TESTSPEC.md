@@ -114,7 +114,7 @@ Unless a case says otherwise:
 
 ## REQ-24
 
-- **TC-24** The item list returns one source's items in id order with `after` and `limit`, page by page. Each entry carries the stored attributes except `text` and `format`. Reading one item still returns the text and the format.
+- **TC-24** The item list returns one source's items in id order with `after` and `limit`, page by page. Each entry carries the stored attributes except `text` and `format`. Reading one item still returns the text and the format. A list with no token is answered; one that carries a token Hausteich does not know is `401`, and one that carries another source's valid token is `403`.
 
 ## REQ-25
 

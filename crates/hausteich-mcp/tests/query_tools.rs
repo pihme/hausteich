@@ -50,6 +50,9 @@ async fn tc_3_tc_72_tc_73_tc_74_search_and_get_item_map_query_interface_results(
             role: Some("attachment".to_string()),
             parent: Some("parent-1".to_string()),
             locator: Some("imap:message-id:offer-1@example.test".to_string()),
+            content_hash: Some(
+                "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9".to_string(),
+            ),
             fields: fields.clone(),
         },
     )
@@ -133,6 +136,10 @@ async fn tc_3_tc_72_tc_73_tc_74_search_and_get_item_map_query_interface_results(
     assert_eq!(item["role"], "attachment");
     assert_eq!(item["parent"], "parent-1");
     assert_eq!(item["locator"], "imap:message-id:offer-1@example.test");
+    assert_eq!(
+        item["content_hash"], "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
+        "the item carries its content hash"
+    );
     assert_eq!(item["fields"], Value::Object(fields));
     let item_text: Value = serde_json::from_str(
         item_result["content"][0]["text"]

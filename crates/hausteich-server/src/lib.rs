@@ -221,6 +221,10 @@ fn router(state: AppState) -> Router {
             "/v1/sources/{source}/items/{id}/original",
             get(api::get_original),
         )
+        .route(
+            "/v1/sources/{source}/items/{id}/copies",
+            get(api::get_copies),
+        )
         .route("/v1/sources/{source}/fetches", get(api::get_fetches))
         .route(
             "/v1/sources/{source}/fetches/{fetch}",

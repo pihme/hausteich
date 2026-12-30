@@ -294,7 +294,7 @@ How an AI uses the pond:
 
 **REQ-66** A search needs no language model.
 
-**REQ-67** In the first cut an application needs no token for reading: search, get item, get original and the copies read are open on the home network. Writes require source tokens.
+**REQ-67** In the first cut an application needs no token for reading: search, get item, get original, the item list and the copies read are open on the home network. A read that carries a bearer token must carry the token of the source it reads: Hausteich answers `401` for a token it does not know and `403` for another source's token. Writes require source tokens.
 
 ### 6.2 Fetch an item
 

@@ -864,7 +864,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "hausteich-rinnsal-imap"
+name = "hausteich-rinnsal"
 version = "0.1.0"
 dependencies = [
  "bzip2",
@@ -872,14 +872,56 @@ dependencies = [
  "cfb",
  "flate2",
  "hausteich-client",
- "hausteich-server",
  "http-body-util",
  "hyper",
  "hyper-util",
  "lopdf",
  "lzma-rust2",
- "mail-parser",
  "quick-xml",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
+ "zip",
+]
+
+[[package]]
+name = "hausteich-rinnsal-folder"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "hausteich-client",
+ "hausteich-rinnsal",
+ "hausteich-server",
+ "http-body-util",
+ "hyper",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "zip",
+]
+
+[[package]]
+name = "hausteich-rinnsal-imap"
+version = "0.1.0"
+dependencies = [
+ "bzip2",
+ "flate2",
+ "hausteich-client",
+ "hausteich-rinnsal",
+ "hausteich-server",
+ "hyper",
+ "lzma-rust2",
+ "mail-parser",
  "rusqlite",
  "rustls",
  "serde",
@@ -892,6 +934,27 @@ dependencies = [
  "tokio-rustls",
  "webpki-roots",
  "zip",
+]
+
+[[package]]
+name = "hausteich-rinnsal-paperless"
+version = "0.1.0"
+dependencies = [
+ "hausteich-acceptance",
+ "hausteich-client",
+ "hausteich-rinnsal",
+ "hausteich-server",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
 ]
 
 [[package]]

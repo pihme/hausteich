@@ -5,3 +5,4 @@
 //! support code; the acceptance scenarios live in `tests/`.
 
 pub mod mock_imap;
+pub mod mock_paperless;

@@ -402,7 +402,6 @@ fn zip_entry_within(bytes: &[u8], name: &str, limit: u64) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attachment::is_document_type;
 
     /// The document media types, in the order [`media_class`] names them.
     const DOCUMENTS: &[&str] = &[
@@ -422,9 +421,10 @@ mod tests {
 
     // Legacy PowerPoint is a document. Bytes that are not a `.ppt` have no
     // readable count, so the wait is the ceiling. A picture is one page. The
-    // plan's document media types are exactly the ones the page count handles.
+    // Rinnsal's document plan is exactly the media types the page count
+    // handles; the plan's own test checks that against this list.
     #[test]
-    fn legacy_powerpoint_is_a_document_and_shares_one_list_with_the_plan() {
+    fn legacy_powerpoint_is_a_document_and_the_page_count_handles_the_one_list() {
         let bytes = b"not a powerpoint file";
         assert_eq!(
             recognize("application/vnd.ms-powerpoint"),
@@ -446,20 +446,11 @@ mod tests {
             "application/octet-stream",
             "message/rfc822",
         ]);
-        let plan: Vec<&str> = probe
-            .iter()
-            .copied()
-            .filter(|media_type| is_document_type(media_type))
-            .collect();
         let recognised: Vec<&str> = probe
             .iter()
             .copied()
             .filter(|media_type| recognize(media_type) == Some(ConversionKind::Document))
             .collect();
-        assert_eq!(
-            plan, DOCUMENTS,
-            "the plan's document media types are the one list"
-        );
         assert_eq!(
             recognised, DOCUMENTS,
             "the page count recognises exactly the document media types"

@@ -99,6 +99,10 @@ pub struct ItemPayload {
     pub parent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locator: Option<String>,
+    /// The lowercase hex SHA-256 of the item's original bytes. Hausteich stores
+    /// it as given and matches it for the copies read (REQ-120).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
     #[serde(default)]
     pub fields: serde_json::Map<String, serde_json::Value>,
 }
@@ -129,6 +133,11 @@ pub struct ItemSummary {
     pub parent: Option<String>,
     #[serde(default)]
     pub locator: Option<String>,
+    /// The lowercase hex SHA-256 of the item's original bytes. It is absent on
+    /// an item stored before the hash existed, and on one whose Rinnsal has not
+    /// written it yet; the Rinnsal patches it the next time it reads the body.
+    #[serde(default)]
+    pub content_hash: Option<String>,
     #[serde(default)]
     pub fields: serde_json::Map<String, serde_json::Value>,
 }
@@ -309,6 +318,15 @@ impl PinnedClient {
         self.send("GET", path, None, None, None).await
     }
 
+    /// A `GET` that carries a bearer token when one is given.
+    pub async fn get_with_token(
+        &self,
+        path: &str,
+        token: Option<&str>,
+    ) -> Result<ClientResponse, ClientError> {
+        self.send("GET", path, token, None, None).await
+    }
+
     pub async fn post_json<T: Serialize>(
         &self,
         path: &str,
@@ -407,11 +425,22 @@ impl PinnedClient {
     }
 
     /// Lists one page of a source's items in id order, starting after `after`.
+    /// No token is sent, so the list is the open home-network read.
     pub async fn list_items(
         &self,
         source_id: &str,
         after: Option<&str>,
         limit: usize,
+    ) -> Result<Vec<ItemSummary>, ClientError> {
+        self.list_items_page(source_id, after, limit, None).await
+    }
+
+    async fn list_items_page(
+        &self,
+        source_id: &str,
+        after: Option<&str>,
+        limit: usize,
+        token: Option<&str>,
     ) -> Result<Vec<ItemSummary>, ClientError> {
         let mut path = format!(
             "/v1/sources/{}/items?limit={limit}",
@@ -421,7 +450,7 @@ impl PinnedClient {
             path.push_str("&after=");
             path.push_str(&encode_path_segment(after));
         }
-        let response = self.send("GET", &path, None, None, None).await?;
+        let response = self.send("GET", &path, token, None, None).await?;
         if response.status != 200 {
             return Err(ClientError::UnexpectedStatus {
                 status: response.status,
@@ -434,12 +463,32 @@ impl PinnedClient {
 
     /// Lists all of a source's items by paging through the item list.
     pub async fn list_all_items(&self, source_id: &str) -> Result<Vec<ItemSummary>, ClientError> {
+        self.list_items_paged(source_id, None).await
+    }
+
+    /// Lists all of a source's items, seen as that source: every page carries
+    /// the source's token. Hausteich refuses a token it does not know, or one of
+    /// another source, with `401` or `403`, and a source's Rinnsal reports that
+    /// as the source's own refusal.
+    pub async fn list_items_with_token(
+        &self,
+        source_id: &str,
+        token: &str,
+    ) -> Result<Vec<ItemSummary>, ClientError> {
+        self.list_items_paged(source_id, Some(token)).await
+    }
+
+    async fn list_items_paged(
+        &self,
+        source_id: &str,
+        token: Option<&str>,
+    ) -> Result<Vec<ItemSummary>, ClientError> {
         const PAGE_LIMIT: usize = 100;
         let mut items = Vec::new();
         let mut after: Option<String> = None;
         loop {
             let page = self
-                .list_items(source_id, after.as_deref(), PAGE_LIMIT)
+                .list_items_page(source_id, after.as_deref(), PAGE_LIMIT, token)
                 .await?;
             let page_len = page.len();
             if let Some(last) = page.last() {
@@ -551,6 +600,21 @@ impl PinnedClient {
     ) -> Result<ClientResponse, ClientError> {
         let path = format!(
             "/v1/sources/{}/items/{}",
+            encode_path_segment(source_id),
+            encode_path_segment(item_id)
+        );
+        self.send("GET", &path, None, None, None).await
+    }
+
+    /// Reads the items that carry the same original bytes as one item, without
+    /// an application token (REQ-122, `GET /v1/sources/{source}/items/{id}/copies`).
+    pub async fn get_copies(
+        &self,
+        source_id: &str,
+        item_id: &str,
+    ) -> Result<ClientResponse, ClientError> {
+        let path = format!(
+            "/v1/sources/{}/items/{}/copies",
             encode_path_segment(source_id),
             encode_path_segment(item_id)
         );

@@ -6,30 +6,25 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-bzip2.workspace = true
-calamine.workspace = true
-cfb.workspace = true
-flate2.workspace = true
 hausteich-client = { path = "../hausteich-client" }
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
-lopdf.workspace = true
-lzma-rust2.workspace = true
+hausteich-rinnsal = { path = "../hausteich-rinnsal" }
 mail-parser.workspace = true
-quick-xml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+hyper.workspace = true
 sha2.workspace = true
-tar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 rustls.workspace = true
 webpki-roots.workspace = true
-zip.workspace = true
 
 [dev-dependencies]
 hausteich-server = { path = "../hausteich-server" }
+bzip2.workspace = true
+flate2.workspace = true
+lzma-rust2.workspace = true
 rusqlite.workspace = true
+tar.workspace = true
 tempfile = "3"
+zip.workspace = true
