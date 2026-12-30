@@ -1,6 +1,6 @@
 //! Registration, sync and the pond comparison for the paperless-ngx Rinnsal.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +11,7 @@ use hausteich_client::{
     RegistrationState,
 };
 use hausteich_rinnsal::fetch::SourceTokenRejected as SharedTokenRejected;
-use hausteich_rinnsal::pond::{self, Outcome, Verb};
+use hausteich_rinnsal::pond::{self, ListedPart, Match, Outcome, Pond, Verb};
 
 use crate::client::{
     locator, tag_names, Archive, ArchiveDocument, ArchiveError, ArchiveFile, HttpArchive,
@@ -336,7 +336,12 @@ impl Rinnsal {
             // second listing entry for the same id is delivered once: the last
             // one wins.
             if let Some(stored_item) = pond_items.get(&id) {
-                if stored_item_is_current(stored_item, listed, &self.config.paperless.url) {
+                if stored_item_is_current(
+                    &pond_items,
+                    stored_item,
+                    listed,
+                    &self.config.paperless.url,
+                ) {
                     unchanged += 1;
                     continue;
                 }
@@ -451,17 +456,11 @@ impl Rinnsal {
     /// not know, or one of another source, with `401` or `403`. That answer is
     /// the source's refusal and names it, never a bare listing error. The
     /// mapping lives in [`listing_failure`].
-    async fn pond_items(
-        &self,
-        stored: &StoredSource,
-    ) -> Result<BTreeMap<String, ItemSummary>, RinnsalError> {
+    async fn pond_items(&self, stored: &StoredSource) -> Result<Pond, RinnsalError> {
         let pond_items = token_listing(&self.client, &stored.id, &stored.token)
             .await
             .map_err(|source| listing_failure(stored, source))?;
-        Ok(pond_items
-            .into_iter()
-            .map(|item| (item.id.clone(), item))
-            .collect())
+        Ok(Pond::from_listing(pond_items))
     }
 }
 
@@ -578,28 +577,39 @@ fn transport(
 /// configured archive URL. A hash the archive cannot supply without the file
 /// does not make the item stale here; the file is read only for a document
 /// that needs delivering, so an unchanged one is recognised without it.
-fn stored_item_is_current(item: &ItemSummary, listed: &ArchiveDocument, archive_url: &str) -> bool {
-    if item.version != listed.modified {
-        return false;
+fn stored_item_is_current(
+    pond: &Pond,
+    item: &ItemSummary,
+    listed: &ArchiveDocument,
+    archive_url: &str,
+) -> bool {
+    // The version and the hash are the shared comparison (TC-126). The names
+    // and the locator are this archive's own fields: they are still compared
+    // here, after the shared part says the item is not stale.
+    match pond.bytes_match(&listed_part(listed)) {
+        Match::Current => {}
+        Match::Absent | Match::Changed | Match::HashMissing => return false,
     }
-    let checksum_matches = match listed
-        .original_checksum
-        .as_deref()
-        .and_then(ContentHash::recognize)
-    {
-        Some(checksum) => {
-            item.content_hash
-                .as_deref()
-                .and_then(ContentHash::recognize)
-                == Some(checksum)
-        }
-        // A checksum the recognizer does not accept is not decided here. The
-        // file, and the SHA-256 of its bytes, is read only when delivering.
-        None => true,
-    };
-    checksum_matches
-        && stored_names_match(item, listed)
+    stored_names_match(item, listed)
         && item.locator.as_deref() == Some(locator(archive_url, listed.id).as_str())
+}
+
+/// The part one archive list entry is compared as, before the uploaded file is
+/// read: the version is the entry's `modified`, and the hash is the archive's
+/// own checksum when it is a SHA-256 (REQ-120). A checksum the recognizer does
+/// not accept is not decided here, so the part names no hash; the file, and the
+/// SHA-256 of its bytes, is read only when delivering.
+fn listed_part(listed: &ArchiveDocument) -> ListedPart {
+    ListedPart {
+        id: item_id(listed.id),
+        version: listed.modified.clone(),
+        content_hash: listed
+            .original_checksum
+            .as_deref()
+            .and_then(ContentHash::recognize)
+            .map(|checksum| checksum.as_str().to_string()),
+        fields: serde_json::Map::new(),
+    }
 }
 
 /// Whether the stored author, tags, container and document type are the names
@@ -632,36 +642,15 @@ fn stored_names_match(item: &ItemSummary, listed: &ArchiveDocument) -> bool {
 
 /// The stored items no longer in the archive's visible list. The items of a
 /// document that is still visible are untouched.
-fn disappeared_items(
-    pond: &BTreeMap<String, ItemSummary>,
-    present: &HashSet<String>,
-) -> Vec<String> {
-    let doomed: Vec<String> = pond
+fn disappeared_items(pond: &Pond, present: &HashSet<String>) -> Vec<String> {
+    // The shared gone list (TC-126): removing an item already removes every
+    // descendant to any depth, so only the topmost is reported.
+    let seen: BTreeMap<String, bool> = pond
+        .items()
         .keys()
-        .filter(|id| !present.contains(*id))
-        .cloned()
+        .map(|id| (id.clone(), present.contains(id)))
         .collect();
-    // Removing an item already removes every descendant to any depth, so a
-    // descendant of a doomed item is not deleted again.
-    let parents: HashMap<&str, Option<&str>> = pond
-        .iter()
-        .map(|(id, item)| (id.as_str(), item.parent.as_deref()))
-        .collect();
-    let doomed_ids: HashSet<String> = doomed.iter().cloned().collect();
-    doomed
-        .into_iter()
-        .filter(|id| {
-            let mut current = id.as_str();
-            for _ in 0..=pond.len() {
-                match parents.get(current).copied().flatten() {
-                    Some(parent) if doomed_ids.contains(parent) => return false,
-                    Some(parent) => current = parent,
-                    None => return true,
-                }
-            }
-            true
-        })
-        .collect()
+    pond::gone(pond, &seen)
 }
 
 #[cfg(test)]
