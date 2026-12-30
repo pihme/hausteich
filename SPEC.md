@@ -51,6 +51,7 @@ REST over HTTPS (TLS), JSON bodies, paths under `/v1`.
 - On approval, Hausteich creates the sources and returns them, each with its own token, in the registration answer. A Rinnsal sends a source's token as `Authorization: Bearer …` and can write only to that source. The Rinnsal stores its tokens locally.
 - If the owner denies the registration, the Rinnsal stops trying and exits. If the owner revokes a Rinnsal, all sources and items it registered are deleted and its tokens stop working; the Rinnsal may register again. The owner may also revoke a single source of a multi-source Rinnsal; that deletes only that source's items, chunks and token, while the Rinnsal keeps its other sources.
 - All HTTP traffic, including registration, intake, query, original fetches and the admin UI, uses TLS. Hausteich generates a self-signed certificate on first start. The admin browser accepts it once with a warning. Each Rinnsal is configured with the server URL and the certificate's SHA-256 fingerprint and pins it; no CA is installed on devices.
+- `GET /v1/tls-fingerprint` returns the SHA-256 fingerprint of the server certificate as JSON, `{"sha256": "…"}`, with the fingerprint in lowercase hex. The read needs no token. The admin UI shows the same fingerprint, in lowercase hex and in colon-separated hex, so the owner can configure the Rinnsale and the MCP adapter with it.
 
 ### 3.2 Deliver an item
 
@@ -124,6 +125,8 @@ Every Rinnsal is a long-running process. It compares each of its sources with th
 
 Sections 4.1 to 4.5 are built and detailed: the IMAP Rinnsal (4.1), the folder Rinnsal (4.2), the paperless-ngx Rinnsal (4.3), the Docling conversion process (4.4) and pictures (4.5). The Docling client, the page counter, the archive opener, the fetch long-poll, content hashing and the comparison with the pond list are one shared library. Each Rinnsal calls it and keeps only the walk of its own sources.
 
+Each Rinnsal keeps its approved sources and their tokens in its state file. A missing state file means no stored state. The state file is written by writing a temporary file beside it and renaming it into place, so an interrupted write leaves the previous file. On Unix the file is owner-only (`0600`), and a directory the write creates for it is owner-only (`0700`). A directory that already exists keeps its permissions.
+
 ### 4.1 IMAP
 
 - One source per mailbox. A single IMAP Rinnsal process may register several mailboxes as several sources. Reads only; it never changes, moves or deletes a message.
@@ -175,6 +178,9 @@ Sections 4.1 to 4.5 are built and detailed: the IMAP Rinnsal (4.1), the folder R
 - One item per archive document id, using the latest file version. The Rinnsal reads the documents the token can see and skips the trash. A document that leaves that list is deleted from the pond. A document restored from the trash is delivered again on the next sync.
 - The text is the archive's extracted `content`, as `text/plain`. Empty content is still delivered. The title is the document title. The author is the correspondent's name, and it is empty when the document has none. The date is `created`. The tags are the tag names. The container is the storage path's name, and it is empty when the document has none. The version is `modified`. The locator is `{archive base URL}/documents/{id}/`. The original is the uploaded file (`original=true`), loaded by the document id. `fields.document_type` is the document type's name. The archive's own custom fields stay in the archive.
 - `content_hash` is `original_checksum` from `GET /api/documents/{id}/metadata/` when that value is 64 hex characters. Otherwise the Rinnsal downloads the uploaded file and computes the SHA-256. It does not write a hash back into the archive. These documents are not sent to Docling (4.4).
+- A correspondent, tag, storage path or document type can be renamed or deleted without the document's `modified` changing. A later sync compares the stored author, tags, container and document type with the names the archive lists now and delivers the document again when they differ, even though `modified` did not change.
+- When `paperless.url` changes, the stored locators name the old URL. A later sync compares each stored locator with the locator for the configured URL and delivers the document again when they differ, so the stored locators name the configured URL.
+- A correspondent, tag, storage path or document type that the archive answers `404` for has no name: the author or the container is empty, that tag is left out, or `fields.document_type` is absent. The document is still delivered, and the sync does not fail.
 
 ### 4.4 Docling conversion process
 
@@ -277,6 +283,7 @@ The read is open on the home network. The answer lists every item whose `content
   - search traffic: number of searches and their latency, without storing query text;
   - failed authentication attempts.
 - The owner can revoke a Rinnsal. Revoking deletes all sources it registered, all their items and chunks, and invalidates their tokens. The Rinnsal may register again. The owner can also revoke one source of a multi-source Rinnsal; that deletes only that source's items, chunks and token.
+- The admin UI has no login, so every admin `POST` (approving or denying a registration, revoking a Rinnsal or a source) passes one cross-site check before it changes anything. The check does not apply to `/` or to `/v1`. A request with `Sec-Fetch-Site: cross-site` is rejected. A request that carries `Origin` is accepted only when every `Origin` is `https://` followed by the host the request was sent to, compared without regard to case and ignoring a trailing slash; an `Origin` that is not text is rejected. A request without `Origin` is accepted only when its form body carries the `csrf_token` field with the token the server mints once at startup and puts into every admin form as a hidden field. A rejected admin `POST` answers `403` and changes nothing.
 
 ## 8. Rules
 
