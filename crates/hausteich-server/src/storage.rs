@@ -375,17 +375,11 @@ pub struct StoredItem {
 pub enum PutItemOutcome {
     Created(StoredItem),
     Updated(StoredItem),
-    /// The version was unchanged and the PUT's names, custom fields and
-    /// locator were written.
-    Refreshed(Box<StoredItem>),
-    /// The version was unchanged and the PUT changed nothing.
+    /// The version was unchanged, so only the PUT's names, custom fields and
+    /// locator could have been written; `text`, `format`, `title`, `date`,
+    /// `privacy`, `role`, `parent` and a stored `content_hash` are as stored,
+    /// and the variant reads the same whether those five changed or not.
     Unchanged(StoredItem),
-}
-
-/// What a PUT of the stored version did to the item in its transaction.
-enum Refresh {
-    Refreshed(Box<StoredItem>),
-    Unchanged,
 }
 
 /// One entry in the paged item list: every stored attribute except `text` and
@@ -954,7 +948,6 @@ impl Storage {
 
         enum Attempt {
             Unchanged(Box<StoredItem>),
-            Refreshed(Box<StoredItem>),
             Created,
             Updated,
         }
@@ -998,12 +991,9 @@ impl Storage {
                     // item nor its chunks are ever absent.
                     let stored = load_item(&tx, source_id, external_id)?
                         .ok_or(StorageError::ItemNotFound)?;
-                    let refreshed = self.refresh_same_version(&tx, &stored, &input)?;
+                    self.refresh_same_version(&tx, &stored, &input)?;
                     tx.commit()?;
-                    return Ok(match refreshed {
-                        Refresh::Refreshed(item) => Attempt::Refreshed(item),
-                        Refresh::Unchanged => Attempt::Unchanged(Box::new(stored)),
-                    });
+                    return Ok(Attempt::Unchanged(Box::new(stored)));
                 }
             }
             validate_parent(&tx, source_id, external_id, &input)?;
@@ -1105,9 +1095,6 @@ impl Storage {
         if let Attempt::Unchanged(item) = attempt {
             return Ok(PutItemOutcome::Unchanged(*item));
         }
-        if let Attempt::Refreshed(item) = attempt {
-            return Ok(PutItemOutcome::Refreshed(item));
-        }
         let is_new = matches!(attempt, Attempt::Created);
         let item = stored_item(source_id, external_id, input);
         Ok(if is_new {
@@ -1136,7 +1123,7 @@ impl Storage {
         tx: &rusqlite::Transaction<'_>,
         stored: &StoredItem,
         input: &ItemInput,
-    ) -> Result<Refresh, StorageError> {
+    ) -> Result<(), StorageError> {
         let tags_json = serde_json::to_string(&input.tags)
             .map_err(|err| StorageError::Validation(err.to_string()))?;
         let fields_json = serde_json::to_string(&input.fields)
@@ -1151,7 +1138,7 @@ impl Storage {
             && stored.locator == input.locator
             && stored_fields_json == fields_json;
         if names_unchanged {
-            return Ok(Refresh::Unchanged);
+            return Ok(());
         }
         tx.execute(
             "UPDATE items SET
@@ -1173,9 +1160,7 @@ impl Storage {
             "UPDATE sources SET last_item_change = ?2 WHERE id = ?1",
             params![stored.source_id, unix_now_ms()],
         )?;
-        let refreshed = load_item(tx, &stored.source_id, &stored.external_id)?
-            .ok_or(StorageError::ItemNotFound)?;
-        Ok(Refresh::Refreshed(Box::new(refreshed)))
+        Ok(())
     }
 
     /// Applies a partial update to one stored item. Absent attributes keep

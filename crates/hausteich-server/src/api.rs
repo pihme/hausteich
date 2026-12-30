@@ -166,7 +166,6 @@ pub(super) async fn put_item(
             let (status, item) = match outcome {
                 PutItemOutcome::Created(item) => (StatusCode::CREATED, item),
                 PutItemOutcome::Updated(item) => (StatusCode::OK, item),
-                PutItemOutcome::Refreshed(item) => (StatusCode::OK, *item),
                 PutItemOutcome::Unchanged(item) => (StatusCode::OK, item),
             };
             (status, Json(item_json(&item, true))).into_response()
