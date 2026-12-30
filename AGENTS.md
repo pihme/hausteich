@@ -72,6 +72,8 @@ Team roles, labels, handover, merging and release mode: `docs/agents/team.md`. S
 
 ## Agent skills
 
+A session's driving agent writes its subagent briefs and report standards per call, from the notes in `knowledge/convention/`: `subagent-briefs-and-reports.md`, `iterate-with-one-package.md` and `format-at-the-merge.md`.
+
 - Issue tracker: GitHub issues in `pihme/hausteich` via `gh`, see `docs/agents/issue-tracker.md`.
 - Triage labels: `docs/agents/triage-labels.md` (owners and colors in `team.md`).
-- Domain docs: decisions in `SPEC.md`, `STACK.md` and `RAGITE.md`, plus `GLOSSARY.md`, see `docs/agents/domain.md`.
+- Domain docs: decisions in `SPEC.md`, `STACK.md` and `RAGITE.md`, plus `GLOSSARY.md`, see `docs/agents/domain.md`. A ticket that cites a REQ or a TC starts at `SPEC-INDEX.md`: it maps each section to its requirement range, so a brief names the section, not the whole file.

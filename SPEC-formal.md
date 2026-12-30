@@ -4,6 +4,8 @@ Formal version of [SPEC.md](SPEC.md) with numbered requirements. Unresolved ques
 
 Requirement IDs are stable. A removed requirement keeps its number and is not reused.
 
+Where to read: [SPEC-INDEX.md](SPEC-INDEX.md) maps each section to its requirement range. To read one requirement without the file whole: `sed -n '/^\*\*REQ-45\*\*/,/^\*\*/p' SPEC-formal.md`; for its test case: `sed -n '/^## REQ-45$/,/^## REQ-46$/p' TESTSPEC.md`.
+
 ## 1. Goal of the first cut
 
 The owner finds an old mail or document by describing it, faster than in his mail program or file manager.
