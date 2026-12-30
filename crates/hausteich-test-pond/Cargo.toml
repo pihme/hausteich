@@ -1,0 +1,12 @@
+[package]
+name = "hausteich-test-pond"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hausteich-client = { path = "../hausteich-client" }
+hausteich-server = { path = "../hausteich-server" }
+tempfile = "3"
+tokio.workspace = true
