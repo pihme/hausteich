@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use hausteich_client::content_hash::ContentHash;
 use hausteich_client::{
     ClientError, ClientResponse, ItemPayload, ItemSummary, PinnedClient, ProposedSource,
     RegistrationState,
@@ -581,12 +582,20 @@ fn stored_item_is_current(item: &ItemSummary, listed: &ArchiveDocument, archive_
     if item.version != listed.modified {
         return false;
     }
-    let checksum_matches = match listed.original_checksum.as_deref() {
-        Some(checksum) if document::is_sha256_hex(checksum) => {
-            let checksum = checksum.to_ascii_lowercase();
-            item.content_hash.as_deref() == Some(checksum.as_str())
+    let checksum_matches = match listed
+        .original_checksum
+        .as_deref()
+        .and_then(ContentHash::recognize)
+    {
+        Some(checksum) => {
+            item.content_hash
+                .as_deref()
+                .and_then(ContentHash::recognize)
+                == Some(checksum)
         }
-        _ => true,
+        // A checksum the recognizer does not accept is not decided here. The
+        // file, and the SHA-256 of its bytes, is read only when delivering.
+        None => true,
     };
     checksum_matches
         && stored_names_match(item, listed)

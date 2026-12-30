@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use hausteich_client::content_hash::ContentHash;
 use rusqlite::{
     params, Connection, Error as SqliteError, ErrorCode, OptionalExtension, TransactionBehavior,
 };
@@ -1246,10 +1247,12 @@ impl Storage {
         })
     }
 
-    /// Lists the items that carry the same `content_hash` as one item, across
-    /// every source, the queried item among them. An item without a hash has
-    /// no copies, so it answers with itself alone. The list is computed for the
-    /// request from the stored items; nothing is written (REQ-122).
+    /// Lists the items that carry the same content hash as one item, across
+    /// every source, the queried item among them. [`ContentHash`] accepts 64
+    /// hex characters and compares them in lowercase. A missing hash, or any
+    /// other stored value, is not a copies key, so the read answers with the
+    /// item alone. The list is computed for the request; nothing is written,
+    /// and the stored value is not rewritten (REQ-122).
     pub fn item_copies(
         &self,
         source_id: &str,
@@ -1258,39 +1261,51 @@ impl Storage {
         self.with_read(|conn| {
             let item =
                 load_item(conn, source_id, external_id)?.ok_or(StorageError::ItemNotFound)?;
-            match item.content_hash.as_deref() {
-                Some(hash) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT s.id, s.kind, i.external_id, i.title, i.locator, i.parent
-                         FROM items i
-                         JOIN sources s ON s.id = i.source_id
-                         WHERE i.content_hash = ?1
-                         ORDER BY s.id COLLATE BINARY, i.external_id COLLATE BINARY",
-                    )?;
-                    let rows = stmt
-                        .query_map(params![hash], |row| {
-                            Ok(ItemCopy {
-                                source: row.get(0)?,
-                                kind: row.get(1)?,
-                                id: row.get(2)?,
-                                title: row.get(3)?,
-                                locator: row.get(4)?,
-                                parent: row.get(5)?,
-                            })
-                        })?
-                        .collect::<Result<Vec<_>, _>>()?;
-                    Ok(rows)
-                }
-                // No stored hash is not "same hash null": only the item itself.
-                None => Ok(vec![ItemCopy {
+            let Some(key) = item
+                .content_hash
+                .as_deref()
+                .and_then(ContentHash::recognize)
+            else {
+                // A missing hash, or a value that is not 64 hex characters,
+                // is not a copies key.
+                return Ok(vec![ItemCopy {
                     source: item.source_id,
                     kind: source_kind(conn, source_id)?,
                     id: item.external_id,
                     title: item.title,
                     locator: item.locator,
                     parent: item.parent,
-                }]),
+                }]);
+            };
+            // Letter case and the hex check are the recognizer's decision, so
+            // this cannot be the indexed equality on the stored text.
+            let mut stmt = conn.prepare(
+                "SELECT s.id, s.kind, i.external_id, i.title, i.locator, i.parent, i.content_hash
+                 FROM items i
+                 JOIN sources s ON s.id = i.source_id
+                 ORDER BY s.id COLLATE BINARY, i.external_id COLLATE BINARY",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    ItemCopy {
+                        source: row.get(0)?,
+                        kind: row.get(1)?,
+                        id: row.get(2)?,
+                        title: row.get(3)?,
+                        locator: row.get(4)?,
+                        parent: row.get(5)?,
+                    },
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            })?;
+            let mut copies = Vec::new();
+            for row in rows {
+                let (copy, hash) = row?;
+                if hash.as_deref().and_then(ContentHash::recognize).as_ref() == Some(&key) {
+                    copies.push(copy);
+                }
             }
+            Ok(copies)
         })
     }
 

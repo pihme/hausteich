@@ -4,6 +4,8 @@
 //! server's self-signed certificate. This crate implements that pinning directly:
 //! the certificate must match the configured fingerprint, no CA trust store is used.
 
+pub mod content_hash;
+
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;

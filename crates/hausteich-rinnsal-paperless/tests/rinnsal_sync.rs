@@ -687,6 +687,70 @@ async fn tc_49_a_changed_archive_url_replaces_every_stored_locator() {
     );
 }
 
+// TC-120: an archive checksum and the stored hash are the same content hash
+// when they are the same 64 hex characters, ignoring letter case. The upload
+// is not read again just to settle the case.
+#[tokio::test]
+async fn tc_120_letter_case_does_not_make_a_stored_checksum_stale() {
+    let ts = TestHausteich::start().await;
+    let mut document = MockDocument::new(1, "Offer", b"%PDF-1.4 offer".to_vec());
+    let checksum = "AB".repeat(32);
+    document.original_checksum = Some(checksum.clone());
+    let paperless = MockPaperless::start(vec![document]).await;
+    let config = config(&ts, &paperless);
+    let state = registered(&ts, &config).await;
+    let rinnsal = Rinnsal::new(config).expect("rinnsal");
+    let source = &state.sources[0];
+
+    let report = rinnsal.sync_once(&state).await.expect("first sync");
+    assert_eq!(report.delivered, 1);
+    let stored = stored_item(&ts, &source.id, "1").await;
+    assert_eq!(
+        stored["content_hash"],
+        json!("ab".repeat(32)),
+        "delivery stores the checksum in lowercase"
+    );
+
+    let patched = ts
+        .client
+        .patch_item(
+            &source.id,
+            "1",
+            &source.token,
+            &json!({ "content_hash": checksum }),
+        )
+        .await
+        .expect("patch");
+    assert_eq!(patched.status, 200, "body: {}", patched.text());
+    let stored = stored_item(&ts, &source.id, "1").await;
+    assert_eq!(
+        stored["content_hash"],
+        json!(checksum),
+        "the stored letter case stays as given"
+    );
+
+    let before = paperless.requests().len();
+    let report = rinnsal.sync_once(&state).await.expect("second sync");
+    assert_eq!(
+        report,
+        SyncReport {
+            documents: 1,
+            delivered: 0,
+            deleted: 0,
+            unchanged: 1,
+        },
+        "the same 64 hex characters are still current"
+    );
+    let later = paperless.requests();
+    assert!(
+        later[before..]
+            .iter()
+            .all(|request| !request.path().contains("download")),
+        "a case difference does not read the upload: {:?}",
+        &later[before..]
+    );
+}
+
 // TC-47: a listing refused with 401 or 403 is the source's own token refusal,
 // naming the source, not a bare client error. The listing is the first call the
 // sync makes, with the source's token, and nobody but this Rinnsal knows which

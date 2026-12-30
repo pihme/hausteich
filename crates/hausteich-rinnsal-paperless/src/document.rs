@@ -6,6 +6,7 @@
 //! document's `modified` time, so a document whose file was replaced arrives
 //! again while an unchanged one is recognised without reading its text.
 
+use hausteich_client::content_hash::ContentHash;
 use hausteich_client::ItemPayload;
 use hausteich_rinnsal::hash::sha256_hex;
 use serde_json::{json, Map};
@@ -73,16 +74,12 @@ pub fn item(
 /// SHA-256 of the uploaded file. Either value is stored as lowercase hex. The
 /// hash is not written back into the archive (REQ-49).
 pub fn content_hash(document: &ArchiveDocument, file: &ArchiveFile) -> String {
-    match document.original_checksum.as_deref() {
-        Some(checksum) if is_sha256_hex(checksum) => checksum.to_ascii_lowercase(),
-        _ => sha256_hex(&file.bytes),
-    }
-}
-
-/// Whether `value` is 64 hex characters, the form the archive's
-/// `original_checksum` must have to be used as the hash.
-pub(crate) fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    document
+        .original_checksum
+        .as_deref()
+        .and_then(ContentHash::recognize)
+        .map(|hash| hash.as_str().to_string())
+        .unwrap_or_else(|| sha256_hex(&file.bytes))
 }
 
 #[cfg(test)]
