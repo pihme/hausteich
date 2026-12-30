@@ -36,6 +36,7 @@ The workspace under `crates/` has:
 - `crates/hausteich-rinnsal-paperless` — the long-running paperless-ngx Rinnsal binary. It proposes one archive as one `document` source, polls for approval, stores the source token locally, reads the archive's documents through its HTTP API with a token (read-only, nothing written back), delivers one item per document with its extracted text, metadata and content hash, and holds the fetch long-poll while running to hand out each document's uploaded file.
 - `crates/hausteich-mcp` — the separate stdio MCP adapter binary offering `search`, `get_item` and `get_original` over the query interface.
 - `crates/hausteich-acceptance` — the offline first-cut acceptance suite that assembles the server, admin UI, IMAP Rinnsal, MCP adapter and a synthetic mock IMAP mailbox.
+- `crates/hausteich-test-pond` — a test-only crate that starts the pond, approves a registration and reads the dashboard online and last-item-change markers over HTTPS. Other crates depend on it only from tests. The acceptance library does not depend on the server.
 
 
 ## Getting started
@@ -201,7 +202,7 @@ On first start the process calls `POST /v1/registrations` with one source of kin
 Every sync reads the archive read-only, with `Authorization: Token` and `GET` only, so nothing is written back:
 
 - `GET /api/documents/?page=…&page_size=100&truncate_content=true` lists the documents the token can see; the trash is not listed. One item per document id: the item id is the document id, and the version is the document's `modified` time, so a replaced file replaces its item and an unchanged one is recognised without reading its text.
-- `GET /api/documents/{id}/` reads a document that needs delivering. Its `content` is the item's text as `text/plain`, including when it is empty; `title` is the title, the correspondent's name is `author` (empty when there is none), `created` is the date, the tag names are the tags, a storage path's name is the container (empty when there is none) and the document type's name is `fields.document_type`. The archive's own custom fields stay in the archive.
+- `GET /api/documents/{id}/` reads a document that needs delivering. Its `content` is the item's text as `text/plain`, including when it is empty; `title` is the title, the correspondent's name is `author` (empty when there is none), `created` is the date, the tag names are the tags, a storage path's name is the container (empty when there is none) and the document type's name is `fields.document_type`. A reference the archive answers `404` for has no name: the author or container is empty, that tag is left out, or `fields.document_type` is absent. That does not fail the sync, and the document is still delivered. The archive's own custom fields stay in the archive.
 - `GET /api/documents/{id}/download/?original=true` reads the uploaded file, not the archive's generated PDF. It gives `content_hash`: the archive's `original_checksum` when that value is 64 hex characters, otherwise the SHA-256 of the upload.
 - The item's `locator` is `{paperless.url}/documents/{id}/`.
 
