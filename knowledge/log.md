@@ -1,4 +1,5 @@
 ## 2026-12-30
+* **Update** [2026-12-30T07:59:47Z]: Updated concept `history/2026-12-30-implementation-second-opinion.md`. — Restate the user corrections as observations, steering, and changes.
 * **Relate** [2026-12-30T01:33:13Z]: Linked `retros/2026-12-29-folder-and-paperless-implementation.md` to `history/2026-12-30-implementation-second-opinion.md` (Later reading of the same run. It keeps the checksum defect and drops the other two.). — Link the implementation retro to the second reading.
 * **Relate** [2026-12-30T01:33:10Z]: Linked `history/2026-12-30-implementation-second-opinion.md` to `retros/2026-12-29-folder-and-paperless-implementation.md` (The retro that says three defects survived the gates. This reading keeps one of them.). — Link the second reading to the implementation retro.
 * **Relate** [2026-12-30T01:33:08Z]: Linked `history/2026-12-29-folder-and-paperless-implementation.md` to `history/2026-12-30-implementation-second-opinion.md` (A later reading of the same run's transcripts.). — Link the implementation session record to the second reading.

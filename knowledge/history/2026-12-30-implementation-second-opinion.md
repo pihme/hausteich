@@ -3,7 +3,7 @@ type: Session
 title: Second reading of the folder and paperless implementation
 description: "A later reading of the steering transcript and its 29 sub-agents, checking the three defects and the process claims in the implementation session record."
 tags: [history, session, implementation, review]
-generated: { by: agent/mcp, at: "2026-12-30T01:33:10Z" }
+generated: { by: agent/mcp, at: "2026-12-30T07:59:47Z" }
 status: stable
 ---
 
@@ -52,17 +52,34 @@ This reading does not change the spec.
 
 ## User corrections
 
-Quoted from the steering transcript, shortened.
+The user redirected the run. This section records what was observed, what was steered, and what was changed. It does not quote the transcript.
 
-- After three hours and less than half the tickets: look at the sub-agent sessions for something systematic. The sub-agents ran a lot of tests, changed a comment, and ran the full suite again.
-- "what a chaos!!!" and, after the steering summary said it was not claiming chaos, "and you call it not chaos???"
-- "Why a short review??? ... I want a thorough review." Findings get fixed, and QA may have new ones. Getting the pull request to QA is only part of the job.
-- The line-cut sub-agent used commands that did nothing, said it would use relative paths, and then did the same thing again.
-- "the subagent for line cutting said it stopped because the 90 minute budget was spent??? It didn't run for 90 minutes!!!" Then: do not give an arbitrary time deadline; watch the sub-agents and check whether they go off the rails.
-- The first written summary was not thorough enough. Include the sub-agent sessions, what went wrong, and what was still going wrong. The branch left behind after the user said to delete the started pull request and reset the started work is on the steering agent.
-- "so why are you idle?" and, after the retro decisions, "who is pushing the development forward? And who implements the decisions from the retro???"
-- The local gate script formatted twice, then ran clippy, then ran the tests. The correction, given twice: run the tests first, then clippy, and format only after both pass.
-- "nothing in the retro is about your recent sloppiness." The gate script had to be corrected twice, and the temporary notes had to be put into the knowledge base after a reminder.
+Observed:
+
+- After about three hours, fewer than half the tickets were done. Sub-agents ran large test suites, changed a comment, and ran the full suite again.
+- The steering summary treated the run as orderly. The user did not. The grounds were the repeated suites, the idle stretches, and the destructive command.
+- The line-cut sub-agent issued commands that did nothing, said it would switch to relative paths, and then issued the same commands again.
+- That sub-agent reported a 90-minute budget as spent. About nine minutes had passed.
+- The first written summary left out the sub-agent sessions and what was still going wrong.
+- The steering session sat idle with work unfinished, including after the retro decisions were written down.
+- The local gate script formatted twice, then ran clippy, then ran the tests. A filed retro did not record that this script had just been corrected, or that temporary notes were still outside the knowledge base.
+
+Steered:
+
+- Read the sub-agent sessions for a systematic cause, instead of waiting on another full suite.
+- A review has to be thorough. Findings are fixed before the pull request is treated as finished, and QA may find more. Handing the pull request to QA is one part of the job.
+- Do not put a time limit in a brief. Watch the sub-agents and check whether they leave the task.
+- The written record has to include the sub-agent sessions, what went wrong, and what was still going wrong.
+- The branch left on the remote, after the instruction to delete the started pull request and reset the started work, is the steering agent's to remove.
+- The steering agent keeps the work moving, and carries out the retro decisions. Those decisions are not a new skill for each repository, and the test loop belongs in the agent prompt.
+
+Changed:
+
+- Format once, before a push and after a merge.
+- Build the requirement index.
+- The steering agent writes each dispatch brief and the shape of the report it expects back.
+- Run the tests, then clippy, and format only after both pass.
+- Put temporary notes into the knowledge base when asked.
 
 ## Process observations
 
