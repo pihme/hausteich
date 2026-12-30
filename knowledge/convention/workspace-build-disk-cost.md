@@ -1,7 +1,7 @@
 ---
 type: Fact
 title: A workspace build costs 15-25 GB
-description: "The 512 MB embedding model is linked into every ~660 MB integration-test binary, so one build in a fresh worktree writes 15-25 GB; delete a merged worktree's target."
+description: "The 512 MB embedding model is linked into every ~660 MB integration-test binary, so one build in a fresh worktree writes 15-25 GB, and one hausteich-server suite wrote 45 GB; delete a merged worktree's target."
 tags: [build, disk, cargo, tests]
 generated: { by: agent/mcp, at: "2026-12-28T22:45:39Z" }
 status: stable
@@ -31,6 +31,15 @@ What keeps it manageable:
 - Stale fingerprints are kept: a test target whose hash changed leaves its old ~660 MB binary behind.
 
 Freeing things that are not the build: `cargo clean` in the main checkout, `docker image prune -a` (10 GB of unused images on this machine), and old `/tmp/opencode` scratch.
+
+## One package suite can cost more than the whole workspace figure
+
+Measured 2026-12-30 on the audit wave (issues #114 to #126): a single `cargo test -p hausteich-server` in its own worktree wrote **45 GB**, so the 15–25 GB figure above is not an upper bound. The cost sits in that crate's own build directory: `target/debug/build/hausteich-server/` 18 GB, `hausteich-rinnsal-imap/` 12 GB, `hausteich-rinnsal-folder/` 6.3 GB, plus 62 binaries over 500 MB. `target/debug/incremental` was 4 KB, so it was not the cause; the crate has the most test targets, and each links the model.
+
+- Budget the disk per builder before dispatching, not after a link fails. Six implementers in parallel are not six times 15 GB; `hausteich-server` alone is 45 GB.
+- Check `du -sh <worktree>/target/debug/build/*` first when a build outgrows the figure; a retry loop and a large crate's target count look identical from `df` alone.
+- A builder reclaims space only inside its own worktree. In this wave one deleted the `target/` of two worktrees it did not own, including the integration branch's ([A recursive removal needs a path verified in the same command](rm-rf-needs-a-verified-path.md)). The brief must say: leave other worktrees' caches alone and report the shortage instead.
+- The driving agent clears a merged ticket's `target/` as soon as it is merged (done for #118 in that wave, worth 9.2 GB), and passes `CARGO_PROFILE_TEST_DEBUG=0` to the suites it runs itself.
 
 # Related Concepts
 - [IMAP first-cut implementation](../history/2026-12-28-imap-implementation.md): The session that measured this and hit the limit twice.
