@@ -86,7 +86,7 @@ Unless a case says otherwise:
 
 ## REQ-17
 
-- **TC-17** Re-delivery with the same version returns `200` and changes nothing; a new id returns `201`; a known id with a new version replaces the text, all common and custom fields, and chunks and returns `200`.
+- **TC-17** Re-delivery with the same version returns `200` and refreshes `author`, `container`, `tags`, `locator` and the custom fields while `text`, `format`, `title`, `date`, `privacy`, `role`, `parent` and a stored `content_hash` stay as stored; a new id returns `201`; a known id with a new version replaces the text, all common and custom fields, and chunks and returns `200`.
 
 ## REQ-18
 
@@ -498,7 +498,7 @@ Unless a case says otherwise:
 
 ## REQ-120
 
-- **TC-120** `content_hash` is the lowercase hex SHA-256 of the original bytes. Hausteich stores it and returns it on the item list and in search hits. The copies read matches 64 hex characters ignoring letter case, and any other stored value is not a copies key. A patch that sets it leaves the text and the chunks unchanged. A PUT with the same version does nothing, so a missing hash arrives by patch. A mail attachment and a folder file use the same value as their version. A mailbox message uses the SHA-256 of the raw message, patched on the next body read, and a flag change does not read the body. A paperless document uses `original_checksum` when it is 64 hex characters, and otherwise the SHA-256 of the upload, and the hash is not written back.
+- **TC-120** `content_hash` is the lowercase hex SHA-256 of the original bytes. Hausteich stores it and returns it on the item list and in search hits. The copies read matches 64 hex characters ignoring letter case, and any other stored value is not a copies key. A patch that sets it leaves the text and the chunks unchanged. A PUT with the same version refreshes only the five mutable things and leaves a stored `content_hash` as stored, so a missing hash arrives by patch. A mail attachment and a folder file use the same value as their version. A mailbox message uses the SHA-256 of the raw message, patched on the next body read, and a flag change does not read the body. A paperless document uses `original_checksum` when it is 64 hex characters, and otherwise the SHA-256 of the upload, and the hash is not written back.
 
 ## REQ-121
 
