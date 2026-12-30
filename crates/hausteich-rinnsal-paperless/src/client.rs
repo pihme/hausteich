@@ -18,6 +18,7 @@
 //! little text. The extracted text of a document that needs delivering is read
 //! in full by [`Archive::document`].
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -121,8 +122,9 @@ impl ArchiveDocument {
         })
     }
 
-    /// The name a reference carries: the archive sends an object with a `name`,
-    /// an id, or nothing.
+    /// The name a reference carries. The live archive sends an integer id, which
+    /// [`HttpArchive`] resolves to an object before this is called. An object
+    /// that already has a `name` is used as it stands.
     pub fn reference_name(reference: &Value) -> Option<String> {
         reference
             .get("name")
@@ -277,10 +279,8 @@ impl HttpArchive {
         let mut documents = Vec::new();
         let mut page = 1u32;
         loop {
-            let path = format!(
-                "{}/api/documents/?page={page}&page_size={PAGE_SIZE}&truncate_content=true",
-                self.endpoint.base
-            );
+            let path =
+                format!("/api/documents/?page={page}&page_size={PAGE_SIZE}&truncate_content=true");
             let answer = self.get(&path).await?;
             let value: Value = match answer.status {
                 200 => serde_json::from_slice(&answer.body)?,
@@ -307,9 +307,12 @@ impl HttpArchive {
                 _ => return Err(ArchiveError::Missing("a document list")),
             };
             let count = entries.len();
+            let mut page_documents = Vec::with_capacity(count);
             for entry in &entries {
-                documents.push(ArchiveDocument::from_json(entry)?);
+                page_documents.push(ArchiveDocument::from_json(entry)?);
             }
+            self.resolve_names(&mut page_documents).await?;
+            documents.extend(page_documents);
             let next = value
                 .get("next")
                 .map(|next| !next.is_null())
@@ -346,6 +349,81 @@ impl HttpArchive {
             }
         }
     }
+
+    /// Replaces integer ids with the archive object that carries the name.
+    /// An object that already has a `name` is left as it stands. The live
+    /// archive sends ids (REQ-49); a stand-in may send either shape.
+    async fn resolve_names(&self, documents: &mut [ArchiveDocument]) -> Result<(), ArchiveError> {
+        let mut names = HashMap::<(&str, u64), Value>::new();
+        for document in documents.iter_mut() {
+            Self::resolve_slot(
+                self,
+                &mut names,
+                "correspondents",
+                &mut document.correspondent,
+            )
+            .await?;
+            Self::resolve_slot(
+                self,
+                &mut names,
+                "document_types",
+                &mut document.document_type,
+            )
+            .await?;
+            Self::resolve_slot(
+                self,
+                &mut names,
+                "storage_paths",
+                &mut document.storage_path,
+            )
+            .await?;
+            let mut tags = Vec::with_capacity(document.tags.len());
+            for tag in document.tags.drain(..) {
+                tags.push(self.resolve_value(&mut names, "tags", tag).await?);
+            }
+            document.tags = tags;
+        }
+        Ok(())
+    }
+
+    async fn resolve_slot(
+        &self,
+        names: &mut HashMap<(&str, u64), Value>,
+        collection: &'static str,
+        slot: &mut Option<Value>,
+    ) -> Result<(), ArchiveError> {
+        if let Some(value) = slot.take() {
+            *slot = Some(self.resolve_value(names, collection, value).await?);
+        }
+        Ok(())
+    }
+
+    async fn resolve_value(
+        &self,
+        names: &mut HashMap<(&str, u64), Value>,
+        collection: &'static str,
+        value: Value,
+    ) -> Result<Value, ArchiveError> {
+        if value.get("name").and_then(Value::as_str).is_some() {
+            return Ok(value);
+        }
+        let Some(id) = value.as_u64() else {
+            return Ok(value);
+        };
+        if let Some(cached) = names.get(&(collection, id)) {
+            return Ok(cached.clone());
+        }
+        let answer = self.get(&format!("/api/{collection}/{id}/")).await?;
+        if answer.status != 200 {
+            return Err(ArchiveError::Status {
+                status: answer.status,
+                body: String::from_utf8_lossy(&answer.body).into_owned(),
+            });
+        }
+        let resolved: Value = serde_json::from_slice(&answer.body)?;
+        names.insert((collection, id), resolved.clone());
+        Ok(resolved)
+    }
 }
 
 impl Archive for HttpArchive {
@@ -355,13 +433,15 @@ impl Archive for HttpArchive {
 
     fn document(&self, id: u64) -> ArchiveFuture<'_, Option<ArchiveDocument>> {
         Box::pin(async move {
-            let answer = self
-                .get(&format!("{}/api/documents/{id}/", self.endpoint.base))
-                .await?;
+            let answer = self.get(&format!("/api/documents/{id}/")).await?;
             match answer.status {
-                200 => Ok(Some(ArchiveDocument::from_json(&serde_json::from_slice(
-                    &answer.body,
-                )?)?)),
+                200 => {
+                    let mut document =
+                        ArchiveDocument::from_json(&serde_json::from_slice(&answer.body)?)?;
+                    self.resolve_names(std::slice::from_mut(&mut document))
+                        .await?;
+                    Ok(Some(document))
+                }
                 404 => Ok(None),
                 status => Err(ArchiveError::Status {
                     status,
@@ -374,10 +454,7 @@ impl Archive for HttpArchive {
     fn original(&self, id: u64) -> ArchiveFuture<'_, Option<ArchiveFile>> {
         Box::pin(async move {
             let answer = self
-                .get(&format!(
-                    "{}/api/documents/{id}/download/?original=true",
-                    self.endpoint.base
-                ))
+                .get(&format!("/api/documents/{id}/download/?original=true"))
                 .await?;
             match answer.status {
                 200 => Ok(Some(ArchiveFile {
@@ -410,6 +487,8 @@ where
     let connection = tokio::spawn(async move {
         let _ = connection.await;
     });
+    // `exchange.path` is the API path (`/api/...`). The configured prefix, such
+    // as a reverse-proxy subpath, is added once here.
     let uri = format!("{}{}", archive.endpoint.base, exchange.path);
     let request = Request::builder()
         .method(exchange.method)

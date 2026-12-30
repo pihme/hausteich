@@ -200,6 +200,47 @@ async fn tc_49_a_refused_token_fails_the_archive_read() {
     );
 }
 
+#[tokio::test]
+async fn tc_49_a_subpath_is_prefixed_once() {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a one-shot archive");
+    let addr = listener.local_addr().expect("one-shot archive addr");
+    let seen = Arc::new(Mutex::new(String::new()));
+    let recorded = Arc::clone(&seen);
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut buf = vec![0u8; 2048];
+        let read = socket.read(&mut buf).await.expect("read the request");
+        let text = String::from_utf8_lossy(&buf[..read]);
+        *recorded.lock().expect("request line") = text.lines().next().unwrap_or("").to_string();
+        let body = br#"{"count":0,"next":null,"previous":null,"results":[]}"#;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        socket.write_all(head.as_bytes()).await.expect("write");
+        socket.write_all(body).await.expect("write body");
+    });
+
+    let archive = HttpArchive::new(&format!("http://{addr}/subpath"), TOKEN).expect("archive");
+    archive.documents().await.expect("an empty listing");
+    let line = seen.lock().expect("request line").clone();
+    assert!(
+        line.starts_with("GET /subpath/api/documents/"),
+        "the subpath is the prefix of the API path: {line}"
+    );
+    assert!(
+        !line.contains("/subpath/subpath"),
+        "the subpath is added once: {line}"
+    );
+}
+
 #[test]
 fn tc_49_the_locator_is_the_document_address() {
     assert_eq!(

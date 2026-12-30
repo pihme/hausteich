@@ -67,10 +67,11 @@ impl MockDocument {
         }
     }
 
-    /// The archive's JSON for this document. The listing asks for it truncated,
-    /// as the Rinnsal asks the archive for `truncate_content=true`.
+    /// The archive's JSON for this document. References are integer ids, which
+    /// is what a paperless-ngx document list returns. The names are served from
+    /// `/api/correspondents/`, `/api/document_types/`, `/api/storage_paths/` and
+    /// `/api/tags/`.
     fn json(&self, truncate_content: bool) -> Value {
-        let reference = |(id, name): &(u64, String)| json!({"id": id, "name": name});
         let content = if truncate_content {
             String::new()
         } else {
@@ -83,10 +84,10 @@ impl MockDocument {
             "created": self.created,
             "modified": self.modified,
             "original_checksum": self.original_checksum,
-            "correspondent": self.correspondent.as_ref().map(reference),
-            "document_type": self.document_type.as_ref().map(reference),
-            "storage_path": self.storage_path.as_ref().map(reference),
-            "tags": self.tags.iter().map(reference).collect::<Vec<Value>>(),
+            "correspondent": self.correspondent.as_ref().map(|(id, _)| *id),
+            "document_type": self.document_type.as_ref().map(|(id, _)| *id),
+            "storage_path": self.storage_path.as_ref().map(|(id, _)| *id),
+            "tags": self.tags.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
             "custom_fields": self.custom_fields,
         })
     }
@@ -343,6 +344,10 @@ async fn serve(stream: TcpStream, state: Arc<MockState>) -> std::io::Result<()> 
         .cloned()
         .collect();
 
+    if let Some(body) = named_reference(&state, &path) {
+        return answer_json(&mut write_half, 200, &body).await;
+    }
+
     if path == "/api/documents/" {
         let truncate = query.split('&').any(|pair| pair == "truncate_content=true");
         // The archive keeps the first characters of the content and marks the
@@ -422,6 +427,43 @@ async fn serve(stream: TcpStream, state: Arc<MockState>) -> std::io::Result<()> 
         .expect("unexpected lock")
         .push(request);
     answer_json(&mut write_half, 404, &json!({"detail": "Not found."})).await
+}
+
+/// `GET /api/<collection>/<id>/` for a correspondent, document type, storage
+/// path or tag. The name is the one stored on a document in this archive.
+fn named_reference(state: &MockState, path: &str) -> Option<Value> {
+    let rest = path.strip_prefix("/api/")?;
+    let mut parts = rest.trim_end_matches('/').split('/');
+    let collection = parts.next()?;
+    let id: u64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let documents = state.documents.lock().expect("documents lock");
+    let name = documents.values().find_map(|document| match collection {
+        "correspondents" => document
+            .correspondent
+            .as_ref()
+            .filter(|(stored, _)| *stored == id)
+            .map(|(_, name)| name.clone()),
+        "document_types" => document
+            .document_type
+            .as_ref()
+            .filter(|(stored, _)| *stored == id)
+            .map(|(_, name)| name.clone()),
+        "storage_paths" => document
+            .storage_path
+            .as_ref()
+            .filter(|(stored, _)| *stored == id)
+            .map(|(_, name)| name.clone()),
+        "tags" => document
+            .tags
+            .iter()
+            .find(|(stored, _)| *stored == id)
+            .map(|(_, name)| name.clone()),
+        _ => None,
+    })?;
+    Some(json!({"id": id, "name": name}))
 }
 
 async fn answer_json(
