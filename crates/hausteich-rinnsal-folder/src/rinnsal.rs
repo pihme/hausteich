@@ -949,10 +949,6 @@ enum Seen {
     Excluded,
 }
 
-/// What a walked file without bytes is: a file the read failed on, which REQ-45
-/// retries, or one the bytes keep out. A file that opens but yields no bytes is
-/// empty. The read is bounded one byte past the cap and never above it, so the
-/// probe only ever holds a byte.
 /// One classified pond answer, as this Rinnsal reports it.
 fn pond_result(
     stored: &StoredSource,
@@ -1065,6 +1061,10 @@ fn transport(
     }
 }
 
+/// What a walked file without bytes is: a file the read failed on, which REQ-45
+/// retries, or one the bytes keep out. A file that opens but yields no bytes is
+/// empty. The read is bounded one byte past the cap and never above it, so the
+/// probe only ever holds a byte.
 fn seen_without_bytes(file: &WalkedFile) -> Seen {
     let mut probe = [0u8; 1];
     match std::fs::File::open(&file.path) {
