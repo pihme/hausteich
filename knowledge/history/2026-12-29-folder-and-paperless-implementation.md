@@ -3,7 +3,7 @@ type: Session
 title: "Folder and paperless Rinnsale for tickets #91 to #97: the implementation, the review, and every subagent that went wrong"
 description: "Developer session on PR 99: the ticket graph and what landed, three #91 rounds, a deleted /tmp/opencode, a two-axis review that found three spec defects and about 1.7k removable lines, per-subagent statistics, and the process misses with who caused each."
 tags: [history, session, folders, paperless, implementation, review, incident, subagents]
-generated: { by: agent/mcp, at: "2026-12-30T00:20:00Z" }
+generated: { by: agent/mcp, at: "2026-12-30T01:33:08Z" }
 status: draft
 ---
 
@@ -102,3 +102,4 @@ What is still going wrong while this is written: the session sat idle between tu
 - [Retro of the folder and paperless implementation](../retros/2026-12-29-folder-and-paperless-implementation.md): Candidates from this session, not adopted.
 - [How session history is recorded](recording.md): Outline this note follows.
 - [A recursive removal needs a path verified in the same command](../convention/rm-rf-needs-a-verified-path.md): The convention the incident produced.
+- [Second reading of the folder and paperless implementation](2026-12-30-implementation-second-opinion.md): A later reading of the same run's transcripts.
