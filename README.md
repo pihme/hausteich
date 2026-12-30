@@ -36,6 +36,7 @@ The workspace under `crates/` has:
 - `crates/hausteich-rinnsal-paperless` — the long-running paperless-ngx Rinnsal binary. It proposes one archive as one `document` source, polls for approval, stores the source token locally, reads the archive's documents through its HTTP API with a token (read-only, nothing written back), delivers one item per document with its extracted text, metadata and content hash, and holds the fetch long-poll while running to hand out each document's uploaded file.
 - `crates/hausteich-mcp` — the separate stdio MCP adapter binary offering `search`, `get_item` and `get_original` over the query interface.
 - `crates/hausteich-acceptance` — the offline first-cut acceptance suite that assembles the server, admin UI, IMAP Rinnsal, MCP adapter and a synthetic mock IMAP mailbox.
+- `crates/hausteich-test-pond` — a test-only crate that starts the pond, approves a registration and reads the dashboard online and last-item-change markers over HTTPS. Other crates depend on it only from tests. The acceptance library does not depend on the server.
 
 
 ## Getting started

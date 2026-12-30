@@ -986,6 +986,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hausteich-test-pond"
+version = "0.1.0"
+dependencies = [
+ "hausteich-client",
+ "hausteich-server",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
