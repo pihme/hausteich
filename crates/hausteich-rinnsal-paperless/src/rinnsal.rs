@@ -10,7 +10,10 @@ use hausteich_client::{
 };
 use hausteich_rinnsal::fetch::SourceTokenRejected as SharedTokenRejected;
 
-use crate::client::{Archive, ArchiveDocument, ArchiveError, ArchiveFile, HttpArchive};
+use crate::client::{
+    tag_names, Archive, ArchiveDocument, ArchiveError, ArchiveFile, HttpArchive,
+    DOCUMENT_TYPE_FIELD,
+};
 use crate::config::{ConfigError, RinnsalConfig};
 use crate::document::{self, item_id};
 pub use crate::fetch::fetch_failure as loop_failure;
@@ -33,7 +36,7 @@ pub struct SyncReport {
     pub delivered: usize,
     /// Number of items removed from Hausteich in this pass.
     pub deleted: usize,
-    /// Number of items already present with the same version and hash.
+    /// Number of items already present with the same version, hash and names.
     pub unchanged: usize,
 }
 
@@ -345,6 +348,17 @@ impl Rinnsal {
                 // The uploaded file is gone; the item cannot carry its hash.
                 continue;
             };
+            // A PUT of the version the pond already stores changes nothing.
+            // A correspondent, tag, storage path or document type can be
+            // renamed or removed without `modified` changing, so the item is
+            // removed and the delivery below stores the current names.
+            if let Some(stored_item) = pond_items.get(&id) {
+                if stored_item.version == listed.modified
+                    && !stored_names_match(stored_item, listed)
+                {
+                    self.delete_item(&stored, &id).await?;
+                }
+            }
             let payload = document::item(&self.config.paperless.url, &document, Some(&file));
             self.put_item(&stored, &id, &payload).await?;
             delivered += 1;
@@ -516,22 +530,52 @@ fn listing_failure(stored: &StoredSource, source: ClientError) -> RinnsalError {
 }
 
 /// Whether the pond's item for one document still matches the archive's list
-/// entry: the same version, and the hash the archive's checksum already gives
-/// when that checksum is usable (REQ-120). A hash the archive cannot supply
-/// without the file does not make the item stale here; the file is read only
-/// for a document that needs delivering, so an unchanged one is recognised
+/// entry: the same version, the hash the archive's checksum already gives
+/// when that checksum is usable (REQ-120), and the author, tags, container and
+/// document type [`document::item`] would store. A hash the archive cannot
+/// supply without the file does not make the item stale here; the file is read
+/// only for a document that needs delivering, so an unchanged one is recognised
 /// without it.
 fn stored_item_is_current(item: &ItemSummary, listed: &ArchiveDocument) -> bool {
     if item.version != listed.modified {
         return false;
     }
-    match listed.original_checksum.as_deref() {
+    let checksum_matches = match listed.original_checksum.as_deref() {
         Some(checksum) if document::is_sha256_hex(checksum) => {
             let checksum = checksum.to_ascii_lowercase();
             item.content_hash.as_deref() == Some(checksum.as_str())
         }
         _ => true,
-    }
+    };
+    checksum_matches && stored_names_match(item, listed)
+}
+
+/// Whether the stored author, tags, container and document type are the names
+/// [`document::item`] would store from this list entry. The list already
+/// carries those names. The locator is not compared.
+fn stored_names_match(item: &ItemSummary, listed: &ArchiveDocument) -> bool {
+    let author = listed
+        .correspondent
+        .as_ref()
+        .and_then(ArchiveDocument::reference_name)
+        .unwrap_or_default();
+    let container = listed
+        .storage_path
+        .as_ref()
+        .and_then(ArchiveDocument::reference_name)
+        .unwrap_or_default();
+    let document_type = listed
+        .document_type
+        .as_ref()
+        .and_then(ArchiveDocument::reference_name);
+    item.author.as_deref().unwrap_or("") == author
+        && item.container.as_deref().unwrap_or("") == container
+        && item.tags == tag_names(listed)
+        && item
+            .fields
+            .get(DOCUMENT_TYPE_FIELD)
+            .and_then(serde_json::Value::as_str)
+            == document_type.as_deref()
 }
 
 /// The stored items no longer in the archive's visible list. The items of a

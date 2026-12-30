@@ -422,6 +422,154 @@ async fn tc_49_a_dangling_reference_is_empty_and_does_not_fail_the_sync() {
     );
 }
 
+// TC-49: renaming or deleting a correspondent, tag, storage path or document
+// type delivers the stored item again. The archive leaves `modified` as it is.
+#[tokio::test]
+async fn tc_49_a_renamed_or_deleted_name_is_delivered_again() {
+    let ts = TestHausteich::start().await;
+    let mut document = MockDocument::new(1, "Jahresabrechnung", b"%PDF-1.4 abrechnung".to_vec());
+    document.original_checksum = Some("ab".repeat(32));
+    document.correspondent = Some((2, "Stadtwerke Leipzig".to_string()));
+    document.document_type = Some((3, "Rechnung".to_string()));
+    document.storage_path = Some((4, "Wohnung/Heizung".to_string()));
+    document.tags = vec![
+        (5, "energie".to_string()),
+        (6, "prüfen".to_string()),
+        (7, "wird-geloescht".to_string()),
+    ];
+    let paperless = MockPaperless::start(vec![document]).await;
+    let config = config(&ts, &paperless);
+    let state = registered(&ts, &config).await;
+    let rinnsal = Rinnsal::new(config).expect("rinnsal");
+    let source_id = state.sources[0].id.clone();
+
+    let report = rinnsal.sync_once(&state).await.expect("first sync");
+    assert_eq!(
+        report,
+        SyncReport {
+            documents: 1,
+            delivered: 1,
+            deleted: 0,
+            unchanged: 0,
+        }
+    );
+    let stored = stored_item(&ts, &source_id, "1").await;
+    assert_eq!(stored["version"], json!("2026-03-01T10:26:53Z"));
+    assert_eq!(stored["author"], json!("Stadtwerke Leipzig"));
+    assert_eq!(stored["container"], json!("Wohnung/Heizung"));
+    assert_eq!(
+        stored["tags"],
+        json!(["energie", "prüfen", "wird-geloescht"])
+    );
+    assert_eq!(stored["fields"]["document_type"], json!("Rechnung"));
+    assert_eq!(stored["content_hash"], json!("ab".repeat(32)));
+
+    // The archive renames every name and does not touch `modified`.
+    paperless.update(1, |document| {
+        document.correspondent = Some((2, "Stadtwerke neu".to_string()));
+        document.document_type = Some((3, "Rechnung neu".to_string()));
+        document.storage_path = Some((4, "Wohnung/Heizung neu".to_string()));
+        document.tags = vec![
+            (5, "Energie neu".to_string()),
+            (6, "prüfen".to_string()),
+            (7, "wird-geloescht".to_string()),
+        ];
+    });
+    assert_eq!(
+        paperless.document(1).modified,
+        "2026-03-01T10:26:53Z",
+        "a renamed name does not change modified"
+    );
+    let report = rinnsal.sync_once(&state).await.expect("sync after rename");
+    assert_eq!(
+        report,
+        SyncReport {
+            documents: 1,
+            delivered: 1,
+            deleted: 0,
+            unchanged: 0,
+        },
+        "a renamed name is delivered again"
+    );
+    let renamed = stored_item(&ts, &source_id, "1").await;
+    assert_eq!(renamed["version"], json!("2026-03-01T10:26:53Z"));
+    assert_eq!(renamed["author"], json!("Stadtwerke neu"));
+    assert_eq!(renamed["container"], json!("Wohnung/Heizung neu"));
+    assert_eq!(
+        renamed["tags"],
+        json!(["Energie neu", "prüfen", "wird-geloescht"])
+    );
+    assert_eq!(renamed["fields"]["document_type"], json!("Rechnung neu"));
+
+    // The correspondent, the storage path, the document type and the tag
+    // `wird-geloescht` are gone. `modified` stays.
+    paperless.update(1, |document| {
+        document.correspondent = None;
+        document.document_type = None;
+        document.storage_path = None;
+        document.tags = vec![(5, "Energie neu".to_string()), (6, "prüfen".to_string())];
+    });
+    assert_eq!(paperless.document(1).modified, "2026-03-01T10:26:53Z");
+    let report = rinnsal.sync_once(&state).await.expect("sync after delete");
+    assert_eq!(
+        report,
+        SyncReport {
+            documents: 1,
+            delivered: 1,
+            deleted: 0,
+            unchanged: 0,
+        },
+        "a deleted name is delivered again"
+    );
+    let deleted = stored_item(&ts, &source_id, "1").await;
+    assert_eq!(deleted["version"], json!("2026-03-01T10:26:53Z"));
+    assert_eq!(
+        deleted["author"],
+        json!(""),
+        "a deleted correspondent is an empty author"
+    );
+    assert_eq!(
+        deleted["container"],
+        json!(""),
+        "a deleted storage path is an empty container"
+    );
+    assert_eq!(
+        deleted["tags"],
+        json!(["Energie neu", "prüfen"]),
+        "a deleted tag is gone and the others stay in archive order"
+    );
+    assert!(
+        deleted["fields"].get("document_type").is_none(),
+        "a deleted document type is absent: {}",
+        deleted["fields"]
+    );
+
+    let report = rinnsal
+        .sync_once(&state)
+        .await
+        .expect("sync with no further name change");
+    assert_eq!(
+        report,
+        SyncReport {
+            documents: 1,
+            delivered: 0,
+            deleted: 0,
+            unchanged: 1,
+        }
+    );
+    let quiet = stored_item(&ts, &source_id, "1").await;
+    assert_eq!(quiet["author"], json!(""));
+    assert_eq!(quiet["container"], json!(""));
+    assert_eq!(quiet["tags"], json!(["Energie neu", "prüfen"]));
+    assert!(quiet["fields"].get("document_type").is_none());
+    assert!(paperless.writes().is_empty(), "the archive is only read");
+    assert!(
+        paperless.unexpected().is_empty(),
+        "only the paths the Rinnsal reads: {:?}",
+        paperless.unexpected()
+    );
+}
+
 // TC-47: a listing refused with 401 or 403 is the source's own token refusal,
 // naming the source, not a bare client error. The listing is the first call the
 // sync makes, with the source's token, and nobody but this Rinnsal knows which
