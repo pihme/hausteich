@@ -825,9 +825,13 @@ dependencies = [
  "hausteich-client",
  "hausteich-mcp",
  "hausteich-mock-imap",
+ "hausteich-rinnsal-folder",
  "hausteich-rinnsal-imap",
+ "hausteich-rinnsal-paperless",
  "hausteich-test-pond",
  "serde_json",
+ "sha2",
+ "tempfile",
  "tokio",
 ]
 
